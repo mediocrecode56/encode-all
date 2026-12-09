@@ -44,6 +44,8 @@ struct YtResult {
 };
 
 YtResult parseYtJson(const std::string& json);
+// youtube.com (www, m, music) and youtu.be links: the ones the link box picks up from the clipboard.
+bool isYouTubeUrl(const std::wstring& url);
 std::string pickThumb(const std::vector<std::pair<std::string, int>>& urlsWidths);  // nearest to 320 px, JPEG first
 
 // MP4 and MOV: the best streams, then H.264 or H.265 at the chosen CRF (12 extreme, 14 high, 16 normal); sources
@@ -73,7 +75,7 @@ struct Selection {
     std::wstring summary;          // "1080p60 HDR10 av1 + opus 160 kb/s -> MP4 (copy)" (log)
     std::wstring brief;            // "1080p60 VP9 + Opus \u2192 MP4 H.264 CRF 16 + AAC" (list row)
     std::vector<std::wstring> notes;
-    double estBytes = 0;
+    double estBytes = 0, outputBytes = 0;  // download bytes and estimated full-duration output, respectively
     std::string formatSpec() const;  // "399+251"
 };
 

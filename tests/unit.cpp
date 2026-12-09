@@ -81,6 +81,7 @@ static void testUtil() {
     CHECK(fmtFps(30.0) == L"30");
     CHECK(parseRate("24000/1001") > 23.97 && parseRate("24000/1001") < 23.98);
     CHECK(sanitizeFileName(L"a:b?c*.") == L"a_b_c_");
+    CHECK(sanitizeFileName(L"CON.trailer") == L"_CON.trailer");
     CHECK(extension(L"C:\\x\\Movie.MKV") == L".mkv");
     CHECK(stem(L"C:\\x\\Movie.final.mkv") == L"Movie.final");
 }
@@ -238,6 +239,9 @@ static void testFormats() {
     p.out = DlOut::Original;
     s = selectFormats(in, p);
     CHECK(!s.needsConvert && s.finalExt == s.ext);  // ORIGINAL: as it comes
+    CHECK(s.outputBytes == s.estBytes && s.outputBytes > 0);
+    DlPrefs mp3; mp3.out = DlOut::AudioMP3;
+    CHECK(selectFormats(in, mp3).outputBytes == 40000 * in.duration);
     p.out = DlOut::MP4;
     p.out = DlOut::AudioOriginal;
     s = selectFormats(in, p);
@@ -650,6 +654,27 @@ static void testMisc() {
     CHECK(pickThumb({{"https://cdn.example/t_small.jpg", 120}, {"https://cdn.example/t_med.jpg", 320}, {"https://cdn.example/t_big.webp", 330}}) == "https://cdn.example/t_med.jpg");
     auto pf = parsePixFmts("Encoder libx264 [libx264 H.264]:\n    Supported pixel formats: yuv420p yuvj420p yuv422p\n");
     CHECK(pf.size() == 3 && pf[2] == "yuv422p");
+    // Download names: the title, then the segment; long titles are cut on a clean edge.
+    CHECK(downloadStem(L"My: clip?", L"", L"") == L"My_ clip_");
+    CHECK(downloadStem(L"Talk", L"1:30", L"") == L"Talk (1.30-end)");
+    CHECK(downloadStem(L"Talk", L"", L"90") == L"Talk (0-90)");
+    CHECK(downloadStem(std::wstring(119, L'a') + L". b", L"", L"").size() == 119);
+    CHECK(isYouTubeUrl(L"https://www.youtube.com/watch?v=x") && isYouTubeUrl(L"https://youtu.be/x") && isYouTubeUrl(L"https://music.youtube.com/x"));
+    CHECK(!isYouTubeUrl(L"https://vimeo.com/1") && !isYouTubeUrl(L"https://youtube.com.evil.example/x") && !isYouTubeUrl(L"youtube.com"));
+}
+
+// History: entries come back newest first, and clearing forgets them all (in the tests' own data folder).
+static void testHistory() {
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    setDataDir(joinPath(joinPath(dirName(exe), L"test-data"), L"unit"));
+    makeDirs(dataDir());
+    CHECK(clearHistory() && loadHistory().empty());
+    appendHistory({L"2026-12-09 10:00:00", L"one", L"https://a.example/1", L"C:\\x\\one.mp4"});
+    appendHistory({L"2026-12-09 10:01:00", L"two", L"https://a.example/2", L"C:\\x\\two.mp4"});
+    auto h = loadHistory();
+    CHECK(h.size() == 2 && h[0].title == L"two" && h[1].url == L"https://a.example/1");
+    CHECK(clearHistory() && loadHistory().empty() && clearHistory());
 }
 
 int wmain() {
@@ -663,6 +688,7 @@ int wmain() {
     testPlans();
     testEdges();
     testMisc();
+    testHistory();
     printf("%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -28,6 +28,8 @@ struct Settings {
     int theme = 0;  // 0 system, 1 dark, 2 light
     bool autoUpdateApp = true, autoUpdateDeps = true, nightlyFallback = true;
     bool keepAudioSource = false;
+    std::wstring convertDefault, remuxDefault;          // the saved presets to start with (empty: the options last used)
+    json::Value remuxPresets = json::Value::object();  // name -> RemuxSpec (Convert presets live in presets.json)
     ConvertSpec convert;
     Preset convertPreset = Preset::Balanced;
     Container remuxContainer = Container::MP4;  // MP4 or MOV
@@ -36,6 +38,7 @@ struct Settings {
     int remuxAacKbps = 256;  // AAC quality (stereo bitrate; aacKbpsFor scales it per channel)
     int remuxChannels = 0;   // 0 source, 1 mono, 2 stereo
     RemuxSpec remuxSpec(const RemuxSpec& tracks) const;  // the track choices with the Remux options above
+    void applyRemux(const RemuxSpec& r);                  // a saved Remux preset back to the options above
     Accel encoder = Accel::Auto;  // every encode: Auto = fastest available (GPU first); set only in Settings
     int winX = INT32_MIN, winY = INT32_MIN, winW = 0, winH = 0;
     bool winMax = false;
@@ -63,6 +66,7 @@ struct HistoryItem {
 };
 void appendHistory(const HistoryItem& h);
 std::vector<HistoryItem> loadHistory(size_t max = 500);
+bool clearHistory();  // forgets every entry; the downloaded files stay
 
 // App log: one file, trimmed to 1 MiB on start.
 void logLine(const std::wstring& line);

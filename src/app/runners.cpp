@@ -35,6 +35,18 @@ void cleanTmp() {
     FindClose(h);
 }
 
+std::wstring downloadStem(const std::wstring& title, const std::wstring& secA, const std::wstring& secB) {
+    std::wstring base = sanitizeFileName(title);
+    if (base.size() > 120) {
+        base.resize(120);
+        if (base.back() >= 0xd800 && base.back() <= 0xdbff) base.pop_back();  // never half a surrogate pair
+        while (!base.empty() && (base.back() == L'.' || base.back() == L' ')) base.pop_back();
+    }
+    if (!secA.empty() || !secB.empty())
+        base += L" (" + replaceAll(secA.empty() ? L"0" : secA, L":", L".") + L"-" + replaceAll(secB.empty() ? L"end" : secB, L":", L".") + L")";
+    return base;
+}
+
 json::Value makeDownloadSpec(const Settings& s, const std::wstring& url, const std::wstring& infoFile, const std::wstring& a,
                              const std::wstring& b) {
     json::Value v = json::Value::object();
@@ -265,7 +277,7 @@ static bool finalizeTmp(const std::wstring& tmp, std::wstring& finalPath) {
 // Runs FFmpeg for a planned job: progress, cancel, verification and the final rename.
 static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const MediaInfo& src, const Plan& plan, std::wstring outPath, double expectDur,
                                std::wstring& finalPath, MediaInfo& outInfo) {
-    std::wstring tmp = outPath + L".tmp";
+    std::wstring tmp = outPath + L"." + std::to_wstring(c.t.id) + L".tmp";
     DeleteFileW(tmp.c_str());
     double need = plan.estBytes > 0 ? plan.estBytes * 1.1 : (double)src.size;
     uint64_t free = freeSpace(dirName(outPath));
@@ -353,6 +365,16 @@ static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const Media
 RunResult runDownload(RunCtx& c) {
     json::Value sp = c.spec();  // copy: the UI thread reads the task's spec under the queue lock
     std::wstring url = sp["url"].wstr();
+    if (sp["followDownloadSettings"].boolean()) {
+        // Snapshot once when a worker actually starts, not when Start All submits it.
+        // Retries and interrupted downloads keep exactly that snapshot.
+        auto current = makeDownloadSpec(c.settings, url, L"", L"", L"");
+        current.set("channels", c.settings.dlChannels);
+        current.set("followDownloadSettings", false);
+        for (auto& kv : current.o) c.specSet(kv.first, kv.second);
+        sp = c.spec();
+        c.saveSpec();
+    }
     DlOut out = (DlOut)std::clamp((int)sp["out"].num(0), 0, 5);
     if (!waitTools(c, {Dep::YtDlp, Dep::FFmpeg, Dep::Deno})) return fail(L"Canceled");
     Hold hy(c.deps, Dep::YtDlp), hf(c.deps, Dep::FFmpeg), hd(c.deps, Dep::Deno);
@@ -444,12 +466,10 @@ RunResult runDownload(RunCtx& c) {
     if (!makeDirs(outDir)) return fail(L"Cannot create the output folder " + outDir);
     std::wstring finalExt = sel.finalExt.empty() ? sel.ext : sel.finalExt;
     std::wstring secA = sp["sectionStart"].wstr(), secB = sp["sectionEnd"].wstr();
+    const std::wstring titleStem = downloadStem(widen(yr.info.title), secA, secB);  // the published name
     std::wstring stemName = sp["stem"].wstr();
     if (stemName.empty()) {
-        std::wstring base = sanitizeFileName(widen(yr.info.title));
-        if (base.size() > 120) base.resize(120);
-        base += L" [" + sanitizeFileName(widen(yr.info.id)) + L"]";
-        if (!secA.empty() || !secB.empty()) base += L" (" + replaceAll(secA.empty() ? L"0" : secA, L":", L".") + L"-" + replaceAll(secB.empty() ? L"end" : secB, L":", L".") + L")";
+        std::wstring base = titleStem + L".ea-" + std::to_wstring(c.t.id);  // the working name: unique per task
         std::wstring cand = base;
         for (int i = 1; i < 10000; i++) {
             bool taken = fileExists(joinPath(outDir, cand + finalExt)) || fileExists(joinPath(outDir, cand + L".src" + sel.ext));
@@ -561,7 +581,23 @@ RunResult runDownload(RunCtx& c) {
     if (!o.audioExtract && sel.v.width && mi.video() && (mi.video()->width != sel.v.width || mi.video()->height != sel.v.height))
         c.log(L"note: stream is " + std::to_wstring(mi.video()->width) + L"x" + std::to_wstring(mi.video()->height) + L", listed as " +
               std::to_wstring(sel.v.width) + L"x" + std::to_wstring(sel.v.height));
+    // The verified download takes the published name when it is the result (Original) or is kept
+    // beside the converted file; otherwise it is deleted once the conversion is verified.
+    auto publish = [&](std::wstring& path) {
+        std::wstring to = joinPath(outDir, titleStem + extension(path));
+        if (!finalizeTmp(path, to)) return false;
+        path = to;
+        return true;
+    };
+    auto keepOrDelete = [&](std::wstring src) {
+        if (!sp["keepAudioSource"].boolean(false)) DeleteFileW(src.c_str());
+        else if (!publish(src)) c.log(L"note: the original download stays as " + src);
+    };
     std::wstring finalPath = got;
+    if (out == DlOut::Original || out == DlOut::AudioOriginal) {
+        if (!publish(finalPath)) return fail(L"Could not name the verified download", got);
+        c.setOutput(finalPath);
+    }
     RunResult r;
     r.ok = true;
     r.result = briefMedia(mi) + L"  \u00b7  verified";
@@ -592,12 +628,12 @@ RunResult runDownload(RunCtx& c) {
         for (auto& l : plan.lines) c.log(L"plan: " + l);
         for (auto& w : plan.warnings) c.log(L"note: " + w);
         c.stage(plan.cls == QualityClass::Copy ? L"remuxing (copy)" : cs.vcodec == VCodec::Copy ? L"converting audio" : std::wstring(prefs.hevc ? L"encoding H.265 CRF " : L"encoding H.264 CRF ") + std::to_wstring(prefs.crf));
-        std::wstring target = joinPath(outDir, stemName + plan.ext);
+        std::wstring target = joinPath(outDir, titleStem + plan.ext);
         if (fileExists(target)) target = uniquePath(target);
         MediaInfo outInfo;
         RunResult rr = runFfmpegPlan(c, got, mi, plan, target, mi.duration, finalPath, outInfo);
         if (!rr.ok) return rr;
-        if (!sp["keepAudioSource"].boolean(false)) DeleteFileW(got.c_str());
+        keepOrDelete(got);
         c.setOutput(finalPath);
         r.result = rr.result;
     }
@@ -614,12 +650,12 @@ RunResult runDownload(RunCtx& c) {
         c.setClass(plan.cls);
         c.stage(out == DlOut::AudioMP3 ? L"encoding MP3 320 kb/s (lossy)" : L"decoding to WAV (exact)");
         for (auto& w : plan.warnings) c.log(w);
-        std::wstring target = joinPath(outDir, stemName + plan.ext);
+        std::wstring target = joinPath(outDir, titleStem + plan.ext);
         if (fileExists(target)) target = uniquePath(target);
         MediaInfo outInfo;
         RunResult rr = runFfmpegPlan(c, got, mi, plan, target, mi.duration, finalPath, outInfo);
         if (!rr.ok) return rr;
-        if (!sp["keepAudioSource"].boolean(false)) DeleteFileW(got.c_str());
+        keepOrDelete(got);
         c.setOutput(finalPath);
         r.result = rr.result;
     }

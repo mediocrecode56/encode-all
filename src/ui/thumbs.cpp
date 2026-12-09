@@ -1,6 +1,7 @@
 #include "thumbs.h"
 
 #include <shlwapi.h>
+#include <shobjidl.h>
 #include <wincodec.h>
 
 #include "../core/net.h"
@@ -123,8 +124,16 @@ void Thumbs::worker() {
         }
         std::string body;
         HBITMAP b = nullptr;
-        auto r = httpGet(widen(url), &body, L"", nullptr, &stop_, 4u << 20);
-        if (r.ok) b = decode(body, w, h);
+        if (url.compare(0, 6, "local:") == 0) {
+            IShellItemImageFactory* factory = nullptr;
+            if (SUCCEEDED(SHCreateItemFromParsingName(widen(url.substr(6)).c_str(), nullptr, IID_PPV_ARGS(&factory)))) {
+                factory->GetImage({w,h}, SIIGBF_THUMBNAILONLY, &b);
+                factory->Release();
+            }
+        } else {
+            auto r = httpGet(widen(url), &body, L"", nullptr, &stop_, 4u << 20);
+            if (r.ok) b = decode(body, w, h);
+        }
         {
             std::lock_guard<std::mutex> lk(mu_);
             pending_.erase(url);

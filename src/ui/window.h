@@ -39,7 +39,7 @@ struct Item {
     int kind = K_Text;
     unsigned style = 0;
     std::wstring text;
-    std::function<void()> click, rclick;
+    std::function<void()> click, dbl;  // dbl: a double click (list rows: their main action)
     std::function<void(int)> wheel;
     std::wstring tip;  // shown in the header's hint while the mouse is over the item (icon buttons)
     HBITMAP bmp = nullptr;
@@ -116,6 +116,8 @@ private:
     LRESULT handle(UINT m, WPARAM w, LPARAM l);
     void onCreate();
     void onDestroy();
+    void savePending();
+    void restorePending();
     void onPaint();
     void onSize();
     void onDpi(int dpi, const RECT* suggested);
@@ -178,6 +180,14 @@ private:
     int fieldW(const std::wstring& caption, const std::wstring& value);
     int popup(const std::vector<std::wstring>& items, int checked);  // the app's own dropdown, under the clicked control
     int popup(const std::vector<std::wstring>& items, const std::vector<int>& checked);  // sectioned: one check per section
+    // The PRESET dropdown of Convert (built-in and saved) and Remux (saved): use, save, delete, or the
+    // preset to start with (index -1: the options last used).
+    struct PresetPick {
+        enum Act { None, Builtin, Use, Save, Delete, Default } act = None;
+        int index = -1;
+    };
+    PresetPick presetMenu(const std::vector<std::wstring>& builtin, int builtinOn, const std::vector<std::wstring>& saved, int savedOn,
+                          const std::wstring& startup);
     int rowH() const { return fonts_.lineH; }
     int barH() const { return S(40); }  // the top bar: drag area, title, window buttons (Weekly-style chrome)
     int itemH() const { return rowH() * 2 + S(30); }  // a list row: two lines beside its thumbnail, with room above and below
@@ -192,7 +202,10 @@ private:
     void removeGroup(int gi);
     void syncRange(uint64_t key);  // the range box follows checks changed elsewhere
     void startRow(const ListRow& r);  // starts one item (a playlist head starts its checked entries)
+    void rowAction(const ListRow& r);  // double click or Enter on a row
     void startAll(int tab);
+    void retryFailed(int tab);
+    void clearList(int tab);  // asks, then removes every item and task of the section
     int queueGroup(DlGroup& g, int onlyEntry, const Settings& s, uint64_t* firstTask);  // queues and removes entries; returns the count
     uint64_t queueFile(int tab, const FileRow& f, const Settings& s);  // 0 when the remux plan fails
     bool fileReady(int tab, const FileRow& f, const Settings& s);
@@ -207,7 +220,7 @@ private:
     void editMenu(HWND edit, LPARAM at);
     void analyzeUrls();                     // the link box: Enter
     void analyzeText(const std::wstring& t);  // pasted, dropped or passed on the command line
-    bool pasteLinks();                      // Ctrl+V into the link box: true when the clipboard held links
+    bool pasteLinks(bool youtubeOnly = false);                      // Ctrl+V into the link box: true when the clipboard held links
     void addFiles(const std::vector<std::wstring>& files, int tab);
     void pickFiles(int tab);
     std::vector<std::wstring> openFiles(const wchar_t* typeName, const wchar_t* spec, bool multi);
@@ -218,7 +231,7 @@ private:
     void saveSettingsNow();
     Settings settingsCopy();
     void updateSetting(const std::function<void(Settings&)>& f);
-    void onQueueNotify(bool force);
+    void onQueueNotify();
     void applyResults();
     void detectEncodersIfNeeded();
     void openFolder(const std::wstring& path);
@@ -265,11 +278,11 @@ private:
     std::vector<FileRow> conv_, remux_;
     RowId sel_[3];
     int listScroll_[3] = {};
+    bool morePicture_ = false;
     bool reveal_ = false;            // scroll the selected row into view on the next layout
     std::vector<RowId> rowIds_;      // the current tab's rows in order (keyboard)
     uint64_t rangeKey_ = 0;          // the playlist whose head holds the range box
     std::vector<CustomPreset> presets_;
-    int customPreset_ = -1;
     std::vector<TaskView> tasks_;
     uint64_t selTask_ = 0;           // the selected row's task (log view)
     int64_t lastOrder_ = 0;

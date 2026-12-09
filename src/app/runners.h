@@ -12,6 +12,8 @@ RunResult runRemux(RunCtx& c);
 // Builds a download task spec from the current settings (used by the Download view).
 json::Value makeDownloadSpec(const Settings& s, const std::wstring& url, const std::wstring& infoFile, const std::wstring& sectionStart,
                              const std::wstring& sectionEnd);
+// A finished download's file name without extension: the title, then the segment ("Title (1.30-2.00)").
+std::wstring downloadStem(const std::wstring& title, const std::wstring& sectionStart, const std::wstring& sectionEnd);
 std::wstring tmpDir();
 void cleanTmp();
 

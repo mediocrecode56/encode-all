@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.8 - 2026-12-09
+- History: a "clear history" button (asks first; the files stay). Each entry can be played, shown in its folder, have its path or link copied, or be downloaded again.
+- Faster to use: a double click (or Enter) on a row starts it, retries it or plays the finished file; Home/End jump through the list; "retry failed" restarts every failed task of a section; "clear all" empties a list after asking. Hovering a row says what the keyboard and a double click do. The log is back in the header (Ctrl+L still works). Empty lists show the shortcuts.
+- Links: a YouTube link copied in another app waits in the empty link box for Enter (never added by itself, and never the app's own copies); Ctrl+V and "add links" put pasted links in the box for a look first. Playlist starts show a count and sample titles before they queue.
+- Items not started yet (links, playlist selections and segments, files and their track choices) survive a normal restart.
+- Downloads: finished files are named after the video, without the [id] suffix (with the segment, as in "Title (1.30-2.00)"); the original kept beside a converted file gets the same clean name. Download settings apply when a task actually starts. Size estimates follow the output (MP3, WAV, re-encoded MP4) and the segment. File names that Windows reserves (CON, NUL...) get a leading underscore.
+- Convert and Remux: one PRESET dropdown each (built-in and saved presets, save, delete, and the preset to start with); Remux presets can now be deleted, and both boxes show a saved preset by name while the options match it. Convert's rarer PICTURE options fold under "more options", which says how many are on; "clear" stays in view. Preview sits at the top right. File rows show Windows thumbnails, loaded off the UI thread.
+- Fixes: temporary encode files are unique per task, so two tasks writing the same name never meet; the back buffer is freed after it leaves the DC.
+- Cleanup: one preset menu for both sections (the convert preset index state is gone), unused right-click plumbing and a duplicated pixel format list removed, the pending-items and settings code reformatted. Tests: download names, YouTube link detection and history clearing.
+
 ## 1.0.7 - 2026-11-23
 - First published release since 1.0.5: it also carries everything in 1.0.6 (conversion preview and canvases, CRF/Mbps controls, audio track integrity, Auto Repair), listed below.
 - Audio channels in every section: Download, Convert and Remux each have a SOUND row with CHANNELS. The box names what the source holds ("source (5.1)", "source (stereo, mono)" for several files, the selected one first) and keeps it, or makes every audio track stereo or mono. Downmixes use FFmpeg's standard matrix; mono to stereo copies the channel to both sides (no level drop). A track that changes is re-encoded and labelled lossy (AAC in MP4, exact PCM in MOV, the target codec for audio files); a track already at that count is not touched.

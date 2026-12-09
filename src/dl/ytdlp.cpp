@@ -59,6 +59,14 @@ static std::string thumbOf(const json::Value& v) {
     return p;
 }
 
+bool isYouTubeUrl(const std::wstring& url) {
+    size_t at = url.find(L"://");
+    if (at == std::wstring::npos) return false;
+    at += 3;
+    std::wstring host = lower(url.substr(at, url.find_first_of(L"/?#:", at) - at));
+    return host == L"youtube.com" || host == L"www.youtube.com" || host == L"m.youtube.com" || host == L"music.youtube.com" || host == L"youtu.be";
+}
+
 YtResult parseYtJson(const std::string& text) {
     YtResult r;
     json::Value v;
@@ -306,6 +314,8 @@ Selection selectFormats(const YtInfo& info, const DlPrefs& prefs) {
                                                      : std::wstring(L"WAV")) +
                   (to ? L" " + channelsLabel(to) : L"");
         s.estBytes = s.a.bytes(info.duration);
+        s.outputBytes = prefs.out == DlOut::AudioMP3 && (ac != "mp3" || to) ? info.duration * 40000 :
+                        prefs.out == DlOut::AudioWAV ? info.duration * s.a.asr * (to ? to : s.a.channels) * 4 : s.estBytes;
         s.ok = true;
         return s;
     }
@@ -350,6 +360,13 @@ Selection selectFormats(const YtInfo& info, const DlPrefs& prefs) {
         bool vCopy = vc == (prefs.hevc ? "hevc" : "h264");
         int to = ac.empty() ? 0 : remixChoice(s.a.channels, prefs.channels);
         bool aCopy = !to && (ac.empty() || ac == "aac" || (mov && (ac == "mp3" || ac == "ac3" || ac == "eac3" || ac == "alac")));
+        double dur = info.duration;
+        double audioBytes = ac.empty() ? 0 : useCombo ? s.a.abr * 125 * dur : s.a.bytes(dur);
+        double videoBytes = vCopy ? std::max(0., s.v.bytes(dur) - (useCombo ? audioBytes : 0.)) :
+            0.14 * std::pow(2., (18. - prefs.crf)/6.) * (prefs.hevc ? 0.55 : 1.) * s.v.width * s.v.height * (s.v.fps > 0 ? s.v.fps : 30) * dur / 8;
+        int ch = to ? to : s.a.channels > 0 ? s.a.channels : 2;
+        if (!aCopy) audioBytes = mov ? dur * s.a.asr * ch * 4 : dur * 125 * (ch == 1 ? 160 : ch == 2 ? 320 : std::min(512, ch * 80));
+        s.outputBytes = videoBytes + audioBytes;
         s.needsConvert = !vCopy || !aCopy || mov || s.container != Container::MP4;
         std::wstring crf = codec + L" CRF " + std::to_wstring(prefs.crf);
         std::wstring aTo = std::wstring(mov ? L"PCM" : L"AAC 320k") + (to ? L" " + channelsLabel(to) : mov ? L" exact" : L"");
@@ -370,6 +387,7 @@ Selection selectFormats(const YtInfo& info, const DlPrefs& prefs) {
     }
     if (useCombo && bestV && bestA) s.notes.push_back(L"A combined stream has the highest resolution here.");
     s.estBytes = s.v.bytes(info.duration) + (s.audioId.empty() ? 0 : s.a.bytes(info.duration));
+    if (prefs.out == DlOut::Original) s.outputBytes = s.estBytes;
     s.ok = true;
     return s;
 }

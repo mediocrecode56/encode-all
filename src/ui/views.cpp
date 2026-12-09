@@ -19,6 +19,14 @@ namespace ea::ui {
 
 namespace {
 
+double downloadBytes(const Selection& s, const DlGroup& g) {
+    double duration = g.info.duration, start = 0, end = duration;
+    if (duration <= 0) return s.outputBytes;
+    if (!g.segA.empty() && !g.segA[0].empty() && !parseTime(g.segA[0], start)) return 0;
+    if (!g.segB.empty() && !g.segB[0].empty() && !parseTime(g.segB[0], end)) return 0;
+    return s.outputBytes * std::clamp((std::min(end, duration) - start) / duration, 0., 1.);
+}
+
 const std::vector<std::wstring> kTargets = {L"H.265 MP4", L"H.264 MP4", L"H.265 MOV", L"H.264 MOV", L"DNxHR LB MOV", L"DNxHR SQ MOV", L"DNxHR HQ MOV",
                                             L"DNxHR HQX MOV", L"DNxHR 444 MOV", L"copy video MP4", L"copy video MOV", L"FLAC", L"MP3", L"WAV"};
 
@@ -101,6 +109,7 @@ DlPrefs dlPrefs(const Settings& s) {
 }
 
 const int kChannelValues[] = {0, 2, 1};  // the CHANNELS list: source, stereo, mono
+const char* const kPixFmts[] = {"", "yuv420p", "yuv420p10le", "yuv422p", "yuv422p10le", "yuv444p", "yuv444p10le"};  // the PIXELS list
 
 // "C:\clip.mkv" -> "MKV" (the tag a file shows where a download shows its thumbnail).
 std::wstring extTag(const std::wstring& path) {
@@ -349,12 +358,10 @@ void MainWindow::buildSection(RECT a) {
     RECT bar{a.left, y, a.right, y + bh};
     int ic = S(42);  // the leading icon's column
     if (tab_ == 0) {
-        int pw = tw(L"paste") + S(36);
-        Item& pa = add(K_Cell, RECT{bar.right - pw, bar.top + 1, bar.right - 1, bar.bottom - 1}, L"paste", S_Click);
-        pa.tip = L"read every link on the clipboard (Ctrl+V)";
-        pa.click = [this] {
-            if (!pasteLinks()) flash(L"No links on the clipboard", 2500);
-        };
+        int pw = tw(L"add links") + S(36);
+        Item& pa = add(K_Cell, RECT{bar.right - pw, bar.top + 1, bar.right - 1, bar.bottom - 1}, L"add links", S_Click);
+        pa.tip = L"add the links in the field (Enter)";
+        pa.click = [this] { analyzeUrls(); };
         add(K_Line, RECT{bar.right - pw - 1, bar.top + S(10), bar.right - pw, bar.bottom - S(10)});
         Item& li = add(K_Icon, RECT{bar.left, bar.top, bar.left + ic, bar.bottom}, L"", S_Mid);
         li.value = I_Link;
@@ -383,7 +390,7 @@ void MainWindow::buildSection(RECT a) {
     std::vector<ListRow> rows = collectRows(tab_);
     rowIds_.clear();
     for (auto& r : rows) rowIds_.push_back(r.id);
-    int ready = 0, run = 0, wait = 0, paused = 0, failed = 0, done = 0, reading = 0;
+    int ready = 0, run = 0, wait = 0, paused = 0, failed = 0, done = 0, reading = 0, taskFailed = 0;
     double est = 0;
     int estimated = 0, unknown = 0;
     bool approximate = false, capped = false;
@@ -395,7 +402,7 @@ void MainWindow::buildSection(RECT a) {
                 case TaskState::Running: run++; break;
                 case TaskState::Waiting: wait++; break;
                 case TaskState::Paused: paused++; break;
-                case TaskState::Failed: failed++; break;
+                case TaskState::Failed: failed++, taskFailed++; break;
                 default: done++;
             }
         } else if (r.type == ListRow::Pending && tab_ == 0) {
@@ -405,7 +412,7 @@ void MainWindow::buildSection(RECT a) {
             else if (!g.playlist) {
                 ready++;
                 Selection sl = selectFormats(g.info, prefs);
-                if (sl.ok) est += sl.estBytes;
+                if (sl.ok) est += downloadBytes(sl, g);
             } else if (g.checked[r.entry]) {
                 ready++;
             }
@@ -453,9 +460,11 @@ void MainWindow::buildSection(RECT a) {
         rx -= S(10);
     };
     int kind = tab_;
+    if (taskFailed) rb(L"retry failed", L"start every failed task here again", [this, kind] { retryFailed(kind); });
     if (paused) rb(L"resume all", L"resume every paused task here", [this, kind] { queue_.resumeAll(kind); });
     else if (run || wait) rb(L"pause all", L"pause every running and waiting task here", [this, kind] { queue_.pauseAll(kind); });
     if (done) rb(L"clear finished", L"remove finished and canceled tasks from the list (the files stay)", [this, kind] { queue_.clearFinished(kind); });
+    if (!rows.empty()) rb(L"clear all", L"remove everything from this list (asks first; files stay)", [this, kind] { clearList(kind); });
     text(x, y, sum, S_Mid, rx - x - S(12));
     y += rh + S(6);
 
@@ -467,8 +476,7 @@ void MainWindow::buildSection(RECT a) {
         int lx = text(a.left, fy, L"ESTIMATED OUTPUT", S_Bold) + S(14);
         int right = a.right;
         if (!previewRow.empty()) {
-            right -= tw(L"preview") + S(24);
-            button(right, fy, L"preview", [this, previewRow] { previewFile(previewRow); });
+            button(a.right - tw(L"preview") - S(32), bar.top + (bh - rh) / 2, L"preview", [this, previewRow] { previewFile(previewRow); }, S_Bold);
             items_.back().tip = L"preview the selected video (or the newest ready video)";
         }
         std::wstring label = estimated ? L"~" + fmtBytes(est) + (capped ? L" at cap" : L"") + (approximate ? L" · content-dependent" : L"") : L"—";
@@ -479,8 +487,8 @@ void MainWindow::buildSection(RECT a) {
     listView_ = list;
     hline(a.left, a.right, list.top);
     if (rows.empty()) {
-        if (tab_ == 0) emptyState(list, L"Paste a link above", L"Every link on the clipboard is read at once. Ctrl+V works anywhere on this page.");
-        else emptyState(list, L"Drop files here", L"or click the bar above (Ctrl+O). Each file waits here until you start it.");
+        if (tab_ == 0) emptyState(list, L"Paste or drop links", L"Ctrl+V pastes, Enter adds them, Ctrl+Enter downloads everything ready.");
+        else emptyState(list, L"Drop files or folders here", L"or click the bar above (Ctrl+O). Ctrl+Enter starts everything ready.");
         return;
     }
     // The playlist that holds the range box: the chosen one if it is still here, else the first.
@@ -546,7 +554,7 @@ void MainWindow::buildDownloadOptions(int& y, const RECT& a) {
     // the label of the active row is in full ink.
     bool audio = dlOutIsAudio(s.dlOut);
     int x = fieldLabel(a.left, y, L"VIDEO", audio ? S_Mid : 0);
-    x = seg(x, y, {L"MP4", L"MOV", L"Original"}, audio ? -1 : (int)s.dlOut, [this](int i) {
+    x = seg(x, y, {L"MP4", L"MOV", L"Original (lossless copy)"}, audio ? -1 : (int)s.dlOut, [this](int i) {
         updateSetting([i](Settings& st) { st.dlOut = (DlOut)i; });
         relayout();
     });
@@ -615,69 +623,64 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
             f(st.convert);
             st.convertPreset = Preset::Custom;
         });
-        customPreset_ = -1;
         relayout();
     };
-    // PRESET: the four built-in presets, then one dropdown for saved presets (pick, save, delete).
+    // PRESET: the built-in presets, saved ones (shown by name while the options match), save, delete
+    // and which preset the app starts with.
     int x = fieldLabel(a.left, y, L"PRESET");
-    int ps = s.convertPreset == Preset::Custom ? -1 : (int)s.convertPreset;
-    x = seg(x, y, {L"lossless", L"max quality", L"balanced", L"compact"}, ps, [this](int i) {
-        updateSetting([i](Settings& st) {
-            applyPreset(st.convert, (Preset)i);
-            st.convertPreset = (Preset)i;
-        });
-        customPreset_ = -1;
-        relayout();
-    });
-    bool savedOn = customPreset_ >= 0 && customPreset_ < (int)presets_.size();
-    std::wstring mine = savedOn ? presets_[customPreset_].name : s.convertPreset == Preset::Custom ? L"custom" : L"my presets";
-    choice(x, y, L"", mine, [this] {
+    std::vector<std::wstring> saved;
+    int savedOn = -1;
+    std::string now = json::dump(cs.toJson());
+    for (auto& p : presets_) {
+        if (savedOn < 0 && json::dump(p.spec.toJson()) == now) savedOn = (int)saved.size();
+        saved.push_back(p.name);
+    }
+    const std::vector<std::wstring> builtin = {L"lossless", L"max quality", L"balanced", L"compact"};
+    int builtinOn = s.convertPreset == Preset::Custom ? -1 : (int)s.convertPreset;
+    std::wstring box = savedOn >= 0 ? saved[savedOn] : builtinOn >= 0 ? builtin[builtinOn] : L"custom";
+    choice(x, y, L"", box, [this, builtin, builtinOn, saved, savedOn, box] {
         RECT at = anchor_;
-        std::vector<std::wstring> o;
-        int first = presets_.empty() ? 0 : 1, n = (int)presets_.size();
-        if (n) o.push_back(L"#SAVED");
-        for (auto& p : presets_) o.push_back(p.name);
-        if (n) o.push_back(L"-");
-        int saveAt = (int)o.size();
-        o.push_back(L"save current settings...");
-        int delStart = -1;
-        if (n) {
-            o.push_back(L"#DELETE");
-            delStart = (int)o.size();
-            for (auto& p : presets_) o.push_back(L"delete " + p.name);
-        }
-        int r = popup(o, customPreset_ >= 0 ? customPreset_ + first : -1);
-        if (r < 0) return;
-        if (n && r >= first && r < first + n) {
-            ConvertSpec sp = presets_[r - first].spec;
-            updateSetting([&](Settings& st) {
-                st.convert = sp;
-                st.convertPreset = Preset::Custom;
-            });
-            customPreset_ = r - first;
-        } else if (r == saveAt) {
-            std::wstring init = customPreset_ >= 0 && customPreset_ < n ? presets_[customPreset_].name : L"my preset";
-            customValue(init, at, [this](const std::wstring& name) {
-                if (name.empty()) return;
-                Settings st = settingsCopy();
-                bool replaced = false;
-                for (auto& p : presets_)
-                    if (p.name == name) {
-                        p.spec = st.convert;
-                        replaced = true;
-                    }
-                if (!replaced) presets_.push_back({name, st.convert});
+        PresetPick pk = presetMenu(builtin, builtinOn, saved, savedOn, settingsCopy().convertDefault);
+        switch (pk.act) {
+            case PresetPick::Builtin:
+                updateSetting([&](Settings& st) {
+                    applyPreset(st.convert, (Preset)pk.index);
+                    st.convertPreset = (Preset)pk.index;
+                });
+                break;
+            case PresetPick::Use: {
+                ConvertSpec sp = presets_[pk.index].spec;
+                updateSetting([&](Settings& st) {
+                    st.convert = sp;
+                    st.convertPreset = Preset::Custom;
+                });
+                break;
+            }
+            case PresetPick::Save:
+                customValue(savedOn >= 0 ? box : L"my preset", at, [this](const std::wstring& name) {
+                    if (name.empty()) return;
+                    ConvertSpec cur = settingsCopy().convert;
+                    auto it = std::find_if(presets_.begin(), presets_.end(), [&](const CustomPreset& p) { return p.name == name; });
+                    if (it != presets_.end()) it->spec = cur;
+                    else presets_.push_back({name, cur});
+                    savePresets(presets_);
+                    flash(L"preset saved: " + name, 3000);
+                });
+                return;
+            case PresetPick::Delete: {
+                std::wstring name = presets_[pk.index].name;
+                presets_.erase(presets_.begin() + pk.index);
                 savePresets(presets_);
-                for (size_t i = 0; i < presets_.size(); i++)
-                    if (presets_[i].name == name) customPreset_ = (int)i;
-                flash(L"preset saved: " + name, 3000);
-            });
-        } else if (delStart >= 0 && r >= delStart) {
-            std::wstring name = presets_[r - delStart].name;
-            presets_.erase(presets_.begin() + (r - delStart));
-            savePresets(presets_);
-            customPreset_ = -1;
-            flash(L"preset deleted: " + name, 3000);
+                updateSetting([&](Settings& st) {
+                    if (st.convertDefault == name) st.convertDefault.clear();
+                });
+                flash(L"preset deleted: " + name, 3000);
+                break;
+            }
+            case PresetPick::Default:
+                updateSetting([&](Settings& st) { st.convertDefault = pk.index < 0 ? L"" : saved[pk.index]; });
+                break;
+            default: return;
         }
         relayout();
     });
@@ -717,7 +720,6 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
             setTarget(st.convert, t);
             st.convertPreset = Preset::Custom;
         });
-        customPreset_ = -1;
         relayout();
     }, [this, ti](int n) {
         int r = std::clamp(ti - n, 0, (int)kTargets.size() - 1);
@@ -725,7 +727,6 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
             setTarget(st.convert, r);
             st.convertPreset = Preset::Custom;
         });
-        customPreset_ = -1;
         relayout();
     });
     if (encodesVideo && !isDnxhr(cs.vcodec)) {
@@ -926,28 +927,38 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
                     else flash(L"Enter a frame rate between 1 and 240.");
                 });
         }, nullptr, pst);
-        if (!isDnxhr(cs.vcodec)) {
-            std::vector<std::wstring> pn = {L"source", L"8-bit 4:2:0", L"10-bit 4:2:0", L"8-bit 4:2:2", L"10-bit 4:2:2", L"8-bit 4:4:4", L"10-bit 4:4:4"};
-            const char* pf[] = {"", "yuv420p", "yuv420p10le", "yuv422p", "yuv422p10le", "yuv444p", "yuv444p10le"};
-            int pi = -1;
-            for (int i = 0; i < 7; i++)
-                if (cs.pixFmt == pf[i]) pi = i;
-            field(x, y, left, a.right, L"PIXELS", pi >= 0 ? pn[pi] : widen(cs.pixFmt), [this, change, pn, pi] {
-                const char* pf2[] = {"", "yuv420p", "yuv420p10le", "yuv422p", "yuv422p10le", "yuv444p", "yuv444p10le"};
-                int r = popup(pn, pi);
-                if (r >= 0) change([&](ConvertSpec& c) { c.pixFmt = pf2[r]; });
-            }, nullptr, pst);
+        // The rarer picture options fold away; the button says how many of them are on while folded.
+        int hidden = !cs.pixFmt.empty() + (cs.deinterlace > 0) + (cs.rotate > 0) + (cs.denoise > 0) + (cs.sharpen > 0);
+        std::wstring more = morePicture_ ? L"fewer options" : hidden ? L"more options (" + std::to_wstring(hidden) + L" on)" : L"more options";
+        if (x + tw(more) + S(24) > a.right) {
+            x = left;
+            y += rh;
         }
-        if (!encodesVideo) rowNote(x, y, a.right, audioTarget ? L"audio only: no picture" : L"video copied: the picture stays as it is");
-        // A second line for what processes the frames (the first one says what they become).
-        y += rh;
-        x = left;
-        pick(L"DEINTERLACE", {L"off", L"auto (interlaced frames)", L"every frame", L"double rate (every field)"}, {0, 1, 2, 3}, cs.deinterlace,
-             [](ConvertSpec& c, int v) { c.deinterlace = v; }, pst);
-        pick(L"ROTATE", {L"none", L"90° clockwise", L"90° counter-clockwise", L"180°", L"mirror (left-right)", L"flip (upside down)"}, {0, 1, 2, 3, 4, 5},
-             cs.rotate, [](ConvertSpec& c, int v) { c.rotate = v; }, pst);
-        pick(L"DENOISE", {L"off", L"light", L"medium", L"strong"}, {0, 1, 2, 3}, cs.denoise, [](ConvertSpec& c, int v) { c.denoise = v; }, pst);
-        pick(L"SHARPEN", {L"off", L"light", L"medium"}, {0, 1, 2}, cs.sharpen, [](ConvertSpec& c, int v) { c.sharpen = v; }, pst);
+        x = button(x, y, more, [this] {
+            morePicture_ = !morePicture_;
+            relayout();
+        }, hidden && !morePicture_ ? S_Bold : 0);
+        items_.back().tip = L"pixel format, deinterlace, rotate, denoise and sharpen";
+        if (morePicture_) {
+            y += rh;
+            x = left;
+            if (!isDnxhr(cs.vcodec)) {
+                std::vector<std::wstring> pn = {L"source", L"8-bit 4:2:0", L"10-bit 4:2:0", L"8-bit 4:2:2", L"10-bit 4:2:2", L"8-bit 4:4:4", L"10-bit 4:4:4"};
+                int pi = -1;
+                for (int i = 0; i < 7; i++)
+                    if (cs.pixFmt == kPixFmts[i]) pi = i;
+                field(x, y, left, a.right, L"PIXELS", pi >= 0 ? pn[pi] : widen(cs.pixFmt), [this, change, pn, pi] {
+                    int r = popup(pn, pi);
+                    if (r >= 0) change([&](ConvertSpec& c) { c.pixFmt = kPixFmts[r]; });
+                }, nullptr, pst);
+            }
+            pick(L"DEINTERLACE", {L"off", L"auto (interlaced frames)", L"every frame", L"double rate (every field)"}, {0, 1, 2, 3}, cs.deinterlace,
+                 [](ConvertSpec& c, int v) { c.deinterlace = v; }, pst);
+            pick(L"ROTATE", {L"none", L"90° clockwise", L"90° counter-clockwise", L"180°", L"mirror (left-right)", L"flip (upside down)"}, {0, 1, 2, 3, 4, 5},
+                 cs.rotate, [](ConvertSpec& c, int v) { c.rotate = v; }, pst);
+            pick(L"DENOISE", {L"off", L"light", L"medium", L"strong"}, {0, 1, 2, 3}, cs.denoise, [](ConvertSpec& c, int v) { c.denoise = v; }, pst);
+            pick(L"SHARPEN", {L"off", L"light", L"medium"}, {0, 1, 2}, cs.sharpen, [](ConvertSpec& c, int v) { c.sharpen = v; }, pst);
+        }
         if (encodesVideo && cs.hasVideoFilters())
             clearButton([](ConvertSpec& c) {
                 c.width = c.height = 0;
@@ -956,6 +967,8 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
                 c.pixFmt.clear();
                 c.deinterlace = c.rotate = c.denoise = c.sharpen = 0;
             });
+        else if (!encodesVideo)
+            rowNote(x, y, a.right, audioTarget ? L"audio only: no picture" : L"video copied: the picture stays as it is");
         y += rh;
     }
     // SOUND: channels first (as on Download and Remux), then loudness and, for audio files, the sample rate.
@@ -1013,6 +1026,52 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
 void MainWindow::buildRemuxOptions(int& y, const RECT& a) {
     const Settings& s = view_;
     int rh = rowH();
+    // PRESET: saved Remux options (container, audio, channels), as on Convert.
+    {
+        int px = fieldLabel(a.left, y, L"PRESET");
+        std::vector<std::wstring> saved;
+        int savedOn = -1;
+        std::string now = json::dump(s.remuxSpec({}).toJson());
+        for (auto& kv : s.remuxPresets.o) {
+            if (savedOn < 0 && json::dump(kv.second) == now) savedOn = (int)saved.size();
+            saved.push_back(widen(kv.first));
+        }
+        std::wstring box = savedOn >= 0 ? saved[savedOn] : L"custom";
+        choice(px, y, L"", box, [this, saved, savedOn, box] {
+            RECT at = anchor_;
+            PresetPick pk = presetMenu({}, -1, saved, savedOn, settingsCopy().remuxDefault);
+            switch (pk.act) {
+                case PresetPick::Use:
+                    updateSetting([&](Settings& st) { st.applyRemux(RemuxSpec::fromJson(st.remuxPresets[narrow(saved[pk.index])])); });
+                    for (auto& f : remux_) f.remux.actions.clear();  // track defaults follow the container and audio mode
+                    break;
+                case PresetPick::Save:
+                    customValue(savedOn >= 0 ? box : L"my preset", at, [this](const std::wstring& name) {
+                        if (name.empty()) return;
+                        updateSetting([&](Settings& st) { st.remuxPresets.set(narrow(name), st.remuxSpec({}).toJson()); });
+                        flash(L"preset saved: " + name, 3000);
+                    });
+                    return;
+                case PresetPick::Delete: {
+                    std::wstring name = saved[pk.index];
+                    updateSetting([&](Settings& st) {
+                        auto& o = st.remuxPresets.o;
+                        o.erase(std::remove_if(o.begin(), o.end(), [&](const auto& kv) { return kv.first == narrow(name); }), o.end());
+                        if (st.remuxDefault == name) st.remuxDefault.clear();
+                    });
+                    flash(L"preset deleted: " + name, 3000);
+                    break;
+                }
+                case PresetPick::Default:
+                    updateSetting([&](Settings& st) { st.remuxDefault = pk.index < 0 ? L"" : saved[pk.index]; });
+                    break;
+                default: return;
+            }
+            relayout();
+        });
+        if (customDone_) placeEdit(E_CUSTOM, editRects_[E_CUSTOM]);
+        y += rh;
+    }
     // One row, as on Convert: container, then audio kept as it is or decoded to linear PCM
     // (exact by default; a fixed depth is optional).
     int x = fieldLabel(a.left, y, L"CONTAINER");
@@ -1103,6 +1162,7 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
             select(0, sel_[0] == id ? RowId{} : id);
             relayout();
         };
+        bg.dbl = act(&MainWindow::startRow);
         int nSel = 0;
         for (char c : g.checked) nSel += c;
         int iy = y + (h - is) / 2;
@@ -1254,7 +1314,8 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
             thumb = g.info.thumb;
             Selection sl = selectFormats(g.info, dlPrefs(view_));
             sub = fmtDuration(g.info.duration) + L"  \u00b7  " + (sl.ok ? sl.brief : L"! " + sl.error) + segText(g.segA[0], g.segB[0]);
-            status = sl.ok && sl.estBytes > 0 ? L"~" + fmtBytes(sl.estBytes) : L"ready";
+            double bytes = downloadBytes(sl, g);
+            status = sl.ok && bytes > 0 ? L"~" + fmtBytes(bytes) : L"size unknown";
             primaryIcon = I_Download;
             primaryTip = L"download (Space)";
             primary = act(&MainWindow::startRow);
@@ -1319,6 +1380,16 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
         select(tab_, sel_[tab_] == id ? RowId{} : id);  // a second click folds the details away
         relayout();
     };
+    bg.dbl = [this, id] {
+        select(tab_, id);
+        withRow(id, [this](const ListRow& x) { rowAction(x); });
+        relayout();
+    };
+    // The header's hint line says what the keyboard and a double click do here.
+    if (r.type != ListRow::Task) bg.tip = primary ? L"click for details; double-click or Enter starts it" : L"click for details";
+    else if (r.task->state == TaskState::Done) bg.tip = L"click for details; double-click or Enter plays the result";
+    else if (r.task->state == TaskState::Failed || r.task->state == TaskState::Canceled) bg.tip = L"click for details; double-click or Enter retries";
+    else bg.tip = L"click for details; Space pauses or resumes";
     int iy = y + (h - is) / 2;
     int ix = right - S(4);
     ix = rowIcon(ix, iy, is, I_Close, closeTip, act(&MainWindow::removeRow)) - gap;
@@ -1337,9 +1408,15 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
     RECT vis{x, y + (h - vh) / 2, x + vw, y + (h - vh) / 2 + vh};
     if (tab_ == 0 && (!thumb.empty() || r.type != ListRow::Task)) {
         Item& th = add(K_Thumb, vis);
-        th.bmp = thumb.empty() ? nullptr : thumbs_.get(thumb);
+        th.bmp = thumb.compare(0, 8, "https://") == 0 || thumb.compare(0, 7, "http://") == 0 ? thumbs_.get(thumb) : nullptr;
     } else {
-        add(K_Chip, vis, chip.empty() ? L"?" : chip);
+        HBITMAP local = nullptr;
+        if (tab_ != 0 && vis.bottom > listView_.top && vis.top < listView_.bottom) {
+            const auto& path = r.type == ListRow::Task ? r.task->source : (tab_ == 2 ? remux_ : conv_)[r.idx].path;
+            local = thumbs_.get("local:" + narrow(path));
+        }
+        if (local) add(K_Thumb, vis).bmp = local;
+        else add(K_Chip, vis, chip.empty() ? L"?" : chip);
     }
     int tx = vis.right + S(18);
     int line1 = y + (h - rh * 2) / 2;
@@ -1644,11 +1721,24 @@ void MainWindow::buildHistory(RECT a) {
     int rh = rowH();
     int y = a.top;
     int x = sectionTitle(a.left, y, L"HISTORY") + S(16);
-    text(x, y, history_.empty() ? L"" : std::to_wstring(history_.size()) + L" downloads, newest first. Click one to show its file.", S_Mid);
     int rx = iconButton(a.right, y, I_Close, false, [this] { setOverlay(Overlay::None); }) - S(12);
-    Settings s = settingsCopy();
-    rx -= tw(L"open downloads folder") + S(20);
-    button(rx, y, L"open downloads folder", [this, d = s.dlDir] { openFolder(d); });
+    auto rb = [&](const std::wstring& l, std::function<void()> fn, unsigned st = 0) {
+        rx -= tw(l) + S(20);
+        button(rx, y, l, std::move(fn), st);
+        rx -= S(8);
+    };
+    rb(L"open downloads folder", [this] { openFolder(settingsCopy().dlDir); });
+    rb(L"clear history", [this] {
+        if (!runConfirm(hwnd_, L"Clear the download history?", L"Forget every entry in this list. The downloaded files stay where they are.",
+                        L"clear history", L"keep it", theme_, fonts_, dpi_))
+            return;
+        if (!clearHistory()) flash(L"Could not clear the history file");
+        history_ = loadHistory(500);
+        historyScroll_ = 0;
+        relayout(true);
+    }, history_.empty() ? S_Disabled : 0);
+    items_.back().tip = L"forget every entry (the files stay)";
+    text(x, y, history_.empty() ? L"" : std::to_wstring(history_.size()) + (history_.size() == 1 ? L" download" : L" downloads") + L", newest first. Click one for its actions.", S_Mid, rx - x - S(12));
     y += rh + S(8);
     if (history_.empty()) {
         emptyState(RECT{a.left, y, a.right, a.bottom}, L"No downloads yet", L"Finished downloads are listed here with their files.");
@@ -1675,8 +1765,19 @@ void MainWindow::buildHistory(RECT a) {
     for (int i = historyScroll_; i < (int)history_.size() && y + rh <= list.bottom; i++) {
         auto& h = history_[i];
         Item& it = add(K_Text, RECT{a.left, y, rowRight, y + rh}, L"", S_Click);
-        std::wstring p = h.path;
-        it.click = [this, p] { openFolder(p); };
+        it.tip = h.url;
+        it.click = [this, h] {
+            int action = popup({L"play", L"show in folder", L"-", L"copy file path", L"copy source link", L"-", L"download it again"}, -1);
+            if (action == 0) openPath(h.path);
+            else if (action == 1) openFolder(h.path);
+            else if (action == 3) copyText(h.path);
+            else if (action == 4) copyText(h.url);
+            else if (action == 6) {
+                setTab(0);
+                SetWindowTextW(edits_[E_URLS], h.url.c_str());
+                SetFocus(edits_[E_URLS]);
+            }
+        };
         bool there = fileExists(h.path);
         add(K_Text, RECT{a.left + S(8), y, colTitle - S(8), y + rh}, h.when.substr(0, 16), S_Mono | S_Mid);
         add(K_Text, RECT{colTitle, y, colFile - S(16), y + rh}, h.title, there ? 0 : S_Mid);

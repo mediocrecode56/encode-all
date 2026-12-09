@@ -56,6 +56,9 @@ json::Value Settings::toJson() const {
     v.set("autoUpdateDeps", autoUpdateDeps);
     v.set("nightlyFallback", nightlyFallback);
     v.set("keepAudioSource", keepAudioSource);
+    v.set("convertDefault", convertDefault);
+    v.set("remuxDefault", remuxDefault);
+    v.set("remuxPresets", remuxPresets);
     v.set("convert", convert.toJson());
     v.set("convertPreset", (int)convertPreset);
     v.set("remuxContainer", (int)remuxContainer);
@@ -78,6 +81,9 @@ json::Value Settings::toJson() const {
 
 void Settings::fromJson(const json::Value& v) {
     Settings d;
+    convertDefault = v["convertDefault"].wstr();
+    remuxDefault = v["remuxDefault"].wstr();
+    if (v["remuxPresets"].isObj()) remuxPresets = v["remuxPresets"];
     dlDir = v["dlDir"].wstr();
     convertDir = v["convertDir"].wstr();
     remuxDir = v["remuxDir"].wstr();
@@ -144,6 +150,14 @@ RemuxSpec Settings::remuxSpec(const RemuxSpec& tracks) const {
     return rs;
 }
 
+void Settings::applyRemux(const RemuxSpec& r) {
+    remuxContainer = r.container;
+    remuxAudio = r.audio;
+    remuxPcmBits = r.pcmBits;
+    remuxAacKbps = r.aacKbps;
+    remuxChannels = r.channels;
+}
+
 bool saveSettings(const Settings& s) { return writeFileAtomic(settingsPath(), json::dump(s.toJson(), true)); }
 
 std::vector<CustomPreset> loadPresets() {
@@ -196,6 +210,12 @@ std::vector<HistoryItem> loadHistory(size_t max) {
         r.push_back({o["when"].wstr(), o["title"].wstr(), o["url"].wstr(), o["path"].wstr()});
     }
     return r;
+}
+
+bool clearHistory() {
+    std::lock_guard<std::mutex> lk(gHistMu);
+    std::wstring p = joinPath(dataDir(), L"history.jsonl");
+    return !fileExists(p) || DeleteFileW(p.c_str());
 }
 
 static std::mutex gLogMu;

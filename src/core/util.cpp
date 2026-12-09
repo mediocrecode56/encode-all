@@ -412,7 +412,13 @@ std::wstring sanitizeFileName(const std::wstring& name) {
     }
     while (!r.empty() && (r.back() == L'.' || r.back() == L' ')) r.pop_back();
     if (r.empty()) r = L"output";
-    if (r.size() > 150) r.resize(150);
+    if (r.size() > 150) {
+        r.resize(150);
+        if (r.back() >= 0xd800 && r.back() <= 0xdbff) r.pop_back();
+    }
+    std::wstring device = lower(trim(r.substr(0, r.find(L'.'))));
+    if (device == L"con" || device == L"prn" || device == L"aux" || device == L"nul" ||
+        (device.size() == 4 && (startsWith(device, L"com") || startsWith(device, L"lpt")) && device[3] >= L'1' && device[3] <= L'9')) r.insert(0, 1, L'_');
     return r;
 }
 

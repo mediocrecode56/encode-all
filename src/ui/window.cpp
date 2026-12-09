@@ -158,6 +158,14 @@ bool MainWindow::create(HINSTANCE inst, int show, const std::vector<std::wstring
     loadSettings(settings_);
     tab_ = settings_.tab;
     presets_ = loadPresets();
+    // Startup presets (Convert and Remux): otherwise both start with the options last used.
+    for (auto& p : presets_)
+        if (!settings_.convertDefault.empty() && p.name == settings_.convertDefault) {
+            settings_.convert = p.spec;
+            settings_.convertPreset = Preset::Custom;
+        }
+    const json::Value& remuxDef = settings_.remuxPresets[narrow(settings_.remuxDefault)];
+    if (!settings_.remuxDefault.empty() && remuxDef.isObj()) settings_.applyRemux(RemuxSpec::fromJson(remuxDef));
     WNDCLASSEXW wc{sizeof wc};
     wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = proc;
@@ -221,7 +229,7 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
     }
     if (m == WM_CHAR && (w == VK_RETURN || w == VK_ESCAPE || w == 1 /* ctrl+a */)) return 0;
-    // Links pasted into the link box are read at once (all of them, one per line or not); other text pastes normally.
+    // Normalize a multi-link paste for the single-line draft. Only Enter or Add submits it.
     if (m == WM_PASTE && id == 100 + E_URLS && SendMessageW(parent, WM_APP_PASTE, 0, 0)) return 0;
     if (m == WM_KILLFOCUS) SendMessageW(parent, WM_COMMAND, MAKEWPARAM(id, 0x7004), (LPARAM)h);
     if (m == WM_CONTEXTMENU) {  // the app's own menu instead of the native edit menu
@@ -266,10 +274,12 @@ void MainWindow::onCreate() {
                     std::lock_guard<std::mutex> lk(capsMu_);
                     return caps_;
                 },
-                [this](bool force) { onQueueNotify(force); });
+                [this](bool) { onQueueNotify(); });
     refreshTasks();
     deps_.startMaintenance(settings_.autoUpdateDeps, false);
     detectEncodersIfNeeded();
+    logLine(L"Started Encode All " EA_VERSION_W L"; restoring pending items");
+    restorePending();
     if (settings_.autoUpdateApp && nowUnix() - settings_.lastAppCheck > 6 * 3600) {
         updateBusy_ = true;
         updateThread_ = std::thread([this] {
@@ -286,8 +296,109 @@ void MainWindow::onCreate() {
     relayout(true);
 }
 
+// Items not started yet survive a normal restart (pending.json): links are read again, playlists keep
+// their entries and checks, files are probed again and keep their track choices.
+void MainWindow::savePending() {
+    json::Value rows = json::Value::array();
+    for (const auto& g : groups_) {
+        json::Value o = json::Value::object();
+        o.set("url", g.url);
+        o.set("order", (long long)g.order);
+        o.set("title", g.title);
+        if (g.playlist) {
+            json::Value entries = json::Value::array();
+            for (size_t i = 0; i < g.entries.size(); ++i) {
+                const YtEntry& e = g.entries[i];
+                json::Value v = json::Value::object();
+                v.set("index", e.index);
+                v.set("id", e.id);
+                v.set("url", e.url);
+                v.set("title", e.title);
+                v.set("thumb", e.thumb);
+                v.set("duration", e.duration);
+                v.set("checked", g.checked[i] != 0);
+                v.set("start", g.segA[i]);
+                v.set("end", g.segB[i]);
+                entries.push(v);
+            }
+            o.set("entries", entries);
+        } else if (!g.segA.empty()) {
+            o.set("start", g.segA.front());
+            o.set("end", g.segB.front());
+        }
+        rows.push(o);
+    }
+    for (int tab : {1, 2})
+        for (const auto& f : tab == 1 ? conv_ : remux_) {
+            json::Value o = json::Value::object();
+            o.set("tab", tab);
+            o.set("path", f.path);
+            o.set("order", (long long)f.order);
+            o.set("remux", f.remux.toJson());
+            rows.push(o);
+        }
+    if (!writeFileAtomic(joinPath(dataDir(), L"pending.json"), json::dump(rows))) logLine(L"Could not save pending items");
+}
+
+void MainWindow::restorePending() {
+    json::Value rows;
+    std::string raw;
+    if (!readFile(joinPath(dataDir(), L"pending.json"), raw) || !json::parse(raw, rows)) return;
+    int initial = tab_;
+    for (auto& o : rows.a) {
+        int tab = (int)o["tab"].integer();
+        int64_t order = o["order"].integer();
+        if (tab == 1 || tab == 2) {
+            std::wstring path = o["path"].wstr();
+            if (path.empty()) continue;
+            auto& files = tab == 1 ? conv_ : remux_;
+            size_t n = files.size();
+            if (fileExists(path)) {
+                addFiles({path}, tab);
+            } else {
+                FileRow f;
+                f.path = path;
+                f.key = nextKey_++;
+                f.busy = false;
+                f.error = L"Source file not found";
+                files.push_back(f);
+            }
+            if (files.size() > n) {
+                files.back().order = order;
+                files.back().remux = RemuxSpec::fromJson(o["remux"]);
+            }
+        } else if (o["entries"].isArr()) {
+            DlGroup g;
+            g.key = nextKey_++;
+            g.order = order;
+            g.playlist = true;
+            g.busy = false;
+            g.url = o["url"].wstr();
+            g.title = o["title"].wstr();
+            for (auto& v : o["entries"].a) {
+                g.entries.push_back({(int)v["index"].integer(), v["id"].str(), v["url"].str(), v["title"].str(), v["thumb"].str(), v["duration"].num()});
+                g.checked.push_back(v["checked"].boolean());
+                g.segA.push_back(v["start"].wstr());
+                g.segB.push_back(v["end"].wstr());
+            }
+            if (!g.entries.empty()) groups_.push_back(std::move(g));
+        } else {
+            size_t n = groups_.size();
+            analyzeText(o["url"].wstr());
+            if (groups_.size() > n) {
+                DlGroup& g = groups_.back();
+                g.order = order;
+                g.segA = {o["start"].wstr()};
+                g.segB = {o["end"].wstr()};
+            }
+        }
+    }
+    tab_ = initial;
+}
+
 void MainWindow::onDestroy() {
     stop_ = true;
+    savePending();
     RevokeDragDrop(hwnd_);
     WINDOWPLACEMENT wp{sizeof wp};
     GetWindowPlacement(hwnd_, &wp);
@@ -305,8 +416,8 @@ void MainWindow::onDestroy() {
     for (auto& w : workers_)
         if (w.t.joinable()) w.t.join();
     if (updateThread_.joinable()) updateThread_.join();
-    if (backBmp_) DeleteObject(backBmp_);
     if (backDc_) DeleteDC(backDc_);
+    if (backBmp_) DeleteObject(backBmp_);
     if (measureDc_) DeleteDC(measureDc_);
     fonts_.destroy();
     PostQuitMessage(0);
@@ -505,6 +616,37 @@ int MainWindow::popup(const std::vector<std::wstring>& opts, const std::vector<i
     return r;
 }
 
+MainWindow::PresetPick MainWindow::presetMenu(const std::vector<std::wstring>& builtin, int builtinOn, const std::vector<std::wstring>& saved, int savedOn,
+                                              const std::wstring& startup) {
+    std::vector<std::wstring> o;
+    std::vector<PresetPick> map;
+    std::vector<int> checks;
+    auto title = [&](const std::wstring& t) {
+        o.push_back(t);
+        map.push_back({});
+    };
+    auto item = [&](const std::wstring& t, PresetPick::Act act, int index, bool on = false) {
+        if (on) checks.push_back((int)o.size());
+        o.push_back(t);
+        map.push_back({act, index});
+    };
+    if (!builtin.empty()) title(L"#BUILT-IN");
+    for (int i = 0; i < (int)builtin.size(); i++) item(builtin[i], PresetPick::Builtin, i, i == builtinOn);
+    if (!saved.empty()) title(L"#SAVED");
+    for (int i = 0; i < (int)saved.size(); i++) item(saved[i], PresetPick::Use, i, i == savedOn);
+    title(L"-");
+    item(L"save current options...", PresetPick::Save, -1);
+    if (!saved.empty()) {
+        title(L"#DELETE");
+        for (int i = 0; i < (int)saved.size(); i++) item(L"delete " + saved[i], PresetPick::Delete, i);
+        title(L"#AT STARTUP");
+        item(L"the options last used", PresetPick::Default, -1, startup.empty());
+        for (int i = 0; i < (int)saved.size(); i++) item(L"start with " + saved[i], PresetPick::Default, i, saved[i] == startup);
+    }
+    int r = popup(o, checks);
+    return r >= 0 && r < (int)map.size() ? map[r] : PresetPick{};
+}
+
 int MainWindow::iconButton(int x, int y, int icon, bool on, std::function<void()> fn) {
     int s = rowH() - S(4);
     Item& it = add(K_Icon, RECT{x - s, y + S(2), x, y + S(2) + s}, L"", S_Click | (on ? S_Invert : 0));
@@ -626,10 +768,12 @@ void MainWindow::onPaint() {
         return;
     }
     if (!backDc_ || backSize_.cx != w || backSize_.cy != h) {
-        if (backBmp_) DeleteObject(backBmp_);
         if (!backDc_) backDc_ = CreateCompatibleDC(dc);
-        backBmp_ = CreateCompatibleBitmap(dc, w, h);
-        SelectObject(backDc_, backBmp_);
+        HBITMAP next = CreateCompatibleBitmap(dc, w, h);
+        if (!next || !backDc_) { if (next) DeleteObject(next); EndPaint(hwnd_, &ps); return; }
+        SelectObject(backDc_, next);
+        if (backBmp_) DeleteObject(backBmp_);
+        backBmp_ = next;
         backSize_ = {w, h};
     }
     HDC m = backDc_;
@@ -792,8 +936,7 @@ bool MainWindow::editFocused() const {
     return false;
 }
 
-void MainWindow::onQueueNotify(bool force) {
-    (void)force;
+void MainWindow::onQueueNotify() {
     if (!queuePosted_.exchange(true)) PostMessageW(hwnd_, WM_APP_QUEUE, 0, 0);
 }
 
@@ -849,11 +992,19 @@ bool MainWindow::preTranslate(MSG& m) {
         relayout();
         return true;
     }
-    if ((k == VK_SPACE || k == VK_DELETE) && !sel_[tab_].empty()) {
+    if ((k == VK_HOME || k == VK_END) && !rowIds_.empty()) {
+        select(tab_, k == VK_HOME ? rowIds_.front() : rowIds_.back());
+        reveal_ = true;
+        relayout();
+        return true;
+    }
+    if ((k == VK_SPACE || k == VK_DELETE || k == VK_RETURN) && !sel_[tab_].empty()) {
         for (auto& r : collectRows(tab_)) {
             if (!(r.id == sel_[tab_])) continue;
             if (k == VK_DELETE) {
                 removeRow(r);
+            } else if (k == VK_RETURN) {
+                rowAction(r);
             } else if (r.type == ListRow::Task) {
                 if (r.task->state == TaskState::Paused) queue_.resume(r.task->id);
                 else if (r.task->state == TaskState::Running || r.task->state == TaskState::Waiting) queue_.pause(r.task->id);
@@ -870,8 +1021,13 @@ bool MainWindow::preTranslate(MSG& m) {
 
 LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
     switch (m) {
-        case WM_CREATE: onCreate(); return 0;
-        case WM_DESTROY: onDestroy(); return 0;
+        case WM_CREATE: onCreate(); AddClipboardFormatListener(hwnd_); PostMessageW(hwnd_, WM_CLIPBOARDUPDATE, 0, 0); return 0;
+        case WM_CLIPBOARDUPDATE:
+            // A YouTube link copied elsewhere waits in the empty link box for Enter (never added by itself);
+            // the app's own copies (copy link, copy path) are left alone.
+            if (GetClipboardOwner() != hwnd_ && !GetWindowTextLengthW(edits_[E_URLS])) pasteLinks(true);
+            return 0;
+        case WM_DESTROY: RemoveClipboardFormatListener(hwnd_); onDestroy(); return 0;
         case WM_CLOSE: {
             int running = queue_.running();
             if (running > 0) {
@@ -970,6 +1126,12 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
             hover_ = hitTest(p);
             SetFocus(hwnd_);
             if (customDone_) commitCustom(false);
+            if (m == WM_LBUTTONDBLCLK && hover_ >= 0 && items_[hover_].dbl) {  // the first click already ran
+                auto fn = items_[hover_].dbl;
+                pressed_ = -1;
+                fn();
+                return 0;
+            }
             pressed_ = hover_ < (int)items_.size() ? hover_ : -1;
             if (pressed_ >= 0) {
                 InvalidateRect(hwnd_, &items_[pressed_].r, FALSE);
@@ -992,13 +1154,6 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
             }
             return 0;
         }
-        case WM_RBUTTONUP:
-            hover_ = hitTest(POINT{GET_X_LPARAM(l), GET_Y_LPARAM(l)});
-            if (hover_ >= 0 && hover_ < (int)items_.size()) {
-                auto fn = items_[hover_].rclick;
-                if (fn) fn();
-            }
-            return 0;
         case WM_MOUSEWHEEL: {
             POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             ScreenToClient(hwnd_, &p);
@@ -1401,7 +1556,7 @@ void MainWindow::analyzeUrls() {
     analyzeText(t);
 }
 
-bool MainWindow::pasteLinks() {
+bool MainWindow::pasteLinks(bool youtubeOnly) {
     std::wstring t;
     if (!OpenClipboard(hwnd_)) return false;
     if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
@@ -1411,8 +1566,17 @@ bool MainWindow::pasteLinks() {
     CloseClipboard();
     // A lone word is typed text, not a link: let it paste.
     std::wstring l = lower(trim(t));
-    if (extractUrls(t).empty() || (!startsWith(l, L"http") && l.find(L'/') == std::wstring::npos && l.find(L'\n') == std::wstring::npos)) return false;
-    analyzeText(t);
+    auto urls = extractUrls(t);
+    if (urls.empty() || (!startsWith(l, L"http") && l.find(L'/') == std::wstring::npos && l.find(L'\n') == std::wstring::npos)) return false;
+    // The links go into the box on one line, for a look before Enter adds them.
+    std::wstring draft;
+    for (const auto& url : urls) {
+        if (youtubeOnly && !isYouTubeUrl(url)) continue;
+        draft += (draft.empty() ? L"" : L" ") + url;
+    }
+    if (draft.empty()) return false;
+    if (youtubeOnly) SetWindowTextW(edits_[E_URLS], draft.c_str());
+    else SendMessageW(edits_[E_URLS], EM_REPLACESEL, TRUE, (LPARAM)draft.c_str());
     return true;
 }
 
@@ -1503,8 +1667,8 @@ void MainWindow::applyResults() {
                     g.title = widen(g.info.title);
                     g.infoFile = r.infoFile;
                     g.checked.assign(1, 1);
-                    g.segA.assign(1, L"");
-                    g.segB.assign(1, L"");
+                    g.segA.resize(1);
+                    g.segB.resize(1);
                 }
                 break;
             }
@@ -1531,11 +1695,23 @@ int MainWindow::queueGroup(DlGroup& g, int onlyEntry, const Settings& s, uint64_
     };
     if (!g.playlist) {
         json::Value spec = makeDownloadSpec(s, g.url, g.infoFile, g.segA.empty() ? L"" : g.segA[0], g.segB.empty() ? L"" : g.segB[0]);
+        spec.set("followDownloadSettings", true);
         spec.set("order", (long long)g.order);
         spec.set("thumb", g.info.thumb);
         note(queue_.add(TaskKind::Download, g.title, spec));
         g.entries.clear();
         return n;
+    }
+    if (onlyEntry < 0) {
+        int count = 0;
+        std::wstring sample;
+        for (size_t i = 0; i < g.entries.size(); ++i) if (g.checked[i]) {
+            if (++count <= 3) sample += L"\n" + widen(g.entries[i].title).substr(0, 90);
+        }
+        if (!count) return 0;
+        auto what = count == (int)g.entries.size() ? L"Entire playlist: " : L"Playlist selection: ";
+        if (!runConfirm(hwnd_, L"Download playlist?", what + std::to_wstring(count) + L" videos\n" + g.title.substr(0, 90) + L"\n" + sample,
+                        L"download", L"cancel", theme_, fonts_, dpi_)) return 0;
     }
     for (size_t i = 0; i < g.entries.size();) {
         bool go = onlyEntry >= 0 ? (int)i == onlyEntry : g.checked[i] != 0;
@@ -1545,6 +1721,7 @@ int MainWindow::queueGroup(DlGroup& g, int onlyEntry, const Settings& s, uint64_
         }
         auto& e = g.entries[i];
         json::Value spec = makeDownloadSpec(s, widen(e.url), L"", g.segA[i], g.segB[i]);
+        spec.set("followDownloadSettings", true);
         spec.set("order", (long long)g.order);
         spec.set("orderSub", e.index);
         spec.set("thumb", e.thumb);
@@ -1661,6 +1838,15 @@ void MainWindow::startRow(const ListRow& r) {
     relayout(true);
 }
 
+// Double click and Enter: start what waits, retry what failed, play what is finished. Running tasks
+// are left alone (Space pauses them).
+void MainWindow::rowAction(const ListRow& r) {
+    if (r.type != ListRow::Task) return startRow(r);
+    const TaskView& t = *r.task;
+    if (t.state == TaskState::Done && !t.output.empty()) openPath(t.output);
+    else if (t.state == TaskState::Failed || t.state == TaskState::Canceled) queue_.retry(t.id);
+}
+
 void MainWindow::startAll(int tab) {
     Settings s = settingsCopy();
     int n = 0;
@@ -1696,6 +1882,32 @@ void MainWindow::startAll(int tab) {
     flash(std::to_wstring(n) + what[tab][n == 1 ? 0 : 1] + L" started");
     refreshTasks();
     relayout(true);
+}
+
+void MainWindow::clearList(int tab) {
+    if (!runConfirm(hwnd_, L"Clear this list?",
+                    L"Remove every item in this list and cancel its unfinished tasks. Finished files and the download history stay.",
+                    L"clear all", L"keep items", theme_, fonts_, dpi_))
+        return;
+    if (tab == 0) groups_.clear();
+    else if (tab == 1) conv_.clear(), convertPlans_.clear();
+    else remux_.clear();
+    for (const auto& t : tasks_)
+        if ((int)t.kind == tab) queue_.remove(t.id);
+    sel_[tab] = {};
+    listScroll_[tab] = 0;
+    refreshTasks();
+    relayout(true);
+}
+
+void MainWindow::retryFailed(int tab) {
+    int n = 0;
+    for (auto& t : tasks_)
+        if ((int)t.kind == tab && t.state == TaskState::Failed) {
+            queue_.retry(t.id);
+            n++;
+        }
+    if (n) flash(std::to_wstring(n) + (n == 1 ? L" task" : L" tasks") + L" retried");
 }
 
 void MainWindow::customValue(const std::wstring& initial, const RECT& at, std::function<void(const std::wstring&)> done) {

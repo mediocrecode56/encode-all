@@ -5,13 +5,13 @@ remux video and audio with yt-dlp, FFmpeg and FFprobe. Paste a link or drop a fi
 best source quality and tells you exactly what will happen before anything runs.
 
 ```
-ENCODE ALL v1.0.7                                                                      _  []  X
+ENCODE ALL v1.0.8                                                                      _  []  X
 [DOWNLOAD 2]  CONVERT   REMUX                                           (history) (log) (settings)
-[ (link)  Paste links, or type one and press Enter                                     paste ]
+[ (link)  Paste links, or type one and press Enter                                 add links ]
 VIDEO       [MP4|MOV|Original]  [H.264|H.265]  QUALITY [extreme|high|normal]
 AUDIO ONLY  [MP3 320|WAV|Original]
 SOUND       CHANNELS [source (5.1) v]
-LINKS  1 ready (~812 MiB)  .  1 running            [pause all]  [download all 1 (v)]
+LINKS  1 ready (~812 MiB)  .  1 running   [clear all]  [pause all]  [download all 1 (v)]
 [thumb]  A video title                                  ~812 MiB    (v) (open) (folder) (x)
          03:12  .  2160p60 AV1 + Opus 5.1 -> MP4 H.264 CRF 16 + AAC
 [thumb]  Another title                          48%  12 MB/s  00:41  (||) (open) (folder) (x)
@@ -38,7 +38,8 @@ LINKS  1 ready (~812 MiB)  .  1 running            [pause all]  [download all 1 
 - AAC, exact PCM or copied audio. WAV, FLAC and MP3 hold one track; use a video target or Remux for multi-track input.
 - Filters, each its own dropdown: PICTURE size (up to 8K or custom), frame rate, pixel format (8/10-bit, 4:2:0/4:2:2/4:4:4), deinterlace (auto, every frame, double rate), rotate or mirror, denoise, sharpen; SOUND channels (source, stereo or mono; the box names what the files hold, such as "source (5.1)"), loudness (-23, -16 or -14 LUFS), sample rate for audio files.
 - Odd frame sizes, rotated phone clips, 192 kHz or surround audio are handled: the plan says what is cropped, turned, resampled or downmixed so the output always plays.
-- Presets: lossless, max quality, balanced, compact, plus your own saved presets.
+- Presets: lossless, max quality, balanced, compact, plus your own saved presets (the box shows a saved preset by name while the options match it). Any saved preset can be the one the app starts with.
+- PICTURE keeps size and frame rate in view; pixel format, deinterlace, rotate, denoise and sharpen fold under "more options", which says how many of them are on.
 - Every plan is labelled **STREAM COPY**, **LOSSLESS ENCODE** or **LOSSY ENCODE**, lists what happens to each stream, estimates the size (variable-bitrate estimates are marked), warns about bitrates above what the source needs, upscaling, bit-depth or chroma loss, and recommends Remux when the codec already matches.
 - Metadata, chapters, colour tags and HDR10 mastering data are carried over.
 
@@ -47,12 +48,19 @@ LINKS  1 ready (~812 MiB)  .  1 running            [pause all]  [download all 1 
 - Audio: **Original** (copied bit-for-bit; exact PCM only where the container cannot hold a track), **Linear PCM** for every track (exact, 16-bit, 24-bit or 32-bit float), or **AAC** 128/192/256/320k (labelled lossy; AAC tracks stay copied; surround gets a rate per channel).
 - CHANNELS (as on Download and Convert): **source** keeps every track as it is; **stereo** or **mono** converts the tracks that differ (AAC in MP4, exact PCM in MOV). A track set to COPY stays bit-for-bit.
 - Every track can be copied, decoded to PCM, encoded to AAC, converted to text subtitles, or excluded. Incompatibilities are listed before you start (with MOV or MP4 one click away when it keeps everything). Nothing is dropped silently.
+- Presets: save the container, audio and channel options under a name, use or delete them, and pick one to start with.
 
 ## One list per section
 Each section has one list: what you added and what is running or finished, newest first. Every row
 starts, pauses (the process tree is suspended), resumes, retries, cancels or removes itself, opens its
 link or file and shows its folder; "download all" (convert all, remux all) starts everything that is ready. A click on a row shows
-its details (plan, tracks, segment, result, log). Concurrency is per kind (Settings); tasks survive
+its details (plan, tracks, segment, result, log); a double click (or Enter) starts it, retries it or plays the result.
+"retry failed" starts every failed task again, "clear all" empties the list after asking (files stay).
+Items not started yet are still there after a restart. A YouTube link copied in another app waits in the empty link box
+for Enter. Finished downloads are named after the video (and the segment, when there is one).
+
+History lists every finished download: play it, show it, copy its path or link, download it again, or clear the whole list
+(the files stay). Concurrency is per kind (Settings); tasks survive
 restarts and updates.
 Outputs are written under a temporary name and renamed only after every stream is checked against
 the plan (codec, size, bit depth, chroma, channels, sample rate, duration) and the start and end decode;
@@ -65,8 +73,9 @@ existing files are never overwritten.
 - Portable mode: put an empty file named `portable` next to `EncodeAll.exe`.
 
 ## Keys
-`Ctrl+1/2/3` sections, `Enter` read the typed link, `Ctrl+Enter` download / convert / remux all, `Ctrl+O` add files, `Ctrl+V` paste links,
-`Ctrl+L` log, `Ctrl+,` settings, `Up/Down` select a row, `Space` start/pause/resume, `F5` retry, `Del` remove (cancel when running), `Esc` close panel.
+`Ctrl+1/2/3` sections, `Enter` add the typed links, `Ctrl+Enter` download / convert / remux all, `Ctrl+O` add files, `Ctrl+V` paste links,
+`Ctrl+L` log, `Ctrl+,` settings, `Up/Down/Home/End` select a row, `Enter` (or double click) start, retry or play the selected row,
+`Space` start/pause/resume, `F5` retry, `Del` remove (cancel when running), `Esc` close panel.
 
 ## Build
 Windows with MinGW-w64 GCC 13+, CMake and Ninja: `.\build.ps1 -Test`. `.\build.ps1 -Release` also needs Inno Setup 6.
