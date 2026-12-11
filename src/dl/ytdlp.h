@@ -44,6 +44,9 @@ struct YtResult {
 };
 
 YtResult parseYtJson(const std::string& json);
+// One stdout line of the flat analysis (-j --flat-playlist --lazy-playlist): a playlist entry (playlist set,
+// at most one entry; position is its 1-based place when the line has no playlist_index) or a single video.
+YtResult parseYtLine(const std::string& line, int position);
 // youtube.com (www, m, music) and youtu.be links: the ones the link box picks up from the clipboard.
 bool isYouTubeUrl(const std::wstring& url);
 std::string pickThumb(const std::vector<std::pair<std::string, int>>& urlsWidths);  // nearest to 320 px, JPEG first
@@ -93,6 +96,7 @@ struct DlOptions {
     int fragments = 8;
 };
 
+// flatPlaylist: -j lines for parseYtLine; otherwise one -J document for parseYtJson.
 std::vector<std::wstring> buildInfoArgs(const std::wstring& url, bool flatPlaylist, const std::wstring& deno, const DlOptions* auth);
 std::vector<std::wstring> buildDownloadArgs(const DlOptions& o);
 

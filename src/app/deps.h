@@ -54,6 +54,7 @@ public:
     void acquire(Dep d);
     void release(Dep d);
     // Blocks until the tool is installed or cancel is set.
+    // False when canceled, stopping, or the tool is missing and its install failed (view(d).error says why).
     bool waitReady(Dep d, const std::atomic<bool>& cancel);
 
 private:

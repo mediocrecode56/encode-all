@@ -13,6 +13,7 @@
 #include <semaphore>
 
 #include "../app/runners.h"
+#include "../dl/analyze.h"
 #include "../core/process.h"
 #include "../core/util.h"
 #include "../media/hwenc.h"
@@ -322,6 +323,8 @@ void MainWindow::savePending() {
                 entries.push(v);
             }
             o.set("entries", entries);
+            if (g.loading) o.set("partial", true);
+            if (!g.note.empty()) o.set("note", g.note);
         } else if (!g.segA.empty()) {
             o.set("start", g.segA.front());
             o.set("end", g.segB.front());
@@ -375,6 +378,7 @@ void MainWindow::restorePending() {
             g.busy = false;
             g.url = o["url"].wstr();
             g.title = o["title"].wstr();
+            g.note = o["partial"].boolean() ? L"Reading stopped when the app closed; add the link again for the rest." : o["note"].wstr();
             for (auto& v : o["entries"].a) {
                 g.entries.push_back({(int)v["index"].integer(), v["id"].str(), v["url"].str(), v["title"].str(), v["thumb"].str(), v["duration"].num()});
                 g.checked.push_back(v["checked"].boolean());
@@ -1325,6 +1329,7 @@ int64_t MainWindow::newOrder() {
 
 void MainWindow::removeGroup(int gi) {
     if (gi < 0 || gi >= (int)groups_.size()) return;
+    *groups_[gi].cancel = true;  // a playlist still being read stops
     groups_.erase(groups_.begin() + gi);
 }
 
@@ -1530,7 +1535,14 @@ void MainWindow::addFiles(const std::vector<std::wstring>& in, int tab) {
             WorkResult r;
             r.type = 2;
             r.key = key;
-            if (!deps_.waitReady(Dep::FFmpeg, stop_)) return;
+            if (!deps_.waitReady(Dep::FFmpeg, stop_)) {
+                if (stop_) return;
+                r.error = L"FFmpeg is not installed: " + deps_.view(Dep::FFmpeg).error;
+                std::lock_guard<std::mutex> lk(resMu_);
+                results_.push_back(std::move(r));
+                PostMessageW(hwnd_, WM_APP_RESULT, 0, 0);
+                return;
+            }
             gProbeSlots.acquire();
             deps_.acquire(Dep::FFmpeg);  // an update never swaps FFprobe under a running probe
             if (!probeFile(deps_.ffprobe(), f, r.media, &stop_)) r.error = r.media.error;
@@ -1595,12 +1607,42 @@ void MainWindow::analyzeText(const std::wstring& text) {
         g.title = u;
         groups_.push_back(g);
         uint64_t key = g.key;
-        spawn([this, key, u, s] {
+        auto cancel = g.cancel;
+        spawn([this, key, u, s, cancel] {
+            auto stopped = [this, cancel] { return stop_ || *cancel; };
+            for (Dep d : {Dep::YtDlp, Dep::Deno}) {
+                if (deps_.waitReady(d, stop_)) continue;
+                if (stop_) return;
+                WorkResult f;
+                f.type = 1;
+                f.key = key;
+                f.error = std::wstring(depName(d)) + L" is not installed: " + deps_.view(d).error;
+                f.hint = L"retry it in Settings, then add the link again";
+                std::lock_guard<std::mutex> lk(resMu_);
+                results_.push_back(std::move(f));
+                PostMessageW(hwnd_, WM_APP_RESULT, 0, 0);
+                return;
+            }
+            gAnalyzeSlots.acquire();
+            bool slot = true;
+            auto freeSlot = [&] {
+                if (slot) gAnalyzeSlots.release();
+                slot = false;
+            };
+            auto post = [this](WorkResult&& r) {
+                {
+                    std::lock_guard<std::mutex> lk(resMu_);
+                    results_.push_back(std::move(r));
+                }
+                PostMessageW(hwnd_, WM_APP_RESULT, 0, 0);
+            };
             WorkResult r;
             r.type = 1;
             r.key = key;
-            if (!deps_.waitReady(Dep::YtDlp, stop_) || !deps_.waitReady(Dep::Deno, stop_)) return;
-            gAnalyzeSlots.acquire();
+            if (stopped()) {
+                freeSlot();
+                return;
+            }
             DlOptions auth;
             auth.cookiesBrowser = s.cookiesBrowser;
             auth.cookiesFile = s.cookiesFile;
@@ -1608,31 +1650,40 @@ void MainWindow::analyzeText(const std::wstring& text) {
             po.env = {{L"PYTHONIOENCODING", L"utf-8"}, {L"PYTHONUTF8", L"1"}};
             deps_.acquire(Dep::YtDlp);
             deps_.acquire(Dep::Deno);
-            auto c = runCapture(deps_.ytdlp(), buildInfoArgs(u, true, deps_.deno(), &auth), po, 180000, &stop_);
+            // Entries go to the list batch by batch as yt-dlp pages through the playlist. Once the first
+            // arrive, the slot is free for other links: a long playlist never holds up the rest.
+            AnalyzeResult a = analyzeLink(deps_.ytdlp(), buildInfoArgs(u, true, deps_.deno(), &auth), po, stopped,
+                                          [&](const std::string& title, std::vector<YtEntry>&& batch) {
+                                              freeSlot();
+                                              WorkResult b;
+                                              b.type = 3;
+                                              b.key = key;
+                                              b.yt.playlist = true;
+                                              b.yt.playlistTitle = title;
+                                              b.yt.entries = std::move(batch);
+                                              post(std::move(b));
+                                          });
             deps_.release(Dep::Deno);
             deps_.release(Dep::YtDlp);
-            gAnalyzeSlots.release();
+            freeSlot();
             if (stop_) return;
-            if (!c.started) {
-                r.error = c.startError;
-            } else if (c.code != 0) {
-                std::wstring msg, hint;
-                classifyError(c.err, msg, hint);
-                r.error = msg.empty() ? L"yt-dlp could not read this link" : msg;
-                r.hint = hint;
+            if (a.canceled) {
+                r.yt.ok = r.yt.playlist = true;
+                r.note = L"Reading stopped at " + std::to_wstring(a.entries) + L" entries.";
+            } else if (!a.started || !a.error.empty()) {
+                r.error = a.error;
+                r.hint = a.hint;
+            } else if (a.video) {
+                r.yt.ok = true;
+                r.yt.info = std::move(a.info);
+                r.infoFile = joinPath(tmpDir(), L"info-" + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(key) + L".json");
+                writeFileAtomic(r.infoFile, a.infoJson);
             } else {
-                r.yt = parseYtJson(c.out);
-                if (!r.yt.ok) r.error = r.yt.error;
-                else if (!r.yt.playlist) {
-                    r.infoFile = joinPath(tmpDir(), L"info-" + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(key) + L".json");
-                    writeFileAtomic(r.infoFile, c.out);
-                }
+                r.yt.ok = r.yt.playlist = true;
+                r.yt.playlistTitle = a.playlistTitle;
+                r.note = a.note;
             }
-            {
-                std::lock_guard<std::mutex> lk(resMu_);
-                results_.push_back(std::move(r));
-            }
-            PostMessageW(hwnd_, WM_APP_RESULT, 0, 0);
+            post(std::move(r));
         });
     }
     tab_ = 0;
@@ -1647,21 +1698,45 @@ void MainWindow::applyResults() {
         std::lock_guard<std::mutex> lk(resMu_);
         rs.swap(results_);
     }
+    if (rs.empty()) return;  // an earlier message already took these
     for (auto& r : rs) {
-        if (r.type == 1) {
+        if (r.type == 3) {  // more entries of a playlist being read
             for (auto& g : groups_) {
                 if (g.key != r.key) continue;
+                if (!g.playlist) {
+                    g.playlist = g.loading = true;
+                    g.busy = false;
+                    g.title = r.yt.playlistTitle.empty() ? g.url : widen(r.yt.playlistTitle);
+                }
+                // New entries follow the checks: checked while every entry so far is.
+                char on = std::all_of(g.checked.begin(), g.checked.end(), [](char c) { return c != 0; }) ? 1 : 0;
+                for (auto& e : r.yt.entries) g.entries.push_back(std::move(e));
+                g.checked.resize(g.entries.size(), on);
+                g.segA.resize(g.entries.size());
+                g.segB.resize(g.entries.size());
+                if (GetFocus() != edits_[E_RANGE]) syncRange(g.key);  // never under the caret of a range being typed
+                break;
+            }
+        } else if (r.type == 1) {
+            for (size_t gi = 0; gi < groups_.size(); gi++) {
+                DlGroup& g = groups_[gi];
+                if (g.key != r.key) continue;
                 g.busy = false;
+                bool wasLoading = g.loading;
+                g.loading = false;
+                if (wasLoading) {  // its entries are in already; whatever went wrong later is a note
+                    g.note = !r.error.empty() ? r.error : r.note;
+                    if (g.entries.empty()) removeGroup((int)gi);
+                    break;
+                }
                 g.error = r.error;
                 g.hint = r.hint;
                 if (!r.error.empty()) break;
                 g.playlist = r.yt.playlist;
                 if (g.playlist) {
                     g.title = widen(r.yt.playlistTitle);
-                    g.entries = r.yt.entries;
-                    g.checked.assign(g.entries.size(), 1);
-                    g.segA.assign(g.entries.size(), L"");
-                    g.segB.assign(g.entries.size(), L"");
+                    g.note = r.note;
+                    if (g.entries.empty()) g.error = L"The playlist has no available entries.";
                 } else {
                     g.info = r.yt.info;
                     g.title = widen(g.info.title);
@@ -1709,8 +1784,9 @@ int MainWindow::queueGroup(DlGroup& g, int onlyEntry, const Settings& s, uint64_
             if (++count <= 3) sample += L"\n" + widen(g.entries[i].title).substr(0, 90);
         }
         if (!count) return 0;
-        auto what = count == (int)g.entries.size() ? L"Entire playlist: " : L"Playlist selection: ";
-        if (!runConfirm(hwnd_, L"Download playlist?", what + std::to_wstring(count) + L" videos\n" + g.title.substr(0, 90) + L"\n" + sample,
+        auto what = count == (int)g.entries.size() ? (g.loading ? L"Every entry read so far: " : L"Entire playlist: ") : L"Playlist selection: ";
+        std::wstring more = g.loading ? L"\nThe playlist is still being read; later entries stay in the list." : L"";
+        if (!runConfirm(hwnd_, L"Download playlist?", what + std::to_wstring(count) + L" videos\n" + g.title.substr(0, 90) + L"\n" + sample + more,
                         L"download", L"cancel", theme_, fonts_, dpi_)) return 0;
     }
     for (size_t i = 0; i < g.entries.size();) {
@@ -1823,7 +1899,7 @@ void MainWindow::startRow(const ListRow& r) {
         DlGroup& g = groups_[r.idx];
         if (g.busy || !g.error.empty()) return;
         queueGroup(g, r.type == ListRow::Head ? -1 : r.entry, s, &id);
-        if (g.entries.empty()) removeGroup(r.idx);
+        if (g.entries.empty() && !g.loading) removeGroup(r.idx);
         else syncRange(g.key);
     } else {
         auto& list = tab_ == 2 ? remux_ : conv_;
@@ -1858,8 +1934,8 @@ void MainWindow::startAll(int tab) {
                 continue;
             }
             n += queueGroup(g, -1, s, nullptr);
-            if (g.entries.empty()) {
-                groups_.erase(groups_.begin() + i);
+            if (g.entries.empty() && !g.loading) {
+                removeGroup((int)i);
             } else {
                 syncRange(g.key);
                 i++;  // a playlist keeps its unchecked entries
@@ -1889,7 +1965,10 @@ void MainWindow::clearList(int tab) {
                     L"Remove every item in this list and cancel its unfinished tasks. Finished files and the download history stay.",
                     L"clear all", L"keep items", theme_, fonts_, dpi_))
         return;
-    if (tab == 0) groups_.clear();
+    if (tab == 0) {
+        for (auto& g : groups_) *g.cancel = true;
+        groups_.clear();
+    }
     else if (tab == 1) conv_.clear(), convertPlans_.clear();
     else remux_.clear();
     for (const auto& t : tasks_)

@@ -31,6 +31,8 @@ public:
                std::wstring* err = nullptr);
     // Collects stdout raw instead of line by line (yt-dlp -J, ffprobe JSON). Use before start().
     void captureStdout(std::string* sink) { rawOut_ = sink; }
+    // Hands stdout over raw, chunk by chunk from the reader thread (lines of any length). Use before start().
+    void streamStdout(std::function<void(const char*, size_t)> fn) { rawFn_ = std::move(fn); }
     int wait();  // exit code once the process ended and both pipes drained
     bool waitFor(unsigned ms);
     void kill();
@@ -45,6 +47,7 @@ private:
     std::thread tOut_, tErr_;
     LineFn onLine_;
     std::string* rawOut_ = nullptr;
+    std::function<void(const char*, size_t)> rawFn_;
     std::atomic<bool> suspended_{false};
     std::mutex mu_;
     int code_ = -1;

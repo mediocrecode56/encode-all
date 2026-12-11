@@ -5,7 +5,7 @@ remux video and audio with yt-dlp, FFmpeg and FFprobe. Paste a link or drop a fi
 best source quality and tells you exactly what will happen before anything runs.
 
 ```
-ENCODE ALL v1.0.8                                                                      _  []  X
+ENCODE ALL v1.0.9                                                                      _  []  X
 [DOWNLOAD 2]  CONVERT   REMUX                                           (history) (log) (settings)
 [ (link)  Paste links, or type one and press Enter                                 add links ]
 VIDEO       [MP4|MOV|Original]  [H.264|H.265]  QUALITY [extreme|high|normal]
@@ -19,7 +19,7 @@ LINKS  1 ready (~812 MiB)  .  1 running   [clear all]  [pause all]  [download al
 ```
 
 ## Download
-- Videos, playlists (thumbnails, durations, checkboxes, ranges like `1-5,8`, start one entry or all checked) and segments (start/end per item).
+- Videos, playlists (entries appear as they are read, up to 10,000; thumbnails, durations, checkboxes, ranges like `1-5,8`, start one entry or all checked, even while the rest is still loading) and segments (start/end per item).
 - The best source streams are always chosen and fetched bit-for-bit: highest resolution, then frame rate, then HDR, then codec (prefer H.264/AAC sources at equal quality if you like).
 - **VIDEO**
   - **MP4**: then H.264 or H.265 + AAC 320 kb/s. QUALITY extreme / high / normal = CRF 12 / 14 / 16, preset slow, on the fastest encoder here (see Convert). Streams already in that codec (and AAC audio) are copied untouched.

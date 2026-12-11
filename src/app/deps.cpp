@@ -191,6 +191,8 @@ bool Deps::waitReady(Dep d, const std::atomic<bool>& cancel) {
     std::unique_lock<std::mutex> lk(mu_);
     while (!st_[(int)d].present) {
         if (cancel || stop_) return false;
+        // A failed install is not retried by itself: waiting on it would hang (Settings > Tools retries).
+        if (!st_[(int)d].busy && !st_[(int)d].error.empty()) return false;
         cv_.wait_for(lk, std::chrono::milliseconds(250));
     }
     return true;

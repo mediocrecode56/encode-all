@@ -67,33 +67,65 @@ bool isYouTubeUrl(const std::wstring& url) {
     return host == L"youtube.com" || host == L"www.youtube.com" || host == L"m.youtube.com" || host == L"music.youtube.com" || host == L"youtu.be";
 }
 
+// A playlist entry: flat ("_type": "url") or, from some extractors, a full info dict, whose "url" is
+// then a media URL and its page is "webpage_url".
+static bool entryOf(const json::Value& e, int position, YtEntry& en) {
+    if (!e.isObj()) return false;  // deleted/private entries come back as null
+    en.index = (int)e["playlist_index"].num(position);
+    if (en.index < 1) en.index = position;  // rows, the range box and segments key on it
+    en.id = e["id"].str();
+    bool flat = e["_type"].str() == "url" || e["_type"].str() == "url_transparent";
+    en.url = flat ? e["url"].str() : e["webpage_url"].str(e["original_url"].str());
+    if (en.url.empty()) en.url = flat ? e["webpage_url"].str() : e["url"].str();
+    if (en.url.empty() && e["ie_key"].str() == "Youtube" && !en.id.empty()) en.url = "https://www.youtube.com/watch?v=" + en.id;
+    en.title = e["title"].str(en.id);
+    en.duration = e["duration"].num(0);
+    en.thumb = thumbOf(e);
+    if (en.thumb.empty() && e["ie_key"].str() == "Youtube" && !en.id.empty()) en.thumb = "https://i.ytimg.com/vi/" + en.id + "/mqdefault.jpg";
+    return !en.url.empty();
+}
+
+static YtResult fromValue(const json::Value& v);
+
 YtResult parseYtJson(const std::string& text) {
-    YtResult r;
     json::Value v;
     std::string err;
     if (!json::parse(text, v, &err)) {
+        YtResult r;
         r.error = L"yt-dlp returned unreadable data (" + widen(err) + L")";
         return r;
     }
+    return fromValue(v);
+}
+
+YtResult parseYtLine(const std::string& line, int position) {
+    json::Value v;
+    std::string err;
+    YtResult r;
+    if (!json::parse(line, v, &err) || !v.isObj()) {
+        r.error = L"yt-dlp returned unreadable data (" + widen(err) + L")";
+        return r;
+    }
+    // An entry of a playlist carries its place in it; a single video does not.
+    if (v["_type"].str() == "url" || v["_type"].str() == "url_transparent" || !v["playlist_index"].isNull()) {
+        r.playlist = r.ok = true;
+        r.playlistTitle = v["playlist_title"].str(v["playlist"].str(v["playlist_id"].str()));
+        YtEntry en;
+        if (entryOf(v, position, en)) r.entries.push_back(en);
+        return r;
+    }
+    return fromValue(v);
+}
+
+static YtResult fromValue(const json::Value& v) {
+    YtResult r;
     if (v["_type"].str() == "playlist" || v.has("entries")) {
         r.playlist = true;
         r.playlistTitle = v["title"].str(v["id"].str());
         int i = 0;
         for (auto& e : v["entries"].a) {
-            i++;
-            if (e.isNull()) continue;  // deleted/private entries come back as null
             YtEntry en;
-            en.index = (int)e["playlist_index"].num(i);
-            if (en.index < 1) en.index = i;  // rows, the range box and segments key on it
-            en.id = e["id"].str();
-            en.url = e["url"].str();
-            if (en.url.empty()) en.url = e["webpage_url"].str();
-            if (en.url.empty() && e["ie_key"].str() == "Youtube" && !en.id.empty()) en.url = "https://www.youtube.com/watch?v=" + en.id;
-            en.title = e["title"].str(en.id);
-            en.duration = e["duration"].num(0);
-            en.thumb = thumbOf(e);
-            if (en.thumb.empty() && e["ie_key"].str() == "Youtube" && !en.id.empty()) en.thumb = "https://i.ytimg.com/vi/" + en.id + "/mqdefault.jpg";
-            if (!en.url.empty()) r.entries.push_back(en);
+            if (entryOf(e, ++i, en)) r.entries.push_back(en);
         }
         r.ok = true;
         if (r.entries.empty()) {
@@ -398,9 +430,10 @@ static void authArgs(std::vector<std::wstring>& a, const DlOptions& o) {
 }
 
 std::vector<std::wstring> buildInfoArgs(const std::wstring& url, bool flat, const std::wstring& deno, const DlOptions* auth) {
-    std::vector<std::wstring> a = {L"--ignore-config", L"--color", L"never", L"-J", L"--no-warnings"};
-    if (flat) a.push_back(L"--flat-playlist");
-    else a.push_back(L"--no-playlist");
+    std::vector<std::wstring> a = {L"--ignore-config", L"--color", L"never", L"--no-warnings"};
+    // Flat: one JSON line per entry as each page arrives (--lazy-playlist), not one document at the end.
+    if (flat) a.insert(a.end(), {L"-j", L"--flat-playlist", L"--lazy-playlist"});
+    else a.insert(a.end(), {L"-J", L"--no-playlist"});
     if (!deno.empty()) a.insert(a.end(), {L"--js-runtimes", L"deno:" + deno});
     if (auth) authArgs(a, *auth);
     a.insert(a.end(), {L"--", url});

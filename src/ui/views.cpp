@@ -1202,7 +1202,16 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
             };
         }
         x += cw + S(14);
-        text(x, ty, std::to_wstring(nSel) + L"/" + std::to_wstring(g.entries.size()) + L"  " + g.title, S_Mid, ix - x - S(10));
+        if (g.loading) {
+            x = button(x, ty, L"stop reading", [this, key] {
+                for (auto& gg : groups_)
+                    if (gg.key == key) *gg.cancel = true;
+            });
+            items_.back().tip = L"keep the entries read so far and stop reading the playlist";
+            x += S(4);
+        }
+        std::wstring state = g.loading ? L"  \u00b7  reading\u2026" : g.note.empty() ? L"" : L"  \u00b7  " + g.note;
+        text(x, ty, std::to_wstring(nSel) + L"/" + std::to_wstring(g.entries.size()) + L"  " + g.title + state, S_Mid, ix - x - S(10));
         hline(left, right, y + h - 1);
         return h;
     }

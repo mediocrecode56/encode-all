@@ -56,7 +56,10 @@ struct DlGroup {
     int64_t order = 0;  // list position (newest first), carried into the tasks it starts
     std::wstring url;
     bool busy = true, playlist = false;
+    bool loading = false;  // a playlist whose entries are still arriving
+    std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);  // stops its reading
     std::wstring error, hint, title;
+    std::wstring note;  // a playlist read only in part: why
     YtInfo info;
     std::wstring infoFile;
     std::vector<YtEntry> entries;
@@ -97,10 +100,10 @@ struct ListRow {
 };
 
 struct WorkResult {
-    int type = 0;  // 1 analyse, 2 probe
+    int type = 0;  // 1 analyse (final), 2 probe, 3 playlist entries (more may follow)
     uint64_t key = 0;
     YtResult yt;
-    std::wstring infoFile, error, hint;
+    std::wstring infoFile, error, hint, note;
     MediaInfo media;
 };
 

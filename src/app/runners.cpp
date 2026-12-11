@@ -47,6 +47,17 @@ std::wstring downloadStem(const std::wstring& title, const std::wstring& secA, c
     return base;
 }
 
+// The Unix time a file was last written (0 if it is missing), so an analysis left waiting for hours
+// is not taken as fresh: its format URLs expire.
+static long long fileAgeBase(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) return 0;
+    ULARGE_INTEGER u;
+    u.LowPart = fa.ftLastWriteTime.dwLowDateTime;
+    u.HighPart = fa.ftLastWriteTime.dwHighDateTime;
+    return (long long)(u.QuadPart / 10000000ULL) - 11644473600LL;
+}
+
 json::Value makeDownloadSpec(const Settings& s, const std::wstring& url, const std::wstring& infoFile, const std::wstring& a,
                              const std::wstring& b) {
     json::Value v = json::Value::object();
@@ -65,7 +76,7 @@ json::Value makeDownloadSpec(const Settings& s, const std::wstring& url, const s
     if (s.dlOut != DlOut::Original && s.dlOut != DlOut::AudioOriginal) v.set("channels", s.dlChannels);
     if (!infoFile.empty()) {
         v.set("infoFile", infoFile);
-        v.set("infoTime", (long long)nowUnix());
+        v.set("infoTime", (long long)fileAgeBase(infoFile));  // when the link was read, not when it was started
     }
     if (!a.empty()) v.set("sectionStart", a);
     if (!b.empty()) v.set("sectionEnd", b);
@@ -128,13 +139,17 @@ static RunResult fail(const std::wstring& e, const std::wstring& hint = L"") {
     return r;
 }
 
-static bool waitTools(RunCtx& c, std::initializer_list<Dep> deps) {
+// Empty when every tool is there; otherwise why not ("Canceled" or the failed install).
+static std::wstring waitTools(RunCtx& c, std::initializer_list<Dep> deps) {
     for (Dep d : deps) {
         if (c.deps.ready(d)) continue;
         c.stage(std::wstring(L"waiting for ") + depName(d) + L" to install");
-        if (!c.deps.waitReady(d, c.t.cancel)) return false;
+        if (!c.deps.waitReady(d, c.t.cancel)) {
+            std::wstring e = c.t.cancel ? L"" : c.deps.view(d).error;
+            return e.empty() ? L"Canceled" : std::wstring(depName(d)) + L" is not installed: " + e;
+        }
     }
-    return true;
+    return L"";
 }
 
 static void deleteDownloadLeftovers(const std::wstring& dir, const std::wstring& stemName) {
@@ -376,7 +391,7 @@ RunResult runDownload(RunCtx& c) {
         c.saveSpec();
     }
     DlOut out = (DlOut)std::clamp((int)sp["out"].num(0), 0, 5);
-    if (!waitTools(c, {Dep::YtDlp, Dep::FFmpeg, Dep::Deno})) return fail(L"Canceled");
+    if (auto why = waitTools(c, {Dep::YtDlp, Dep::FFmpeg, Dep::Deno}); !why.empty()) return fail(why);
     Hold hy(c.deps, Dep::YtDlp), hf(c.deps, Dep::FFmpeg), hd(c.deps, Dep::Deno);
     DlOptions o;
     o.cookiesBrowser = c.settings.cookiesBrowser;
@@ -670,7 +685,7 @@ static RunResult runEncodeTask(RunCtx& c, bool remux) {
     json::Value sp = c.spec();
     std::wstring input = sp["input"].wstr();
     if (!fileExists(input)) return fail(L"Source file not found: " + input, L"It was moved or deleted.");
-    if (!waitTools(c, {Dep::FFmpeg})) return fail(L"Canceled");
+    if (auto why = waitTools(c, {Dep::FFmpeg}); !why.empty()) return fail(why);
     Hold hf(c.deps, Dep::FFmpeg);
     c.stage(L"analysing");
     MediaInfo mi;

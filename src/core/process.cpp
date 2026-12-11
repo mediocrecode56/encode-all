@@ -133,6 +133,10 @@ void Process::reader(void* pipe, bool isErr) {
             rawOut_->append(buf, got);
             continue;
         }
+        if (!isErr && rawFn_) {
+            rawFn_(buf, got);
+            continue;
+        }
         for (DWORD i = 0; i < got; i++) {
             char c = buf[i];
             if (c == '\n' || c == '\r') {

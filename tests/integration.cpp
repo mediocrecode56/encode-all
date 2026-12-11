@@ -13,6 +13,7 @@
 #include "../src/app/settings.h"
 #include "../src/core/process.h"
 #include "../src/core/util.h"
+#include "../src/dl/analyze.h"
 #include "../src/media/hwenc.h"
 #include "../src/media/probe.h"
 
@@ -873,9 +874,29 @@ int wmain(int argc, wchar_t** argv) {
         probeFile(gDeps.ffprobe(), t.output, m);
         printf("    segment duration %.2f s\n", m.duration);
         CHECK(m.duration > 5 && m.duration < 11, "segment length roughly 7 s (cut at keyframes, no re-encode)");
-        auto pl = runCapture(gDeps.ytdlp(), buildInfoArgs(L"https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI", true, gDeps.deno(), nullptr), {}, 300000);
-        YtResult pr = parseYtJson(pl.out);
-        CHECK(pr.ok && pr.playlist && pr.entries.size() > 5 && !pr.entries[0].thumb.empty(), "playlist analysis lists entries with thumbnails");
+        std::vector<YtEntry> plEntries;
+        int batches = 0;
+        AnalyzeResult pr = analyzeLink(gDeps.ytdlp(), buildInfoArgs(L"https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI", true, gDeps.deno(), nullptr), {},
+                                       nullptr, [&](const std::string&, std::vector<YtEntry>&& b) {
+                                           batches++;
+                                           for (auto& e : b) plEntries.push_back(std::move(e));
+                                       });
+        CHECK(pr.error.empty() && !pr.video && plEntries.size() > 5 && !plEntries[0].thumb.empty() && !pr.playlistTitle.empty(),
+              "playlist analysis lists entries with thumbnails");
+        // A channel of thousands: the first entries come within seconds, long before the end.
+        ULONGLONG t0 = GetTickCount64(), firstAt = 0;
+        int seen = 0;
+        AnalyzeResult ch = analyzeLink(gDeps.ytdlp(), buildInfoArgs(L"https://www.youtube.com/@LinusTechTips/videos", true, gDeps.deno(), nullptr), {},
+                                       [&] { return seen >= 300; }, [&](const std::string&, std::vector<YtEntry>&& b) {
+                                           if (!firstAt) firstAt = GetTickCount64() - t0;
+                                           seen += (int)b.size();
+                                       });
+        printf("    channel: first entries after %llu ms, %d read before stopping\n", firstAt, seen);
+        CHECK(ch.canceled && seen >= 300 && firstAt > 0 && firstAt < 20000, "a huge channel streams its entries (first within 20 s)");
+        std::vector<YtEntry> none;
+        AnalyzeResult one = analyzeLink(gDeps.ytdlp(), buildInfoArgs(url, true, gDeps.deno(), nullptr), {}, nullptr,
+                                        [&](const std::string&, std::vector<YtEntry>&& b) { none.insert(none.end(), b.begin(), b.end()); });
+        CHECK(one.video && none.empty() && !one.info.formats.empty() && parseYtJson(one.infoJson).ok, "a single video reads as one info document");
     }
     q.shutdown();
 

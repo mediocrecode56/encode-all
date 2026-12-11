@@ -10,6 +10,7 @@ Native Windows downloader, converter and remuxer around yt-dlp, FFmpeg and FFpro
 - AAC rates via `aacKbpsFor`/`aacSampleRate`. 4:2:0, 4:2:2 and DNxHR crop odd sizes to even; rotation is applied before size math.
 - Performance: no timers while idle, repaint only changed rectangles, FFmpeg at below-normal priority, all work off the UI thread. Runners read specs only through `RunCtx::spec()`/`specSet()`.
 - UI: monochrome, no colours, no animation. Sizes are `S()` design units (`kUiScale`); fonts and icons are sized separately, never shrunk with the scale. Text widths are measured (`tw`). Every menu, dropdown and confirmation is the app's own (`src/ui/menu.cpp`), never native menus or `MessageBox`; only file pickers stay native. `relayout()` never nests (`building_`). Row actions look up their row by `RowId` (`withRow`). The playlist RANGE speaks playlist numbers (`YtEntry::index`).
+- Links are read streamed (`analyzeLink`: `-j --flat-playlist --lazy-playlist`, entries posted in batches, capped at `kPlaylistMax`), never as one `-J` document: a big playlist must show entries at once and never block the UI or the analysis slots.
 - Tests never share the app's data (`setDataDir(build\test-data)`); never put a `portable` file in `build\`.
 - Updates never touch running tasks: tool swaps wait for idle, app updates apply at next start. Tool swaps are atomic with leases.
 

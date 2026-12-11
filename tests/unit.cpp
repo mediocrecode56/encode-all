@@ -10,6 +10,7 @@
 #include "../src/core/json.h"
 #include "../src/core/net.h"
 #include "../src/core/util.h"
+#include "../src/dl/analyze.h"
 #include "../src/dl/ytdlp.h"
 #include "../src/media/encode.h"
 #include "../src/media/hwenc.h"
@@ -253,6 +254,10 @@ static void testFormats() {
 }
 
 static void testYtArgs() {
+    auto info = buildInfoArgs(L"https://example.com/list", true, L"", nullptr);
+    CHECK(hasArg(info, L"-j") && hasArg(info, L"--lazy-playlist") && hasArg(info, L"--flat-playlist") && !hasArg(info, L"-J"));
+    info = buildInfoArgs(L"https://example.com/v", false, L"", nullptr);
+    CHECK(hasArg(info, L"-J") && hasArg(info, L"--no-playlist") && !hasArg(info, L"--lazy-playlist"));
     DlOptions o;
     o.url = L"https://example.com/v";
     o.outDir = L"C:\\Out";
@@ -287,6 +292,54 @@ static void testYtArgs() {
     CHECK(classifyError("ERROR: [youtube] x: Video unavailable", m, h) == DlError::Unavailable);
     CHECK(classifyError("ERROR: Unable to download webpage: <urlopen error timed out>", m, h) == DlError::Network);
     CHECK(classifyError("OSError: [Errno 28] No space left on device", m, h) == DlError::Disk);
+}
+
+// The streamed analysis: one -j line per playlist entry, or one for a single video.
+static void testPlaylistLines() {
+    YtResult e = parseYtLine(R"({"_type":"url","ie_key":"Youtube","id":"abc","url":"https://www.youtube.com/watch?v=abc","title":"One","playlist_index":7,"playlist_title":"List"})", 1);
+    CHECK(e.ok && e.playlist && e.entries.size() == 1 && e.entries[0].index == 7 && e.playlistTitle == "List");
+    CHECK(e.entries[0].thumb == "https://i.ytimg.com/vi/abc/mqdefault.jpg");
+    // A full info dict inside a playlist: its "url" is media, the page is webpage_url.
+    YtResult f = parseYtLine(R"({"id":"x","title":"Full","url":"https://cdn.example/x.mp4","webpage_url":"https://example.com/x","playlist_index":2,"playlist":"P"})", 2);
+    CHECK(f.ok && f.playlist && f.entries.size() == 1 && f.entries[0].url == "https://example.com/x" && f.playlistTitle == "P");
+    YtResult n = parseYtLine(R"({"_type":"url","url":"https://example.com/y","playlist_index":null})", 5);
+    CHECK(n.ok && n.playlist && n.entries.size() == 1 && n.entries[0].index == 5);
+    YtResult v = parseYtLine(R"({"id":"v","title":"Video","formats":[{"format_id":"18","vcodec":"avc1","acodec":"mp4a","height":360}],"playlist_index":null})", 1);
+    CHECK(v.ok && !v.playlist && v.info.formats.size() == 1);
+    YtResult live = parseYtLine(R"({"id":"v","live_status":"is_live","formats":[]})", 1);
+    CHECK(!live.ok && !live.playlist && !live.error.empty());
+    CHECK(!parseYtLine("not json", 1).ok);
+
+    // analyzeLink over a canned stdout: batches arrive, the cap holds, a single video is kept whole.
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    std::wstring file = std::wstring(tmp) + L"ea-unit-lines.txt";
+    std::wstring cmd = L"C:\\Windows\\System32\\cmd.exe";
+    auto run = [&](const std::string& body, std::vector<YtEntry>& got, std::string& title, std::function<bool()> cancel = nullptr) {
+        writeFileAtomic(file, body);
+        got.clear();
+        return analyzeLink(cmd, {L"/c", L"type", file}, {}, cancel, [&](const std::string& t, std::vector<YtEntry>&& b) {
+            title = t;
+            for (auto& x : b) got.push_back(std::move(x));
+        }, 10, 20000);
+    };
+    std::string body, title;
+    for (int i = 1; i <= kPlaylistMax + 5; i++)
+        body += R"({"_type":"url","url":"https://example.com/)" + std::to_string(i) + R"(","playlist_index":)" + std::to_string(i) + R"(,"playlist_title":"Big"})" + "\r\n";
+    std::vector<YtEntry> got;
+    AnalyzeResult a = run(body, got, title);
+    CHECK(a.started && !a.video && a.capped && a.error.empty() && !a.note.empty());
+    CHECK((int)got.size() == kPlaylistMax && a.entries == kPlaylistMax && title == "Big" && got.back().index == kPlaylistMax);
+    a = run(body.substr(0, body.find('\n') + 1), got, title);
+    CHECK(a.error.empty() && got.size() == 1 && !a.capped && a.note.empty());
+    std::string big(1 << 21, 'a');  // longer than any line Process splits itself
+    a = run(R"({"id":"v","title":")" + big + R"(","formats":[{"format_id":"18","vcodec":"avc1","acodec":"mp4a"}]})", got, title);
+    CHECK(a.video && got.empty() && a.info.title.size() == big.size() && a.infoJson.size() > big.size());
+    a = run("", got, title);
+    CHECK(!a.video && got.empty() && !a.error.empty());
+    a = run(body, got, title, [] { return true; });
+    CHECK(a.canceled);
+    DeleteFileW(file.c_str());
 }
 
 static void testPlans() {
@@ -685,6 +738,7 @@ int wmain() {
     testCompat();
     testFormats();
     testYtArgs();
+    testPlaylistLines();
     testPlans();
     testEdges();
     testMisc();
