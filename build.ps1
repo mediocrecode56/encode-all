@@ -17,9 +17,22 @@ if ($LASTEXITCODE) { throw 'CMake configure failed' }
 if ($LASTEXITCODE) { throw 'Build failed' }
 Write-Host "built EncodeAll $version"
 # The latest build also goes to the project root (EncodeAll.exe, git-ignored) for the owner to run.
-# Not portable there: it uses %LOCALAPPDATA%\Encode All. A running copy is left alone.
-try { Copy-Item "$build\EncodeAll.exe" "$root\EncodeAll.exe" -Force; Write-Host "copied to $root\EncodeAll.exe" }
-catch { Write-Warning "EncodeAll.exe in the project root is in use; close it and build again to update it" }
+# Not portable there: it uses %LOCALAPPDATA%\Encode All. A running copy is renamed aside (Windows lets a
+# running exe be renamed, not overwritten), so the next start is always the new build.
+$rootExe = Join-Path $root 'EncodeAll.exe'
+$prev = "$rootExe.prev"
+if (Test-Path $prev) { Remove-Item $prev -Force -ErrorAction SilentlyContinue }
+try { Copy-Item "$build\EncodeAll.exe" $rootExe -Force }
+catch {
+  if (Test-Path $prev) { $prev = "$rootExe.prev-$(Get-Date -Format yyyyMMddHHmmss)" }
+  Move-Item $rootExe $prev -Force
+  Copy-Item "$build\EncodeAll.exe" $rootExe -Force
+  Write-Warning "EncodeAll.exe was running: the open window is still the old build; the next start is $version"
+}
+$got = (Get-Item $rootExe).VersionInfo.FileVersion
+if ($got -ne $version) { throw "the root EncodeAll.exe reports $got, expected $version" }
+Write-Host "copied to $rootExe"
+Get-ChildItem $root -Filter 'EncodeAll.exe.prev-*' | Remove-Item -Force -ErrorAction SilentlyContinue
 if ($Test -or $Release) {
   & "$build\unit_tests.exe"
   if ($LASTEXITCODE) { throw 'Unit tests failed' }

@@ -119,6 +119,7 @@ private:
     LRESULT handle(UINT m, WPARAM w, LPARAM l);
     void onCreate();
     void onDestroy();
+    void applyUpdateIfIdle();
     void savePending();
     void restorePending();
     void onPaint();
@@ -325,6 +326,7 @@ private:
     std::vector<Worker> workers_;
     std::thread updateThread_;
     std::atomic<bool> updateBusy_{false};
+    bool updateApplying_ = false;
     uint64_t nextKey_ = 1;
     bool timerOn_ = false;
     bool building_ = false;  // inside build(): relayout() is ignored

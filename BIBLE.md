@@ -12,7 +12,7 @@ Native Windows downloader, converter and remuxer around yt-dlp, FFmpeg and FFpro
 - UI: monochrome, no colours, no animation. Sizes are `S()` design units (`kUiScale`); fonts and icons are sized separately, never shrunk with the scale. Text widths are measured (`tw`). Every menu, dropdown and confirmation is the app's own (`src/ui/menu.cpp`), never native menus or `MessageBox`; only file pickers stay native. `relayout()` never nests (`building_`). Row actions look up their row by `RowId` (`withRow`). The playlist RANGE speaks playlist numbers (`YtEntry::index`).
 - Links are read streamed (`analyzeLink`: `-j --flat-playlist --lazy-playlist`, entries posted in batches, capped at `kPlaylistMax`), never as one `-J` document: a big playlist must show entries at once and never block the UI or the analysis slots.
 - Tests never share the app's data (`setDataDir(build\test-data)`); never put a `portable` file in `build\`.
-- Updates never touch running tasks: tool swaps wait for idle, app updates apply at next start. Tool swaps are atomic with leases.
+- Updates never touch running tasks: tool swaps wait for idle, app updates are checked at every start and applied (restart in place) once nothing runs, waits or is paused. The project-root `EncodeAll.exe` is always the latest build (`build.ps1` renames a running one aside and checks the copied version). Tool swaps are atomic with leases.
 
 ## Dependencies (downloaded at first run, never bundled)
 - yt-dlp (`SHA2-256SUMS`; nightly only after an extraction failure on stable), FFmpeg/FFprobe (`yt-dlp/FFmpeg-Builds`, `checksums.sha256`), Deno (`.sha256sum`, `extractHash`). Download, verify, unzip with System32 `tar.exe`, self-test, `current` → `previous`. No GitHub API.
@@ -28,4 +28,4 @@ Native Windows downloader, converter and remuxer around yt-dlp, FFmpeg and FFpro
 ## Release
 - Version: `src/version.h` (`EA_VERSION`, `EA_VERSION_W`, `EA_VERSION_NUM`) and CHANGELOG.md.
 - Steps: `.\build.ps1 -Release`, unit, integration and update tests, WinTest launch check, CHANGELOG, commit, tag `v<version>`, `git push origin main v<version>` (owner's yes). GitHub Actions `release.yml` builds and uploads Setup, win64 zip and `SHA256SUMS` to public `mediocrecode56/encode-all`; confirm it is not a draft and has all three.
-- App update: verified zip, exe renamed `.old`, new one used next start; a third unhealthy start restores `.old`.
+- App update: verified zip, exe renamed `.old`, new one started in its place once the queue is idle; a third unhealthy start restores `.old`.

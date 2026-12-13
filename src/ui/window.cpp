@@ -285,7 +285,8 @@ void MainWindow::onCreate() {
     detectEncodersIfNeeded();
     logLine(L"Started Encode All " EA_VERSION_W L"; restoring pending items");
     restorePending();
-    if (settings_.autoUpdateApp && nowUnix() - settings_.lastAppCheck > 6 * 3600) {
+    // Every start checks (one small request): an update found now is applied at once while nothing runs.
+    if (settings_.autoUpdateApp) {
         updateBusy_ = true;
         updateThread_ = std::thread([this] {
             for (int i = 0; i < 40 && !stop_; i++) Sleep(100);  // let the window settle first; quits promptly on close
@@ -999,6 +1000,15 @@ bool MainWindow::editFocused() const {
     return false;
 }
 
+// A verified update waits only while the queue has work: once nothing runs, waits or is paused, the
+// new version starts in place of this one (after any tool install or update finishes) (pending rows and the queue are saved on the way out).
+void MainWindow::applyUpdateIfIdle() {
+    if (updateApplying_ || !updater_.state().staged || queue_.busy() || deps_.maintaining()) return;
+    updateApplying_ = true;
+    logLine(L"restarting into the downloaded update");
+    if (AppUpdater::relaunch()) DestroyWindow(hwnd_);
+}
+
 void MainWindow::onQueueNotify() {
     if (!queuePosted_.exchange(true)) PostMessageW(hwnd_, WM_APP_QUEUE, 0, 0);
 }
@@ -1271,6 +1281,7 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
                 queuePosted_ = false;
                 refreshTasks();
                 relayout();
+                applyUpdateIfIdle();
             } else if (w == T_FLASH) {
                 KillTimer(hwnd_, T_FLASH);
                 flash_.clear();
@@ -1298,16 +1309,18 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
             queuePosted_ = false;
             refreshTasks();
             relayout();
+            applyUpdateIfIdle();
             return 0;
         }
         case WM_APP_DEPS:
             detectEncodersIfNeeded();
             queue_.kick();
             relayout();
+            applyUpdateIfIdle();
             return 0;
         case WM_APP_RESULT: applyResults(); return 0;
         case WM_APP_THUMB: relayout(); return 0;
-        case WM_APP_UPDATE: relayout(); return 0;
+        case WM_APP_UPDATE: relayout(); applyUpdateIfIdle(); return 0;
         case WM_APP_CAPS: convertPlans_.clear(); detectEncodersIfNeeded(); relayout(); return 0;
         case WM_APP_EDITMENU: editMenu((HWND)w, l); return 0;
         case WM_APP_PASTE: return pasteLinks() ? 1 : 0;

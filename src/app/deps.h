@@ -48,6 +48,7 @@ public:
     bool rollback(Dep d, std::wstring& note);
     bool startRepair(bool rebuild, std::vector<std::wstring> recentErrors, const Settings& settings);
     bool repairing() const { return repairing_; }
+    bool maintaining() const { return maintaining_; }  // installing or updating tools in the background
     std::vector<std::wstring> repairReport() const;
 
     // Tasks hold a tool while it runs so it is never swapped underneath them.

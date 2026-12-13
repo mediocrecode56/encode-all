@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.11 - 2026-12-13
+- Updates arrive when you open the app: it checks for a new version at every start (it checked at most every 6 hours, so a release published after the last check waited for a later start), and once the update is downloaded and verified it restarts into the new version as soon as no task is running, waiting or paused; pending rows and the queue come back. With work in the queue, it waits until the queue is idle. A version that failed to start and was rolled back is never downloaded again, so a broken release cannot loop.
+- Build: the project-root EncodeAll.exe is always the latest build. A running copy is renamed aside instead of being left at the old version, and the build fails if the copy does not report the new version.
+
 ## 1.0.10 - 2026-12-13
 - Audio fix (slow, low-pitched sound): a source with 192 kHz PCM converted to MP4 kept its PCM, written as MP4 `ipcm`. FFmpeg writes it correctly, but most players refuse PCM in MP4 or play it at the wrong rate, so it sounded slowed down and dark. MP4 now never carries PCM: audio MP4 cannot copy becomes AAC (labelled lossy) in Convert, Remux and downloads, and PCM needs MOV (picking PCM on an MP4 target, or Remux's Linear PCM, switches to MOV and says so). AAC is written at 48 or 44.1 kHz: rates above 48 kHz (which AAC players do not decode) are resampled, so 88.2/96/176.4/192 kHz no longer reach an AAC track. Surround layouts AAC cannot name exactly (5.1(side)) are kept as AAC 5.1 with every channel, with a note; MOV keeps them exactly.
 - Audio processing: every resample uses the SoX resampler at 28-bit precision (FFmpeg's default resampler was used before); rounding to 16-bit (WAV, FLAC, PCM) adds triangular dither instead of truncating. The plan line no longer says "loudness" when only a resample was planned.

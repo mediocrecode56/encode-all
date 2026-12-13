@@ -1,4 +1,4 @@
-# End-to-end self-update test on the host, no window shown: a fake newer build (9.9.9) is served
+# End-to-end self-update test on the host (the last part shows the app window for a few seconds): a fake newer build (9.9.9) is served
 # from a local HTTP folder; the current build stages it, then failed starts must restore the old exe.
 # Run after .\build.ps1:  powershell -NoProfile -File tests\update-test.ps1
 $ErrorActionPreference = 'Stop'
@@ -61,6 +61,32 @@ try {
   Check ((& $exe --version | Out-String).Trim() -eq $version) "exe is $version again"
   Check (Test-Path "$exe.bad") 'failed build kept as EncodeAll.exe.bad for inspection'
   Check (-not (Test-Path "$install\data\update.json")) 'marker cleared'
+  & $exe --update-now | Out-Null
+  Check ($LASTEXITCODE -eq 2) 'a rolled-back version is never staged again'
+
+  Write-Host '[an open window restarts into the update while idle]'
+  # Shows the app window for a few seconds. Tools are hard links to this PC's installed ones (no download).
+  Remove-Item "$install\data\update-rejected.txt", "$exe.old", "$exe.bad" -Force -ErrorAction SilentlyContinue
+  $userDeps = Join-Path $env:LOCALAPPDATA 'Encode All\deps'
+  if (Test-Path $userDeps) {
+    Get-ChildItem $userDeps -Recurse -File | ForEach-Object {
+      $dst = Join-Path "$install\data\deps" $_.FullName.Substring($userDeps.Length + 1)
+      New-Item -ItemType Directory -Force (Split-Path $dst) | Out-Null
+      if ($_.Name -like '*.json') { Copy-Item $_.FullName $dst } else { New-Item -ItemType HardLink -Path $dst -Target $_.FullName | Out-Null }
+    }
+  }
+  [IO.File]::WriteAllText("$install\data\settings.json", '{"autoUpdateApp": true, "autoUpdateDeps": false}')
+  Start-Process $exe -WindowStyle Minimized | Out-Null
+  $log = "$install\data\encodeall.log"
+  $ok = $false
+  for ($i = 0; $i -lt 120 -and -not $ok; $i++) {
+    Start-Sleep -Milliseconds 500
+    $ok = (Test-Path $log) -and ((Get-Content $log -Raw) -match 'Started Encode All 9\.9\.9')
+  }
+  Check $ok 'the running window restarted itself as 9.9.9'
+  Check ((Get-Content $log -Raw) -match 'restarting into the downloaded update') 'logged the restart'
+  Get-Process EncodeAll -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$install*" } | Stop-Process -Force
+  Start-Sleep -Seconds 1
 } finally {
   if ($py) { Stop-Process -Id $py.Id -Force -ErrorAction SilentlyContinue }
   Remove-Item Env:\EA_UPDATE_BASE -ErrorAction SilentlyContinue

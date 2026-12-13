@@ -5,7 +5,7 @@ remux video and audio with yt-dlp, FFmpeg and FFprobe. Paste a link or drop a fi
 best source quality and tells you exactly what will happen before anything runs.
 
 ```
-ENCODE ALL v1.0.10                                                                     _  []  X
+ENCODE ALL v1.0.11                                                                     _  []  X
 [DOWNLOAD 2]  CONVERT   REMUX                                           (history) (log) (settings)
 [ (link)  Paste links, or type one and press Enter                                 add links ]
 VIDEO       [MP4|MOV|Original]  [H.264|H.265]  QUALITY [extreme|high|normal]
@@ -70,7 +70,7 @@ existing files are never overwritten.
 ## Install and updates
 - Run `EncodeAll-Setup-<version>.exe` (per user, no admin). First start downloads yt-dlp, FFmpeg and Deno from their official releases and verifies them; no Python, PATH or manual steps.
 - Tools update in the background and never while a task uses them; the previous version is kept for rollback. Settings shows clickable tool warnings, Auto Repair and a report. Rebuild tools asks first and replaces only managed tool files, not your preferences, media, queue or history.
-- Encode All updates itself from GitHub Releases (SHA-256 checked) and switches on the next start; if a new version fails to start twice, the previous one comes back.
+- Encode All updates itself from GitHub Releases (SHA-256 checked) checking at every start; a verified update restarts the app into the new version as soon as no task is running, waiting or paused (pending items come back); if a new version fails to start twice, the previous one comes back.
 - Portable mode: put an empty file named `portable` next to `EncodeAll.exe`.
 
 ## Keys

@@ -42,6 +42,8 @@ bool parseReleaseSums(const std::string& sums, std::string& version, std::string
 }
 
 static std::wstring markerPath() { return joinPath(dataDir(), L"update.json"); }
+// A version that was rolled back is never staged again (an update that cannot start must not loop).
+static std::wstring rejectedPath() { return joinPath(dataDir(), L"update-rejected.txt"); }
 
 bool AppUpdater::startupGuard(bool relaunchOld) {
     std::string t;
@@ -61,6 +63,7 @@ bool AppUpdater::startupGuard(bool relaunchOld) {
         DeleteFileW(bad.c_str());
         if (MoveFileExW(exe.c_str(), bad.c_str(), MOVEFILE_REPLACE_EXISTING) && MoveFileExW(old.c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
             DeleteFileW(markerPath().c_str());
+            writeFileAtomic(rejectedPath(), to);
             logLine(L"update to " + widen(to) + L" failed to start twice; restored the previous version");
             if (relaunchOld) relaunch();
             return true;
@@ -125,6 +128,11 @@ void AppUpdater::checkAndStage(const std::atomic<bool>& stop) {
     }
     if (compareVersions(version, EA_VERSION) <= 0) {
         set(L"up to date");
+        return;
+    }
+    std::string rejected;
+    if (readFile(rejectedPath(), rejected) && trim(rejected) == version) {
+        set(L"", L"version " + widen(version) + L" failed to start here before; download it from the releases page");
         return;
     }
     std::wstring dir = joinPath(joinPath(dataDir(), L"update"), widen(version));
