@@ -186,11 +186,23 @@ private:
     // The PRESET dropdown of Convert (built-in and saved) and Remux (saved): use, save, delete, or the
     // preset to start with (index -1: the options last used).
     struct PresetPick {
-        enum Act { None, Builtin, Use, Save, Delete, Default } act = None;
+        enum Act { None, Builtin, Use, Save } act = None;
         int index = -1;
     };
-    PresetPick presetMenu(const std::vector<std::wstring>& builtin, int builtinOn, const std::vector<std::wstring>& saved, int savedOn,
-                          const std::wstring& startup);
+    PresetPick presetMenu(const std::vector<std::wstring>& builtin, int builtinOn, const std::vector<std::wstring>& saved, int savedOn);
+    // The PRESET row's buttons for the saved preset in use (`active`, empty: none): save changes into it,
+    // rename, delete (asks first), start with it; and save the current options as a new preset.
+    struct PresetRow {
+        std::vector<std::wstring> names;  // every saved preset
+        std::wstring active;              // the saved preset in use
+        bool edited = false;              // the options differ from it
+        std::wstring startup;             // the preset the app starts with
+        std::function<void(const std::wstring&)> save;  // create or overwrite with the current options; becomes the one in use
+        std::function<void(const std::wstring&, const std::wstring&)> rename;
+        std::function<void(const std::wstring&)> remove;
+        std::function<void(const std::wstring&)> setStartup;  // "" = the options last used
+    };
+    void presetActions(int x, int& y, const RECT& a, const PresetRow& row);
     int rowH() const { return fonts_.lineH; }
     int barH() const { return S(40); }  // the top bar: drag area, title, window buttons (Weekly-style chrome)
     int itemH() const { return rowH() * 2 + S(30); }  // a list row: two lines beside its thumbnail, with room above and below

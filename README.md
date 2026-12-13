@@ -5,7 +5,7 @@ remux video and audio with yt-dlp, FFmpeg and FFprobe. Paste a link or drop a fi
 best source quality and tells you exactly what will happen before anything runs.
 
 ```
-ENCODE ALL v1.0.9                                                                      _  []  X
+ENCODE ALL v1.0.10                                                                     _  []  X
 [DOWNLOAD 2]  CONVERT   REMUX                                           (history) (log) (settings)
 [ (link)  Paste links, or type one and press Enter                                 add links ]
 VIDEO       [MP4|MOV|Original]  [H.264|H.265]  QUALITY [extreme|high|normal]
@@ -32,23 +32,24 @@ LINKS  1 ready (~812 MiB)  .  1 running   [clear all]  [pause all]  [download al
 
 ## Convert
 - Any input FFmpeg reads. Targets: H.264, H.265 (MP4 or MOV), DNxHR LB, SQ, HQ, HQX, 444 (MOV), copy video, FLAC, MP3, WAV.
-- Encoder: automatically the fastest that works on your PC: NVENC, then Quick Sync, then AMF (each tested with a real encode), then software x264/x265. Settings can pin one; lossless stays on x264/x265.
+- Encoder: automatically the fastest that works on your PC: NVENC, then Quick Sync, then AMF (each tested with a real encode), then software x264/x265. **CPU only** (on the Convert options, the same as Settings > Encoding) always uses x264/x265: slower, but the smallest file for a given quality. Lossless stays on x264/x265.
+- Quality per bit: an average or maximum bitrate with x264/x265 is encoded in two passes, so the bits go to the scenes that need them and the size lands on target. NVENC uses full-resolution multipass, 32-frame lookahead, spatial and temporal adaptive quantisation and B-frame references where the GPU accepts them (tested at startup). H.265 from an 8-bit source encodes at 10-bit (Main 10): smaller at the same quality and no banding. No sharpening or other filters are ever added.
 - Separate CRF and Mbps controls: quality or lossless, average bitrate target, or maximum video bitrate cap. The footer estimates the pending outputs. MP4 and MOV always use Faststart.
 - Choose a portrait, landscape, source-aspect or custom canvas. Fit keeps the whole image, Fill crops to cover, Stretch changes proportions, and Centered crops or pads without zoom. Preview renders a random frame with the selected filters; it does not simulate compression or HDR playback.
-- AAC, exact PCM or copied audio. WAV, FLAC and MP3 hold one track; use a video target or Remux for multi-track input.
+- AAC, exact PCM or copied audio. MP4 never carries PCM (most players refuse it or play it slow and low): audio MP4 cannot copy becomes AAC, and PCM needs a MOV target. AAC is written at 48 or 44.1 kHz (players decode AAC up to 48 kHz), resampled with the SoX resampler; rounding to 16-bit is dithered. WAV, FLAC and MP3 hold one track; use a video target or Remux for multi-track input.
 - Filters, each its own dropdown: PICTURE size (up to 8K or custom), frame rate, pixel format (8/10-bit, 4:2:0/4:2:2/4:4:4), deinterlace (auto, every frame, double rate), rotate or mirror, denoise, sharpen; SOUND channels (source, stereo or mono; the box names what the files hold, such as "source (5.1)"), loudness (-23, -16 or -14 LUFS), sample rate for audio files.
 - Odd frame sizes, rotated phone clips, 192 kHz or surround audio are handled: the plan says what is cropped, turned, resampled or downmixed so the output always plays.
-- Presets: lossless, max quality, balanced, compact, plus your own saved presets (the box shows a saved preset by name while the options match it). Any saved preset can be the one the app starts with.
+- Presets: lossless, max quality, balanced, compact, plus your own. The saved preset in use has buttons beside the box: **save changes** (once the options differ; the box says "edited"), **rename**, **delete** (asks first) and **at startup**; **save as new** keeps the current options under a new name.
 - PICTURE keeps size and frame rate in view; pixel format, deinterlace, rotate, denoise and sharpen fold under "more options", which says how many of them are on.
 - Every plan is labelled **STREAM COPY**, **LOSSLESS ENCODE** or **LOSSY ENCODE**, lists what happens to each stream, estimates the size (variable-bitrate estimates are marked), warns about bitrates above what the source needs, upscaling, bit-depth or chroma loss, and recommends Remux when the codec already matches.
 - Metadata, chapters, colour tags and HDR10 mastering data are carried over.
 
 ## Remux
 - Change container without re-encoding: MP4 or MOV.
-- Audio: **Original** (copied bit-for-bit; exact PCM only where the container cannot hold a track), **Linear PCM** for every track (exact, 16-bit, 24-bit or 32-bit float), or **AAC** 128/192/256/320k (labelled lossy; AAC tracks stay copied; surround gets a rate per channel).
+- Audio: **Original** (copied bit-for-bit; where the container cannot hold a track, exact PCM in MOV and AAC in MP4), **Linear PCM** for every track (MOV only; exact, 16-bit, 24-bit or 32-bit float), or **AAC** 128/192/256/320k (labelled lossy; AAC tracks stay copied; surround gets a rate per channel).
 - CHANNELS (as on Download and Convert): **source** keeps every track as it is; **stereo** or **mono** converts the tracks that differ (AAC in MP4, exact PCM in MOV). A track set to COPY stays bit-for-bit.
 - Every track can be copied, decoded to PCM, encoded to AAC, converted to text subtitles, or excluded. Incompatibilities are listed before you start (with MOV or MP4 one click away when it keeps everything). Nothing is dropped silently.
-- Presets: save the container, audio and channel options under a name, use or delete them, and pick one to start with.
+- Presets: save the container, audio and channel options under a name; save changes, rename, delete or start with the one in use, as on Convert.
 
 ## One list per section
 Each section has one list: what you added and what is running or finished, newest first. Every row

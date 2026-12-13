@@ -68,8 +68,8 @@ void applyPreset(ConvertSpec& s, Preset p) {
         return;
     }
     switch (p) {
-        case Preset::Lossless:  // nothing that changes a pixel or a sample
-            s.vcodec = VCodec::H264; s.rate = RateMode::Lossless; s.speed = "veryfast";
+        case Preset::Lossless:  // nothing that changes a pixel or a sample; MOV keeps any audio exact (PCM)
+            s.vcodec = VCodec::H264; s.rate = RateMode::Lossless; s.speed = "veryfast"; s.container = Container::MOV;
             s.acodec = ACodec::Copy; s.width = s.height = 0; s.fps = 0; s.pixFmt.clear();
             s.deinterlace = s.rotate = s.denoise = s.sharpen = s.loudness = s.channels = 0;
             break;
@@ -395,6 +395,38 @@ static std::string nvencPreset(const std::string& s) {
     return "p1";
 }
 
+std::vector<std::wstring> nvencTunedArgs(const std::wstring& idx) {
+    return {L"-multipass:" + idx, L"fullres", L"-rc-lookahead:" + idx, L"32", L"-spatial-aq:" + idx, L"1", L"-temporal-aq:" + idx, L"1",
+            L"-bf:" + idx, L"3", L"-b_ref_mode:" + idx, L"middle"};
+}
+
+// The first pass of a two-pass encode: the same streams and options, analysis only (nothing is written
+// but the pass log), so the stream indexes of every per-stream option still match.
+static std::vector<std::wstring> firstPassArgs(const std::vector<std::wstring>& args) {
+    std::vector<std::wstring> r;
+    for (size_t i = 0; i < args.size(); i++) {
+        const std::wstring& a = args[i];
+        bool hasValue = i + 1 < args.size();
+        if ((a == L"-movflags" || a == L"-f") && hasValue) {
+            i++;
+            continue;
+        }
+        if (startsWith(a, L"-pass:") && hasValue) {
+            r.insert(r.end(), {a, L"1"});
+            i++;
+            continue;
+        }
+        if (startsWith(a, L"-x265-params:") && hasValue) {
+            r.insert(r.end(), {a, replaceAll(args[i + 1], L"pass=2", L"pass=1")});
+            i++;
+            continue;
+        }
+        r.push_back(a);
+    }
+    r.insert(r.end(), {L"-f", L"null"});
+    return r;
+}
+
 // ---------- audio helpers ----------
 
 static bool floatAudio(const StreamInfo& a) {
@@ -415,11 +447,27 @@ int aacKbpsFor(int quality, int channels) {
     return std::min(512, quality * channels / 4);
 }
 
+// Players decode AAC at 8 to 48 kHz (Media Foundation, browsers and phones refuse or mis-play 88.2 kHz and
+// above), and above 48 kHz AAC only spends bits on inaudible bands: higher rates go to 48 or 44.1 kHz.
 int aacSampleRate(int sr) {
-    static const int ok[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000};
+    static const int ok[] = {48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000};
     for (int r : ok)
         if (r == sr) return sr;
     return sr > 0 && sr % 11025 == 0 ? 44100 : 48000;
+}
+
+// High-quality resampling (SoX resampler, 28-bit precision); FFmpeg's default -ar path is a shorter filter.
+static std::string resampleTo(int rate) { return "aresample=" + std::to_string(rate) + ":resampler=soxr:precision=28"; }
+
+static void appendFilter(std::string& chain, const std::string& f) { chain += (chain.empty() ? "" : ",") + f; }
+
+// Rounding to 16-bit adds triangular dither (FFmpeg truncates otherwise, which distorts quiet passages).
+static const char* kDither16 = "aresample=osf=s16:dither_method=triangular";
+static bool needsDither16(const StreamInfo& a, int outBits) {
+    if (outBits != 16) return false;
+    if (floatAudio(a)) return true;
+    int d = a.bitsPerSample ? a.bitsPerSample : (a.sampleFmt == "s16" || a.sampleFmt == "s16p" || a.sampleFmt == "u8" || a.sampleFmt == "u8p") ? 16 : 24;
+    return d > 16;
 }
 
 static int mp3SampleRate(int sr) {
@@ -450,8 +498,7 @@ static std::string audioFilter(const ConvertSpec& s, int rate) {
     if (!s.loudness) return "";
     const char* target[] = {"", "-23", "-16", "-14"};
     std::string f = std::string("loudnorm=I=") + target[s.loudness] + ":TP=-1.5:LRA=11";
-    f += ",aresample=" + std::to_string(rate > 0 ? rate : 48000);
-    return f;
+    return f + "," + resampleTo(rate > 0 ? rate : 48000);
 }
 
 static std::wstring loudnessName(int l) { return l == 1 ? L"-23 LUFS" : l == 2 ? L"-16 LUFS" : l == 3 ? L"-14 LUFS" : L""; }
@@ -500,8 +547,9 @@ static double addAac(Plan& p, const StreamInfo& st, const std::wstring& idx, int
     p.args.insert(p.args.end(), {L"-c:" + idx, L"aac", L"-b:" + idx, I(kbps) + L"k"});
     remixArgs(p, idx, st.channels, wantCh, filter);
     if (sr && sr != st.sampleRate) {
-        p.args.insert(p.args.end(), {L"-ar:" + idx, I(sr)});
-        p.warnings.push_back(describeStream(st) + L": AAC cannot store " + I(st.sampleRate) + L" Hz; resampled to " + I(sr) + L" Hz.");
+        if (filter.find("aresample=") == std::string::npos) appendFilter(filter, resampleTo(sr));
+        p.warnings.push_back(describeStream(st) + L": " + I(st.sampleRate) + L" Hz resampled to " + I(sr) +
+                             L" Hz for AAC (players decode AAC at up to 48 kHz; a higher rate plays slow and low or not at all).");
     }
     if (!filter.empty()) p.args.insert(p.args.end(), {L"-filter:" + idx, W(filter)});
     what = L"AAC " + I(kbps) + L" kb/s" + (wantCh ? L", " + remixText(st, wantCh) : ch != st.channels ? L" " + chName(ch) : L"") +
@@ -601,8 +649,12 @@ static Plan planAudioTarget(const MediaInfo& m, const ConvertSpec& s) {
         int depth = s.bitDepth ? s.bitDepth : (srcFloat ? 24 : (a.bitsPerSample ? a.bitsPerSample : 16));
         if (depth > 24) depth = 24;
         p.args.insert(p.args.end(), {L"-c:0", L"flac", L"-compression_level:0", I(s.flacLevel)});
-        if (depth <= 16) p.args.insert(p.args.end(), {L"-sample_fmt:0", L"s16"});
-        else p.args.insert(p.args.end(), {L"-sample_fmt:0", L"s32", L"-bits_per_raw_sample:0", I(depth)});
+        if (depth <= 16) {
+            p.args.insert(p.args.end(), {L"-sample_fmt:0", L"s16"});
+            if (needsDither16(a, 16)) appendFilter(filter, kDither16);
+        } else {
+            p.args.insert(p.args.end(), {L"-sample_fmt:0", L"s32", L"-bits_per_raw_sample:0", I(depth)});
+        }
         bps = (double)(sr ? sr : 48000) * (ch ? ch : 2) * depth * 0.6;
         p.estVariable = true;
         line = L"audio: FLAC level " + I(s.flacLevel) + L", " + I(depth) + L"-bit";
@@ -618,6 +670,7 @@ static Plan planAudioTarget(const MediaInfo& m, const ConvertSpec& s) {
         ex.codec = "flac";
     } else {
         std::string codec = pcmCodecFor(a, s.bitDepth);
+        if (codec == "pcm_s16le" && needsDither16(a, 16)) appendFilter(filter, kDither16);
         p.encoder = W(codec);
         p.args.insert(p.args.end(), {L"-c:0", W(codec)});
         bps = pcmBitrate(a, codec, sr, ch);
@@ -633,11 +686,11 @@ static Plan planAudioTarget(const MediaInfo& m, const ConvertSpec& s) {
     }
     p.cls = copied ? QualityClass::Copy : lossless ? QualityClass::Lossless : QualityClass::Lossy;
     if (resample) {
-        p.args.insert(p.args.end(), {L"-ar:0", I(sr)});
+        if (filter.find("aresample=") == std::string::npos) appendFilter(filter, resampleTo(sr));
         line += L", resampled to " + I(sr) + L" Hz";
         if (s.sampleRate) p.warnings.push_back(L"Resampling changes every sample (not lossless).");
     }
-    if (!filter.empty()) line += L", loudness " + loudnessName(s.loudness);
+    if (s.loudness) line += L", loudness " + loudnessName(s.loudness);
     if (remix) {
         remixArgs(p, L"0", a.channels, ch, filter);
         line += L", " + remixText(a, ch);
@@ -796,6 +849,10 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
             }
             // Pixel format.
             std::string wantPix = s.pixFmt.empty() ? st.pixFmt : s.pixFmt;
+            // H.265 from an 8-bit 4:2:0 source encodes at 10-bit (Main 10): the same pixels in higher internal
+            // precision, which needs fewer bits for the same picture and avoids banding in gradients.
+            bool promoted = s.pixFmt.empty() && s.vcodec == VCodec::H265 && s.rate != RateMode::Lossless && (st.pixFmt == "yuv420p" || st.pixFmt == "nv12");
+            if (promoted) wantPix = "yuv420p10le";
             if (s.vcodec == VCodec::DNxHR_HQX) wantPix = s.pixFmt.empty() || pixFmtDepth(s.pixFmt) < 10 ? "yuv422p10le" : s.pixFmt;
             else if (s.vcodec == VCodec::DNxHR_444) wantPix = "yuv444p10le";
             else if (isDnxhr(s.vcodec)) wantPix = "yuv422p";
@@ -803,6 +860,8 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
             if (pix.empty()) pix = "yuv420p";
             int srcDepth = st.bitDepth ? st.bitDepth : pixFmtDepth(st.pixFmt);
             int outDepth = pixFmtDepth(pix);
+            promoted = promoted && outDepth > 8;
+            if (promoted) vc.said.push_back(L"10-bit encode (smaller at the same quality, no banding)");
             std::string srcCh = pixFmtChroma(st.pixFmt), outCh = pixFmtChroma(pix);
             if (srcDepth > outDepth)
                 p.warnings.push_back(L"Bit depth drops from " + I(srcDepth) + L" to " + I(outDepth) + L" bits (" + W(enc) + L" + " + W(pix) +
@@ -857,6 +916,7 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
             // Rate control.
             std::wstring rateText;
             double vbps = 0;
+            bool twoPassHere = false;
             bool lossless = s.rate == RateMode::Lossless && !isDnxhr(s.vcodec);
             if (isDnxhr(s.vcodec)) {
                 p.args.insert(p.args.end(), {L"-profile:" + idx, W(dnxhrProfile(s.vcodec))});
@@ -887,8 +947,18 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
                 }
                 if (contains(enc, "nvenc")) p.args.insert(p.args.end(), {L"-rc:" + idx, L"vbr"});
                 if (enc == "libx264" || enc == "libx265") p.args.insert(p.args.end(), {L"-preset:" + idx, W(s.speed)});
-                else if (contains(enc, "nvenc")) p.args.insert(p.args.end(), {L"-preset:" + idx, W(nvencPreset(s.speed))});
-                rateText = (s.maxBitrate ? L"maximum " : L"average target ") + fmtBitrate(vbps);
+                else if (contains(enc, "nvenc")) {
+                    p.args.insert(p.args.end(), {L"-preset:" + idx, W(nvencPreset(s.speed)), L"-tune:" + idx, L"hq"});
+                    if (caps.has(enc + "+tuned")) for (auto& a : nvencTunedArgs(idx)) p.args.push_back(a);
+                }
+                // A bitrate is best spent with two passes: the first measures every scene, the second
+                // gives the hard ones the bits the easy ones do not need, and the size lands on target.
+                if ((enc == "libx264" || enc == "libx265") && !p.twoPass) {
+                    p.twoPass = true;
+                    twoPassHere = true;
+                    if (enc == "libx264") p.args.insert(p.args.end(), {L"-pass:" + idx, L"2", L"-passlogfile:" + idx, L"{PASSLOG}"});
+                }
+                rateText = (s.maxBitrate ? L"maximum " : L"average target ") + fmtBitrate(vbps) + (twoPassHere ? L", two-pass" : L"");
                 anyLossy = true;
                 double src = m.videoBitrate();
                 if (src > 0) {
@@ -905,6 +975,7 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
                     rateText = L"CRF " + I(q);
                 } else if (contains(enc, "nvenc")) {
                     p.args.insert(p.args.end(), {L"-preset:" + idx, W(nvencPreset(s.speed)), L"-tune:" + idx, L"hq", L"-rc:" + idx, L"vbr", L"-cq:" + idx, I(std::clamp(q + 1, 1, 51)), L"-b:" + idx, L"0"});
+                    if (caps.has(enc + "+tuned")) for (auto& a : nvencTunedArgs(idx)) p.args.push_back(a);
                     rateText = L"CQ " + I(std::clamp(q + 1, 1, 51));
                 } else if (contains(enc, "qsv")) {
                     p.args.insert(p.args.end(), {L"-preset:" + idx, W(s.speed == "ultrafast" || s.speed == "superfast" ? std::string("veryfast") : s.speed == "placebo" ? std::string("veryslow") : s.speed),
@@ -917,7 +988,7 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
                     rateText = L"QP " + I(std::clamp(q + 2, 0, 51));
                 }
                 double bpp = 0.14 * std::pow(2.0, (18.0 - q) / 6.0) * (s.vcodec == VCodec::H265 ? 0.55 : 1.0);
-                if (outDepth > 8) bpp *= 1.1;
+                if (outDepth > 8 && !promoted) bpp *= 1.1;
                 vbps = bpp * tw * th * (tfps > 0 ? tfps : 30);
                 double src = m.videoBitrate();
                 if (src > 0 && codecEfficiency(st.codec) < 3) {
@@ -930,6 +1001,7 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
             if (enc == "libx265") {
                 std::string xp = "log-level=error";
                 if (lossless) xp += ":lossless=1";
+                if (twoPassHere) xp += ":pass=2:stats={PASSLOG}.log";
                 if (st.hdr() && outDepth >= 10) {
                     xp += ":hdr10=1:repeat-headers=1";
                     if (!st.masterDisplay.empty()) xp += ":master-display=" + st.masterDisplay;
@@ -982,14 +1054,36 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
                 act = c == Container::MP4 ? ACodec::AAC : ACodec::PCM;
                 reason = L" (the audio filters need a re-encode)";
             } else if (act == ACodec::Copy && fit != Fit::Copy) {
-                act = ACodec::PCM;
-                reason = L" (" + std::wstring(containerName(c)) + L" cannot copy " + W(st.codec) + L"; PCM is the exact decode, AAC would be smaller but lossy)";
+                act = c == Container::MP4 ? ACodec::AAC : ACodec::PCM;
+                reason = c == Container::MP4 ? L" (MP4 cannot copy " + W(st.codec) + L"; MOV keeps an exact PCM decode)"
+                                             : L" (" + std::wstring(containerName(c)) + L" cannot copy " + W(st.codec) + L"; PCM is the exact decode)";
+            } else if (act == ACodec::PCM && c == Container::MP4) {
+                // PCM in MP4 (ipcm) is new and rare: most players refuse it or play it at the wrong speed.
+                act = ACodec::AAC;
+                reason = L" (MP4 players do not play PCM reliably; MOV keeps exact PCM)";
+                p.warnings.push_back(L"Audio #" + I(st.index) + L": PCM in MP4 plays wrongly in most players, so it is AAC here. Pick a MOV target for exact PCM.");
             }
             bool layoutFallback = act == ACodec::AAC && !aacKeepsLayout(st, ch);
+            bool relabel = false;  // MP4: AAC stores the layout as its nearest standard one
             if (layoutFallback) {
-                act = fit == Fit::Copy && !fxNeeded ? ACodec::Copy : ACodec::PCM;
-                reason = L" (AAC would not preserve this channel layout)";
-                p.warnings.push_back(describeStream(st) + reason + L"; kept without an AAC downmix.");
+                if (fit == Fit::Copy && !fxNeeded) {
+                    act = ACodec::Copy;
+                } else if (c == Container::MP4) {
+                    if (st.channels > 8) {
+                        p.error = describeStream(st) + L": MP4 holds it only as AAC, which takes at most 8 channels. Pick a MOV target (exact PCM) or set CHANNELS to stereo.";
+                        return p;
+                    }
+                    layoutFallback = false;
+                    relabel = true;
+                    p.warnings.push_back(describeStream(st) + L": MP4 holds it only as AAC, which labels the " + W(st.layout) +
+                                         L" layout as its nearest standard one (every channel kept). A MOV target keeps it exactly.");
+                } else {
+                    act = ACodec::PCM;
+                }
+                if (layoutFallback) {
+                    reason = L" (AAC would not preserve this channel layout)";
+                    p.warnings.push_back(describeStream(st) + reason + L"; kept without an AAC downmix.");
+                }
             }
             if (act == ACodec::Copy) {
                 p.args.insert(p.args.end(), {L"-c:" + idx, L"copy"});
@@ -1001,6 +1095,7 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
                 std::wstring what;
                 int sr = st.sampleRate > 0 ? aacSampleRate(st.sampleRate) : 0;
                 double ab = addAac(p, st, idx, s.aacKbps, ch, audioFilter(s, sr), what);
+                if (relabel) p.expect.back().layout.clear();
                 p.lines.push_back(L"audio #" + I(st.index) + L": " + W(st.codec) + L" -> " + what + fx + reason);
                 anyLossy = true;
                 anyEncode = true;
@@ -1014,6 +1109,7 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
                 int bits = layoutFallback ? 0 : s.pcmBits;
                 std::string pc = pcmCodecFor(st, bits);
                 std::string filter = audioFilter(s, st.sampleRate);
+                if (pc == "pcm_s16le" && needsDither16(st, 16)) appendFilter(filter, kDither16);
                 p.args.insert(p.args.end(), {L"-c:" + idx, W(pc)});
                 remixArgs(p, idx, st.channels, ch, filter);
                 if (!filter.empty()) p.args.insert(p.args.end(), {L"-filter:" + idx, W(filter)});
@@ -1088,6 +1184,7 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
     if (c == Container::MP4 || c == Container::MOV) p.args.insert(p.args.end(), {L"-movflags", L"+faststart"});
     p.args.insert(p.args.end(), {L"-max_muxing_queue_size", L"4096", L"-f", W(containerMuxer(c))});
     p.outStreams = o;
+    if (p.twoPass) p.pass1Args = firstPassArgs(p.args);
     p.cls = !anyEncode ? QualityClass::Copy : anyLossy ? QualityClass::Lossy : QualityClass::Lossless;
     p.estBytes = bps * dur / 8 * 1.01;
     if (p.estBytes > 0) {
@@ -1122,12 +1219,13 @@ const wchar_t* pcmBitsName(int bits) {
 TrackAction defaultAction(Container c, const StreamInfo& s, RemuxAudio audio) {
     Fit f = fitStream(c, s);
     if (s.isAudio()) {
-        if (audio == RemuxAudio::PCM) return TrackAction::ToPCM;
+        // MP4 never carries PCM (players mis-play it): there the PCM mode keeps what fits and makes the rest AAC.
+        if (audio == RemuxAudio::PCM && c != Container::MP4) return TrackAction::ToPCM;
         if (audio == RemuxAudio::AAC) return s.codec == "aac" && f == Fit::Copy ? TrackAction::Copy : TrackAction::ToAAC;  // AAC stays bit-for-bit
     }
     if (f == Fit::Copy) return TrackAction::Copy;
     if (f == Fit::Convert) {
-        if (s.isAudio()) return TrackAction::ToPCM;
+        if (s.isAudio()) return c == Container::MP4 ? TrackAction::ToAAC : TrackAction::ToPCM;
         if (s.isSub()) return TrackAction::ToText;
     }
     return TrackAction::Exclude;
@@ -1137,7 +1235,7 @@ std::vector<TrackAction> allowedActions(Container c, const StreamInfo& s) {
     std::vector<TrackAction> r;
     if (fitStream(c, s) == Fit::Copy) r.push_back(TrackAction::Copy);
     if (s.isAudio()) {
-        r.push_back(TrackAction::ToPCM);
+        if (c != Container::MP4) r.push_back(TrackAction::ToPCM);
         r.push_back(TrackAction::ToAAC);
     }
     if (s.isSub() && s.textSub() && fitStream(c, s) != Fit::Copy) r.push_back(TrackAction::ToText);
@@ -1184,6 +1282,17 @@ Plan planRemux(const MediaInfo& m, const RemuxSpec& s) {
             continue;
         }
         bool layoutFallback = a == TrackAction::ToAAC && !aacKeepsLayout(st, to);
+        bool relabel = false;
+        if (layoutFallback && c == Container::MP4 && (fitStream(c, st) != Fit::Copy || to)) {
+            // MP4 holds no PCM: AAC, labelled with the nearest standard layout.
+            if (st.channels > 8) {
+                p.error = d + L": MP4 holds it only as AAC, which takes at most 8 channels. Pick MOV (exact PCM) or SOUND stereo.";
+                return p;
+            }
+            layoutFallback = false;
+            relabel = true;
+            p.warnings.push_back(d + L": MP4 holds it only as AAC, which labels the " + W(st.layout) + L" layout as its nearest standard one (every channel kept). MOV keeps it exactly.");
+        }
         if (layoutFallback) {
             a = fitStream(c, st) == Fit::Copy && !to ? TrackAction::Copy : TrackAction::ToPCM;
             p.warnings.push_back(d + L": AAC would not preserve this channel layout; using " + trackActionName(a) + L" instead.");
@@ -1202,6 +1311,7 @@ Plan planRemux(const MediaInfo& m, const RemuxSpec& s) {
             case TrackAction::ToPCM: {
                 int bits = layoutFallback ? 0 : s.pcmBits;
                 std::string pc = pcmCodecFor(st, bits), filter;
+                if (pc == "pcm_s16le" && needsDither16(st, 16)) appendFilter(filter, kDither16);
                 p.args.insert(p.args.end(), {L"-c:" + idx, W(pc)});
                 remixArgs(p, idx, st.channels, to, filter);
                 if (!filter.empty()) p.args.insert(p.args.end(), {L"-filter:" + idx, W(filter)});
@@ -1221,6 +1331,7 @@ Plan planRemux(const MediaInfo& m, const RemuxSpec& s) {
             case TrackAction::ToAAC: {
                 std::wstring what;
                 bps += addAac(p, st, idx, s.aacKbps, to, "", what);
+                if (relabel) p.expect.back().layout.clear();
                 p.lines.push_back(d + L"  ->  " + what + L" (lossy)");
                 if (st.lossyAudio()) p.warnings.push_back(d + L" is already lossy: AAC adds a second generation of loss.");
                 anyLossy = true;

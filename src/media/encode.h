@@ -106,6 +106,10 @@ struct Plan {
     int outStreams = 0;
     std::vector<int> copiedSourceStreams;  // for verification
     std::vector<OutExpect> expect;         // every output stream, in order
+    // Two-pass (x264/x265 at a target bitrate): pass1Args run first to the null muxer. "{PASSLOG}" in
+    // either list is the pass log's name, relative to the folder FFmpeg runs in.
+    bool twoPass = false;
+    std::vector<std::wstring> pass1Args;
 };
 
 const wchar_t* className(QualityClass c);  // "STREAM COPY (bit-for-bit)", ...
@@ -121,6 +125,12 @@ int aacSampleRate(int sourceRate);  // the source rate when AAC takes it, else 4
 int remixTo(int sourceChannels, int want);
 const wchar_t* channelsChoiceName(int want);  // "source", "mono", "stereo"
 Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& caps);
+// NVENC's efficiency options for one output stream (`idx`): full-resolution two-pass analysis, 32-frame
+// lookahead, spatial and temporal adaptive quantisation, three B-frames used as references. Only where
+// the encoder probe accepted them (EncoderCaps "<encoder>+tuned").
+std::vector<std::wstring> nvencTunedArgs(const std::wstring& idx);
+// Bump when detectEncoders tests something new: a cached probe from an older build is redone.
+constexpr const char* kCapsVersion = "caps2";
 
 enum class TrackAction { Copy, ToAAC, ToPCM, ToText, Exclude };
 const wchar_t* trackActionName(TrackAction a);

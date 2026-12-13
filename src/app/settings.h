@@ -29,6 +29,7 @@ struct Settings {
     bool autoUpdateApp = true, autoUpdateDeps = true, nightlyFallback = true;
     bool keepAudioSource = false;
     std::wstring convertDefault, remuxDefault;          // the saved presets to start with (empty: the options last used)
+    std::wstring convertPresetName, remuxPresetName;    // the saved preset last picked (shown as "edited" once the options change)
     json::Value remuxPresets = json::Value::object();  // name -> RemuxSpec (Convert presets live in presets.json)
     ConvertSpec convert;
     Preset convertPreset = Preset::Balanced;

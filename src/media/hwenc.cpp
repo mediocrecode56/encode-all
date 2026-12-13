@@ -36,6 +36,7 @@ EncoderCaps detectEncoders(const std::wstring& ffmpeg, const std::atomic<bool>* 
     std::vector<std::thread> ts;
     std::vector<int> ok(present.size(), 0);
     std::vector<std::string> help(present.size());
+    std::vector<int> tuned(present.size(), 0);
     for (size_t i = 0; i < present.size(); i++) {
         ts.emplace_back([&, i] {
             const std::string& e = present[i];
@@ -50,11 +51,21 @@ EncoderCaps detectEncoders(const std::wstring& ffmpeg, const std::atomic<bool>* 
                                          L"-pix_fmt", pix, L"-c:v", widen(e), L"-f", L"null", L"-"},
                                 {}, 20000, cancel);
             ok[i] = r.code == 0;
+            // NVENC's efficiency options (lookahead, adaptive quantisation, B-frame references, two-pass
+            // analysis) vary by GPU generation: used only where this test accepts them.
+            if (ok[i] && contains(e, "_nvenc")) {
+                std::vector<std::wstring> a = {L"-hide_banner", L"-v", L"error", L"-f", L"lavfi", L"-i", L"color=c=black:s=256x256:r=30:d=0.2", L"-frames:v", L"4",
+                                               L"-pix_fmt", pix, L"-c:v", widen(e)};
+                for (auto& o : nvencTunedArgs(L"v")) a.push_back(o);
+                a.insert(a.end(), {L"-f", L"null", L"-"});
+                tuned[i] = runCapture(ffmpeg, a, {}, 20000, cancel).code == 0;
+            }
         });
     }
     for (auto& t : ts) t.join();
     for (size_t i = 0; i < present.size(); i++) {
         caps.works[present[i]] = ok[i] != 0;
+        if (contains(present[i], "_nvenc")) caps.works[present[i] + "+tuned"] = tuned[i] != 0;
         auto f = parsePixFmts(help[i]);
         if (!f.empty()) caps.pixFmts[present[i]] = f;
     }

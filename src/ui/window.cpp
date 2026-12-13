@@ -164,9 +164,13 @@ bool MainWindow::create(HINSTANCE inst, int show, const std::vector<std::wstring
         if (!settings_.convertDefault.empty() && p.name == settings_.convertDefault) {
             settings_.convert = p.spec;
             settings_.convertPreset = Preset::Custom;
+            settings_.convertPresetName = p.name;
         }
     const json::Value& remuxDef = settings_.remuxPresets[narrow(settings_.remuxDefault)];
-    if (!settings_.remuxDefault.empty() && remuxDef.isObj()) settings_.applyRemux(RemuxSpec::fromJson(remuxDef));
+    if (!settings_.remuxDefault.empty() && remuxDef.isObj()) {
+        settings_.applyRemux(RemuxSpec::fromJson(remuxDef));
+        settings_.remuxPresetName = settings_.remuxDefault;
+    }
     WNDCLASSEXW wc{sizeof wc};
     wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = proc;
@@ -620,8 +624,7 @@ int MainWindow::popup(const std::vector<std::wstring>& opts, const std::vector<i
     return r;
 }
 
-MainWindow::PresetPick MainWindow::presetMenu(const std::vector<std::wstring>& builtin, int builtinOn, const std::vector<std::wstring>& saved, int savedOn,
-                                              const std::wstring& startup) {
+MainWindow::PresetPick MainWindow::presetMenu(const std::vector<std::wstring>& builtin, int builtinOn, const std::vector<std::wstring>& saved, int savedOn) {
     std::vector<std::wstring> o;
     std::vector<PresetPick> map;
     std::vector<int> checks;
@@ -636,19 +639,75 @@ MainWindow::PresetPick MainWindow::presetMenu(const std::vector<std::wstring>& b
     };
     if (!builtin.empty()) title(L"#BUILT-IN");
     for (int i = 0; i < (int)builtin.size(); i++) item(builtin[i], PresetPick::Builtin, i, i == builtinOn);
-    if (!saved.empty()) title(L"#SAVED");
+    title(L"#SAVED");
+    if (saved.empty()) title(L"#(none yet: save the current options)");
     for (int i = 0; i < (int)saved.size(); i++) item(saved[i], PresetPick::Use, i, i == savedOn);
     title(L"-");
-    item(L"save current options...", PresetPick::Save, -1);
-    if (!saved.empty()) {
-        title(L"#DELETE");
-        for (int i = 0; i < (int)saved.size(); i++) item(L"delete " + saved[i], PresetPick::Delete, i);
-        title(L"#AT STARTUP");
-        item(L"the options last used", PresetPick::Default, -1, startup.empty());
-        for (int i = 0; i < (int)saved.size(); i++) item(L"start with " + saved[i], PresetPick::Default, i, saved[i] == startup);
-    }
+    item(L"save current options as a new preset...", PresetPick::Save, -1);
     int r = popup(o, checks);
     return r >= 0 && r < (int)map.size() ? map[r] : PresetPick{};
+}
+
+void MainWindow::presetActions(int x, int& y, const RECT& a, const PresetRow& row) {
+    const bool on = !row.active.empty();
+    std::vector<std::wstring> labels;
+    if (on) labels = {L"save changes", L"rename", L"delete"};
+    labels.push_back(L"save as new");
+    int need = 0;
+    for (auto& l : labels) need += tw(l) + S(28);
+    if (on) need += checkBox() + S(7) + tw(L"at startup") + S(16);
+    if (x + need > a.right) {  // narrow window: the actions take the next row, under the dropdown
+        y += rowH();
+        x = a.left + labelW();
+    }
+    PresetRow r = row;  // the buttons outlive this layout pass
+    auto askName = [this](const std::wstring& initial, std::function<void(const std::wstring&)> done) {
+        customValue(initial, anchor_, std::move(done));
+    };
+    auto saveAs = [this, r, askName] {
+        askName(r.active.empty() ? L"my preset" : r.active + L" copy", [this, r](const std::wstring& name) {
+            if (name.empty()) return;
+            if (std::find(r.names.begin(), r.names.end(), name) != r.names.end() &&
+                !runConfirm(hwnd_, L"Replace the preset \u201c" + name + L"\u201d?", L"A saved preset has this name. Its options are replaced with the current ones.",
+                            L"replace", L"cancel", theme_, fonts_, dpi_))
+                return;
+            r.save(name);
+            flash(L"preset saved: " + name, 3000);
+        });
+    };
+    if (on) {
+        x = button(x, y, L"save changes", [this, r] {
+            r.save(r.active);
+            flash(L"preset updated: " + r.active, 3000);
+        }, row.edited ? 0u : (unsigned)S_Disabled);
+        x = button(x, y, L"rename", [this, r, askName] {
+            askName(r.active, [this, r](const std::wstring& name) {
+                if (name.empty() || name == r.active) return;
+                if (std::find(r.names.begin(), r.names.end(), name) != r.names.end()) {
+                    flash(L"A preset named \u201c" + name + L"\u201d already exists. Pick another name.");
+                    return;
+                }
+                r.rename(r.active, name);
+                flash(L"preset renamed: " + name, 3000);
+            });
+        });
+        x = button(x, y, L"delete", [this, r] {
+            if (!runConfirm(hwnd_, L"Delete the preset \u201c" + r.active + L"\u201d?", L"Its saved options are removed. The current options and your files stay as they are.",
+                            L"delete", L"cancel", theme_, fonts_, dpi_))
+                return;
+            r.remove(r.active);
+            flash(L"preset deleted: " + r.active, 3000);
+            relayout();
+        });
+    }
+    x = button(x, y, L"save as new", saveAs);
+    if (on) {
+        bool startup = row.startup == row.active;
+        toggle(x, y, L"at startup", startup, [this, r, startup] {
+            r.setStartup(startup ? L"" : r.active);
+            relayout();
+        });
+    }
 }
 
 int MainWindow::iconButton(int x, int y, int icon, bool on, std::function<void()> fn) {
@@ -2035,7 +2094,7 @@ void MainWindow::repairTools(bool rebuild) {
 
 void MainWindow::detectEncodersIfNeeded() {
     if (capsRunning_ || !deps_.ready(Dep::FFmpeg)) return;
-    std::string hash = deps_.ffmpegHash();
+    std::string hash = deps_.ffmpegHash() + "|" + kCapsVersion;
     if (settingsCopy().encoderCapsFor == hash) {
         std::lock_guard<std::mutex> lk(capsMu_);
         if (caps_.probed) return;
@@ -2043,7 +2102,7 @@ void MainWindow::detectEncodersIfNeeded() {
     capsRunning_ = true;
     spawn([this] {
         deps_.acquire(Dep::FFmpeg);
-        std::string hash = deps_.ffmpegHash();
+        std::string hash = deps_.ffmpegHash() + "|" + kCapsVersion;
         EncoderCaps c = detectEncoders(deps_.ffmpeg(), &stop_);
         deps_.release(Dep::FFmpeg);
         if (stop_) return;

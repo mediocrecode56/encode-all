@@ -300,6 +300,10 @@ static void runMatrix(Queue& q) {
     mk("ALAC stereo with a PNG cover in M4A",
        {L"-f", L"lavfi", L"-i", L"sine=f=600:d=3:sample_rate=44100", L"-i", cover, L"-map", L"0", L"-map", L"1", L"-ac", L"2", L"-c:a", L"alac", L"-c:v", L"copy",
         L"-disposition:v", L"attached_pic", alac});
+    std::wstring hiPcm = F(L"pcm 192k.mov");
+    mk("H.264 + PCM 16-bit 192 kHz stereo in MOV (the 1.0.9 slow-audio report)",
+       {L"-f", L"lavfi", L"-i", L"testsrc2=s=640x360:r=30:d=3", L"-f", L"lavfi", L"-i", L"sine=f=1000:d=3:sample_rate=192000", L"-ac", L"2", L"-c:v", L"libx264",
+        L"-preset", L"veryfast", L"-pix_fmt", L"yuv420p", L"-c:a", L"pcm_s16le", L"-shortest", hiPcm});
     MediaInfo pm;
     probeFile(gDeps.ffprobe(), odd, pm);
     CHECK(pm.video() && pm.video()->width == 321 && pm.video()->height == 241, "odd fixture really is 321x241");
@@ -347,21 +351,27 @@ static void runMatrix(Queue& q) {
         convertCase(q, "rotated -> H.264 720p (upright 406x720)", rot, s, vw(L".mp4", "h264", 406, 720, 8, "420", {"aac"}));
         s = video(VCodec::H265);
         s.rotate = 1;
-        convertCase(q, "rotated -> H.265 + rotate 90 cw (back to 640x360)", rot, s, vw(L".mp4", "hevc", 640, 360, 8, "420", {"aac"}));
+        convertCase(q, "rotated -> H.265 + rotate 90 cw (back to 640x360, 10-bit encode)", rot, s, vw(L".mp4", "hevc", 640, 360, 10, "420", {"aac"}));
     }
     // 10-bit 4:2:2 with 96 kHz 5.1 PCM.
     {
-        Want w = vw(L".mp4", "hevc", 640, 360, 10, "422", {"pcm_s24le"});
+        // MP4 holds no PCM: AAC at 48 kHz, every channel kept (5.1(side) labelled 5.1).
+        Want w = vw(L".mp4", "hevc", 640, 360, 10, "422", {"aac"});
         w.ach = 6;
-        w.asr = 96000;
-        convertCase(q, "10-bit 4:2:2 -> H.265 MP4 (4:2:2 10-bit kept, PCM copied)", p422, video(VCodec::H265), w);
+        w.asr = 48000;
+        convertCase(q, "10-bit 4:2:2 -> H.265 MP4 (4:2:2 10-bit kept, 96 kHz PCM to AAC 48 kHz 5.1)", p422, video(VCodec::H265), w);
         ConvertSpec s = video(VCodec::H264);
         s.acodec = ACodec::AAC;
         s.aacKbps = 256;
-        w = vw(L".mp4", "h264", 640, 360, 10, "422", {"pcm_s24le"});
+        w = vw(L".mp4", "h264", 640, 360, 10, "422", {"aac"});
+        w.ach = 6;
+        w.asr = 48000;
+        convertCase(q, "10-bit 4:2:2 -> H.264 MP4 + AAC 256 (5.1(side) as AAC 5.1)", p422, s, w);
+        s = video(VCodec::H264, Container::MOV);
+        w = vw(L".mov", "h264", 640, 360, 10, "422", {"pcm_s24le"});
         w.ach = 6;
         w.asr = 96000;
-        convertCase(q, "10-bit 4:2:2 -> H.264 MP4: AAC request keeps 5.1(side) PCM", p422, s, w);
+        convertCase(q, "10-bit 4:2:2 -> H.264 MOV (96 kHz 5.1 PCM copied exactly)", p422, s, w);
         convertCase(q, "10-bit 4:2:2 -> DNxHR HQX MOV", p422, video(VCodec::DNxHR_HQX, Container::MOV), vw(L".mov", "dnxhd", 640, 360, 10, "422", {"pcm_s24le"}));
         convertCase(q, "10-bit 4:2:2 -> DNxHR 444 MOV", p422, video(VCodec::DNxHR_444, Container::MOV), vw(L".mov", "dnxhd", 640, 360, 10, "444", {"pcm_s24le"}));
         convertCase(q, "10-bit 4:2:2 -> DNxHR LB MOV (8-bit 4:2:2)", p422, video(VCodec::DNxHR_LB, Container::MOV), vw(L".mov", "dnxhd", 640, 360, 8, "422", {"pcm_s24le"}));
@@ -376,7 +386,7 @@ static void runMatrix(Queue& q) {
         s.width = 1280;
         s.height = 720;
         s.fps = 30;
-        w = vw(L".mp4", "hevc", 1280, 720, 8, "420", {"pcm_s24le"});
+        w = vw(L".mp4", "hevc", 1280, 720, 8, "420", {"aac"});
         w.fps = 30;
         convertCase(q, "10-bit 4:2:2 -> H.265 8-bit 4:2:0 720p 30 fps", p422, s, w);
         s = video(VCodec::H264);
@@ -384,7 +394,7 @@ static void runMatrix(Queue& q) {
         s.loudness = 1;
         w = vw(L".mp4", "h264", 640, 360, 10, "422", {"aac"});
         w.ach = 2;
-        w.asr = 96000;
+        w.asr = 48000;
         convertCase(q, "10-bit 4:2:2 -> H.264 + stereo downmix + loudness -23 (AAC)", p422, s, w);
     }
     // Interlaced MPEG-2 with AC-3 5.1.
@@ -398,6 +408,7 @@ static void runMatrix(Queue& q) {
         s.deinterlace = 3;
         s.vcodec = VCodec::H265;
         w.vcodec = "hevc";
+        w.depth = 10;  // H.265 encodes 8-bit sources at 10-bit
         w.fps = 50;
         convertCase(q, "interlaced -> H.265 + deinterlace double rate (50 fps)", inter, s, w);
         s = video(VCodec::H264);
@@ -432,8 +443,8 @@ static void runMatrix(Queue& q) {
     }
     // VP9 + Vorbis.
     {
-        Want w = vw(L".mp4", "h264", 426, 240, 8, "420", {"pcm_f32le"});
-        convertCase(q, "VP9 -> H.264 MP4 (Vorbis cannot be copied: exact PCM)", vp9, video(VCodec::H264), w);
+        Want w = vw(L".mp4", "h264", 426, 240, 8, "420", {"aac"});
+        convertCase(q, "VP9 -> H.264 MP4 (Vorbis cannot be copied: AAC, MP4 holds no PCM)", vp9, video(VCodec::H264), w);
         ConvertSpec s = video(VCodec::Copy);
         s.acodec = ACodec::AAC;
         s.aacKbps = 128;
@@ -443,8 +454,8 @@ static void runMatrix(Queue& q) {
         s = video(VCodec::H265);
         s.rate = RateMode::Bitrate;
         s.mbps = 1;
-        w = vw(L".mp4", "hevc", 426, 240, 8, "420", {"pcm_f32le"});
-        convertCase(q, "VP9 -> H.265 1 Mb/s", vp9, s, w);
+        w = vw(L".mp4", "hevc", 426, 240, 10, "420", {"aac"});
+        convertCase(q, "VP9 -> H.265 1 Mb/s (two-pass, 10-bit)", vp9, s, w);
     }
     // Audio targets.
     {
@@ -504,6 +515,51 @@ static void runMatrix(Queue& q) {
               "multi -> WAV refused before dropping a track");
     }
 
+    printf("[matrix: 192 kHz PCM to MP4]\n");
+    {
+        ConvertSpec s = video(VCodec::H265);
+        s.rate = RateMode::Bitrate;
+        s.mbps = 2;
+        s.width = 360;
+        s.height = 640;
+        Want w = vw(L".mp4", "hevc", 360, 640, 10, "420", {"aac"});
+        w.ach = 2;
+        w.asr = 48000;
+        convertCase(q, "192 kHz PCM MOV -> H.265 MP4 2 Mb/s 9:16 (two-pass, AAC 48 kHz)", hiPcm, s, w);
+        // The tone keeps its pitch: 1 kHz in, 1 kHz out (a wrong rate would shift it).
+        TaskView t;
+        if (runTask(q, TaskKind::Convert, convertSpec(hiPcm, s), t)) {
+            // Decoded at the file's own rate: count the tone's zero crossings over one second from 1 s in.
+            std::string o = ff({L"-hide_banner", L"-v", L"error", L"-ss", L"1", L"-t", L"1", L"-i", t.output, L"-map", L"0:a", L"-ac", L"1", L"-f", L"f32le", L"-"});
+            size_t n = o.size() / 4, crossings = 0;
+            const float* f = (const float*)o.data();
+            for (size_t i = 1; i < n; i++) crossings += (f[i - 1] < 0) != (f[i] < 0);
+            double hz = n ? crossings / 2.0 * (48000.0 / n) : 0;
+            printf("    tone after conversion: %.1f Hz from %zu samples\n", hz, n);
+            CHECK(n > 47000 && n < 49000 && std::fabs(hz - 1000) < 15, "matrix: 192 kHz PCM -> AAC 48 kHz keeps the pitch (1 kHz tone)");
+        } else {
+            CHECK(false, "matrix: 192 kHz PCM -> AAC pitch check ran");
+        }
+        Want r;
+        r.ext = L".mp4";
+        r.vcodec = "h264";
+        r.acodecs = {"aac"};
+        r.ach = 2;
+        r.asr = 48000;
+        r.cls = QC::Lossy;
+        remuxCase(q, "192 kHz PCM MOV -> MP4 original (AAC 48 kHz)", hiPcm, Container::MP4, RemuxAudio::Original, 0, r);
+        ConvertSpec a;
+        a.audio = AudioTarget::WAV;
+        a.bitDepth = 16;
+        Want aw;
+        aw.ext = L".wav";
+        aw.acodecs = {"pcm_s16le"};
+        aw.ach = 6;
+        aw.asr = 192000;
+        aw.cls = QC::Lossy;
+        convertCase(q, "192 kHz 24-bit FLAC -> WAV 16-bit (dithered)", hiFlac, a, aw);
+    }
+
     printf("[matrix: canvas and bitrate]\n");
     for (auto [mode, label] : {std::pair{Framing::Fit, "fit"}, {Framing::Fill, "fill"}, {Framing::Stretch, "stretch"}, {Framing::Center, "centered"}}) {
         ConvertSpec cs = video(VCodec::H264);
@@ -524,7 +580,7 @@ static void runMatrix(Queue& q) {
             x.anyClass = true;
             return x;
         };
-        convertCase(q, "fastest: 10-bit 4:2:2 -> H.265", p422, video(VCodec::H265), any("hevc", 640, 360, {"pcm_s24le"}));
+        convertCase(q, "fastest: 10-bit 4:2:2 -> H.265", p422, video(VCodec::H265), any("hevc", 640, 360, {"aac"}));
         convertCase(q, "fastest: odd FFV1 -> H.264 (cropped)", odd, video(VCodec::H264), any("h264", 320, 240, {"mp3"}));
         ConvertSpec s = video(VCodec::H265);
         s.height = 720;
@@ -552,14 +608,19 @@ static void runMatrix(Queue& q) {
         w.ach = 6;
         w.subs = 2;
         remuxCase(q, "multi -> MP4 AAC 192 (Opus 5.1 and FLAC 192 kHz)", multi, Container::MP4, RemuxAudio::AAC, 192, w);
-        w = vw(L".mp4", "hevc", 640, 360, 10, "420", {"pcm_s16le", "pcm_s16le"});
+        w = vw(L".mov", "hevc", 640, 360, 10, "420", {"pcm_s16le", "pcm_s16le"});
         w.subs = 2;
-        remuxCase(q, "multi -> MP4 PCM 16-bit", multi, Container::MP4, RemuxAudio::PCM, 16, w);
-        w = vw(L".mp4", "h264", 640, 360, 10, "422", {"pcm_s24le"}, QC::Copy);
+        w.anyClass = true;
+        remuxCase(q, "multi -> MOV PCM 16-bit (dithered)", multi, Container::MOV, RemuxAudio::PCM, 16, w);
+        w = vw(L".mp4", "h264", 640, 360, 10, "422", {"aac"}, QC::Lossy);
+        w.ach = 6;
+        w.asr = 48000;
+        remuxCase(q, "10-bit 4:2:2 MOV -> MP4 original (96 kHz PCM to AAC 48 kHz, MP4 holds no PCM)", p422, Container::MP4, RemuxAudio::Original, 0, w);
+        remuxCase(q, "10-bit 4:2:2 MOV -> MP4 AAC 320 (5.1(side) as AAC 5.1)", p422, Container::MP4, RemuxAudio::AAC, 320, w);
+        w = vw(L".mov", "h264", 640, 360, 10, "422", {"pcm_s24le"}, QC::Copy);
         w.ach = 6;
         w.asr = 96000;
-        remuxCase(q, "10-bit 4:2:2 MOV -> MP4 original (PCM copied)", p422, Container::MP4, RemuxAudio::Original, 0, w);
-        remuxCase(q, "10-bit 4:2:2 MOV -> MP4 AAC request keeps 5.1(side) PCM", p422, Container::MP4, RemuxAudio::AAC, 320, w);
+        remuxCase(q, "10-bit 4:2:2 MOV -> MOV original (PCM copied)", p422, Container::MOV, RemuxAudio::Original, 0, w);
         w = vw(L".mp4", "mpeg2video", 720, 576, 8, "420", {"ac3"}, QC::Copy);
         w.ach = 6;
         remuxCase(q, "interlaced MKV -> MP4 original", inter, Container::MP4, RemuxAudio::Original, 0, w);

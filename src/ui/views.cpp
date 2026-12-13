@@ -68,6 +68,7 @@ void setTarget(ConvertSpec& s, int i) {
         case 13: s.audio = AudioTarget::WAV; break;
     }
     if (s.rate == RateMode::Lossless && isDnxhr(s.vcodec)) s.rate = RateMode::Quality;
+    if (s.container == Container::MP4 && s.acodec == ACodec::PCM) s.acodec = ACodec::Copy;  // MP4 holds no PCM; copy, AAC where it must
 }
 
 // The SIZE dropdown's value: "source", "1080p", "1920x1080" or "1280w".
@@ -625,65 +626,91 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
         });
         relayout();
     };
-    // PRESET: the built-in presets, saved ones (shown by name while the options match), save, delete
-    // and which preset the app starts with.
+    // PRESET: the built-in presets and the saved ones in one dropdown; the saved preset in use has its
+    // own buttons beside it (save changes, rename, delete, at startup), and any options save as a new one.
     int x = fieldLabel(a.left, y, L"PRESET");
     std::vector<std::wstring> saved;
     int savedOn = -1;
     std::string now = json::dump(cs.toJson());
     for (auto& p : presets_) {
-        if (savedOn < 0 && json::dump(p.spec.toJson()) == now) savedOn = (int)saved.size();
+        if (json::dump(p.spec.toJson()) == now && (savedOn < 0 || p.name == s.convertPresetName)) savedOn = (int)saved.size();
         saved.push_back(p.name);
     }
+    std::wstring active = savedOn >= 0 ? saved[savedOn]
+                          : std::find(saved.begin(), saved.end(), s.convertPresetName) != saved.end() ? s.convertPresetName : L"";
+    bool edited = !active.empty() && savedOn < 0;
     const std::vector<std::wstring> builtin = {L"lossless", L"max quality", L"balanced", L"compact"};
     int builtinOn = s.convertPreset == Preset::Custom ? -1 : (int)s.convertPreset;
-    std::wstring box = savedOn >= 0 ? saved[savedOn] : builtinOn >= 0 ? builtin[builtinOn] : L"custom";
-    choice(x, y, L"", box, [this, builtin, builtinOn, saved, savedOn, box] {
-        RECT at = anchor_;
-        PresetPick pk = presetMenu(builtin, builtinOn, saved, savedOn, settingsCopy().convertDefault);
+    std::wstring box = savedOn >= 0 ? saved[savedOn] : edited ? active + L" (edited)" : builtinOn >= 0 ? builtin[builtinOn] : L"custom";
+    PresetRow row;
+    row.names = saved;
+    row.active = active;
+    row.edited = edited;
+    row.startup = s.convertDefault;
+    row.save = [this](const std::wstring& name) {
+        ConvertSpec cur = settingsCopy().convert;
+        auto it = std::find_if(presets_.begin(), presets_.end(), [&](const CustomPreset& p) { return p.name == name; });
+        if (it != presets_.end()) it->spec = cur;
+        else presets_.push_back({name, cur});
+        savePresets(presets_);
+        updateSetting([&](Settings& st) { st.convertPresetName = name; });
+        relayout();
+    };
+    row.rename = [this](const std::wstring& from, const std::wstring& to) {
+        for (auto& p : presets_)
+            if (p.name == from) p.name = to;
+        savePresets(presets_);
+        updateSetting([&](Settings& st) {
+            if (st.convertDefault == from) st.convertDefault = to;
+            if (st.convertPresetName == from) st.convertPresetName = to;
+        });
+        relayout();
+    };
+    row.remove = [this](const std::wstring& name) {
+        presets_.erase(std::remove_if(presets_.begin(), presets_.end(), [&](const CustomPreset& p) { return p.name == name; }), presets_.end());
+        savePresets(presets_);
+        updateSetting([&](Settings& st) {
+            if (st.convertDefault == name) st.convertDefault.clear();
+            if (st.convertPresetName == name) st.convertPresetName.clear();
+        });
+    };
+    row.setStartup = [this](const std::wstring& name) { updateSetting([&](Settings& st) { st.convertDefault = name; }); };
+    x = choice(x, y, L"", box, [this, builtin, builtinOn, saved, savedOn, row] {
+        PresetPick pk = presetMenu(builtin, builtinOn, saved, savedOn);
         switch (pk.act) {
             case PresetPick::Builtin:
                 updateSetting([&](Settings& st) {
                     applyPreset(st.convert, (Preset)pk.index);
                     st.convertPreset = (Preset)pk.index;
+                    st.convertPresetName.clear();
                 });
                 break;
             case PresetPick::Use: {
                 ConvertSpec sp = presets_[pk.index].spec;
+                std::wstring name = presets_[pk.index].name;
                 updateSetting([&](Settings& st) {
                     st.convert = sp;
                     st.convertPreset = Preset::Custom;
+                    st.convertPresetName = name;
                 });
                 break;
             }
             case PresetPick::Save:
-                customValue(savedOn >= 0 ? box : L"my preset", at, [this](const std::wstring& name) {
+                customValue(L"my preset", anchor_, [this, row](const std::wstring& name) {
                     if (name.empty()) return;
-                    ConvertSpec cur = settingsCopy().convert;
-                    auto it = std::find_if(presets_.begin(), presets_.end(), [&](const CustomPreset& p) { return p.name == name; });
-                    if (it != presets_.end()) it->spec = cur;
-                    else presets_.push_back({name, cur});
-                    savePresets(presets_);
+                    if (std::find(row.names.begin(), row.names.end(), name) != row.names.end() &&
+                        !runConfirm(hwnd_, L"Replace the preset \u201c" + name + L"\u201d?", L"A saved preset has this name. Its options are replaced with the current ones.",
+                                    L"replace", L"cancel", theme_, fonts_, dpi_))
+                        return;
+                    row.save(name);
                     flash(L"preset saved: " + name, 3000);
                 });
                 return;
-            case PresetPick::Delete: {
-                std::wstring name = presets_[pk.index].name;
-                presets_.erase(presets_.begin() + pk.index);
-                savePresets(presets_);
-                updateSetting([&](Settings& st) {
-                    if (st.convertDefault == name) st.convertDefault.clear();
-                });
-                flash(L"preset deleted: " + name, 3000);
-                break;
-            }
-            case PresetPick::Default:
-                updateSetting([&](Settings& st) { st.convertDefault = pk.index < 0 ? L"" : saved[pk.index]; });
-                break;
             default: return;
         }
         relayout();
-    });
+    }, nullptr, S(260));
+    presetActions(x, y, a, row);
     if (customDone_) placeEdit(E_CUSTOM, editRects_[E_CUSTOM]);
     y += rh;
     // TARGET: everything about the output in one row, the same dropdown control throughout; it wraps
@@ -790,9 +817,10 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
     }
     if (!audioTarget) {
         field(x, y, left, a.right, L"AUDIO", audioText(cs), [this, change] {
-            std::vector<std::wstring> o = {L"copy (bit-for-bit)", L"-", L"AAC 128k", L"AAC 160k", L"AAC 192k", L"AAC 256k", L"AAC 320k", L"-",
-                                           L"PCM exact (lossless)", L"PCM 16-bit", L"PCM 24-bit"};
             ConvertSpec cur = settingsCopy().convert;
+            const wchar_t* mov = cur.container == Container::MP4 ? L" (switches to MOV)" : L"";
+            std::vector<std::wstring> o = {L"copy (bit-for-bit)", L"-", L"AAC 128k", L"AAC 160k", L"AAC 192k", L"AAC 256k", L"AAC 320k", L"-",
+                                           std::wstring(L"PCM exact (lossless)") + mov, std::wstring(L"PCM 16-bit") + mov, std::wstring(L"PCM 24-bit") + mov};
             const int k[] = {128, 160, 192, 256, 320};
             int checked = cur.acodec == ACodec::Copy ? 0 : cur.acodec == ACodec::PCM ? (cur.pcmBits == 16 ? 9 : cur.pcmBits == 24 ? 10 : 8) : -1;
             for (int i = 0; i < 5; i++)
@@ -800,7 +828,15 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
             int r = popup(o, checked);
             if (r == 0) change([](ConvertSpec& c) { c.acodec = ACodec::Copy; });
             else if (r >= 2 && r <= 6) change([&](ConvertSpec& c) { c.acodec = ACodec::AAC; c.aacKbps = k[r - 2]; });
-            else if (r >= 8) change([&](ConvertSpec& c) { c.acodec = ACodec::PCM; c.pcmBits = r == 8 ? 0 : r == 9 ? 16 : 24; });
+            else if (r >= 8) {
+                bool toMov = cur.container == Container::MP4;
+                change([&](ConvertSpec& c) {
+                    c.acodec = ACodec::PCM;
+                    c.pcmBits = r == 8 ? 0 : r == 9 ? 16 : 24;
+                    if (toMov) c.container = Container::MOV;  // PCM in MP4 plays wrongly in most players
+                });
+                if (toMov) flash(L"PCM audio goes in MOV: MP4 players do not play PCM reliably. Target set to MOV.");
+            }
         });
         if (isDnxhr(cs.vcodec)) rowNote(x, y, a.right, L"fixed rate per profile, visually lossless");
         else if (cs.vcodec == VCodec::Copy) rowNote(x, y, a.right, L"video copied bit-for-bit");
@@ -1004,9 +1040,21 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
     if (!audioTarget) {
         x = toggle(x, y, L"subtitles", cs.keepSubs, [change] { change([](ConvertSpec& c) { c.keepSubs = !c.keepSubs; }); });
     }
+    if (encodesVideo && !isDnxhr(cs.vcodec)) {
+        // CPU ONLY: x264/x265 instead of the graphics encoder: slower, but the smallest file for a given
+        // quality (and two-pass at a target bitrate). It is the app-wide Encoding setting, shown here.
+        bool cpu = s.encoder == Accel::Software;
+        x = toggle(x, y, L"CPU only", cpu, [this, cpu] {
+            updateSetting([cpu](Settings& st) { st.encoder = cpu ? Accel::Auto : Accel::Software; });
+            flash(cpu ? L"Encoder: automatic (the fastest available, usually the graphics card)"
+                      : L"Encoder: CPU only (x264 / x265): slower, smaller files at the same quality",
+                  3000);
+            relayout();
+        });
+    }
     if (encodesVideo) {
         std::string enc = pickEncoder(cs.vcodec, s.encoder, cs.rate, caps);
-        std::wstring ev = encoderLabel(enc) + (s.encoder == Accel::Auto ? L" (fastest here)" : L" (set in Settings)");
+        std::wstring ev = encoderLabel(enc) + (s.encoder == Accel::Auto ? L" (fastest here)" : s.encoder == Accel::Software ? L" (CPU only)" : L" (set in Settings)");
         if (!caps.probed && capsRunning_) ev = encoderLabel(enc) + L" (looking for graphics encoders...)";
         int capW = tw(L"ENCODER", S_Mid) + S(10), ew = tw(ev);
         int ex = a.right - ew;
@@ -1026,49 +1074,78 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
 void MainWindow::buildRemuxOptions(int& y, const RECT& a) {
     const Settings& s = view_;
     int rh = rowH();
-    // PRESET: saved Remux options (container, audio, channels), as on Convert.
+    // PRESET: saved Remux options (container, audio, channels), with the same buttons as on Convert.
     {
         int px = fieldLabel(a.left, y, L"PRESET");
         std::vector<std::wstring> saved;
         int savedOn = -1;
         std::string now = json::dump(s.remuxSpec({}).toJson());
         for (auto& kv : s.remuxPresets.o) {
-            if (savedOn < 0 && json::dump(kv.second) == now) savedOn = (int)saved.size();
+            if (json::dump(kv.second) == now && (savedOn < 0 || widen(kv.first) == s.remuxPresetName)) savedOn = (int)saved.size();
             saved.push_back(widen(kv.first));
         }
-        std::wstring box = savedOn >= 0 ? saved[savedOn] : L"custom";
-        choice(px, y, L"", box, [this, saved, savedOn, box] {
-            RECT at = anchor_;
-            PresetPick pk = presetMenu({}, -1, saved, savedOn, settingsCopy().remuxDefault);
+        std::wstring active = savedOn >= 0 ? saved[savedOn]
+                              : std::find(saved.begin(), saved.end(), s.remuxPresetName) != saved.end() ? s.remuxPresetName : L"";
+        bool edited = !active.empty() && savedOn < 0;
+        std::wstring box = savedOn >= 0 ? saved[savedOn] : edited ? active + L" (edited)" : L"custom";
+        PresetRow row;
+        row.names = saved;
+        row.active = active;
+        row.edited = edited;
+        row.startup = s.remuxDefault;
+        row.save = [this](const std::wstring& name) {
+            updateSetting([&](Settings& st) {
+                st.remuxPresets.set(narrow(name), st.remuxSpec({}).toJson());
+                st.remuxPresetName = name;
+            });
+            relayout();
+        };
+        row.rename = [this](const std::wstring& from, const std::wstring& to) {
+            updateSetting([&](Settings& st) {
+                for (auto& kv : st.remuxPresets.o)
+                    if (kv.first == narrow(from)) kv.first = narrow(to);
+                if (st.remuxDefault == from) st.remuxDefault = to;
+                if (st.remuxPresetName == from) st.remuxPresetName = to;
+            });
+            relayout();
+        };
+        row.remove = [this](const std::wstring& name) {
+            updateSetting([&](Settings& st) {
+                auto& o = st.remuxPresets.o;
+                o.erase(std::remove_if(o.begin(), o.end(), [&](const auto& kv) { return kv.first == narrow(name); }), o.end());
+                if (st.remuxDefault == name) st.remuxDefault.clear();
+                if (st.remuxPresetName == name) st.remuxPresetName.clear();
+            });
+        };
+        row.setStartup = [this](const std::wstring& name) { updateSetting([&](Settings& st) { st.remuxDefault = name; }); };
+        px = choice(px, y, L"", box, [this, saved, savedOn, row] {
+            PresetPick pk = presetMenu({}, -1, saved, savedOn);
             switch (pk.act) {
-                case PresetPick::Use:
-                    updateSetting([&](Settings& st) { st.applyRemux(RemuxSpec::fromJson(st.remuxPresets[narrow(saved[pk.index])])); });
+                case PresetPick::Use: {
+                    std::wstring name = saved[pk.index];
+                    updateSetting([&](Settings& st) {
+                        st.applyRemux(RemuxSpec::fromJson(st.remuxPresets[narrow(name)]));
+                        st.remuxPresetName = name;
+                    });
                     for (auto& f : remux_) f.remux.actions.clear();  // track defaults follow the container and audio mode
                     break;
+                }
                 case PresetPick::Save:
-                    customValue(savedOn >= 0 ? box : L"my preset", at, [this](const std::wstring& name) {
+                    customValue(L"my preset", anchor_, [this, row](const std::wstring& name) {
                         if (name.empty()) return;
-                        updateSetting([&](Settings& st) { st.remuxPresets.set(narrow(name), st.remuxSpec({}).toJson()); });
+                        if (std::find(row.names.begin(), row.names.end(), name) != row.names.end() &&
+                            !runConfirm(hwnd_, L"Replace the preset \u201c" + name + L"\u201d?", L"A saved preset has this name. Its options are replaced with the current ones.",
+                                        L"replace", L"cancel", theme_, fonts_, dpi_))
+                            return;
+                        row.save(name);
                         flash(L"preset saved: " + name, 3000);
                     });
                     return;
-                case PresetPick::Delete: {
-                    std::wstring name = saved[pk.index];
-                    updateSetting([&](Settings& st) {
-                        auto& o = st.remuxPresets.o;
-                        o.erase(std::remove_if(o.begin(), o.end(), [&](const auto& kv) { return kv.first == narrow(name); }), o.end());
-                        if (st.remuxDefault == name) st.remuxDefault.clear();
-                    });
-                    flash(L"preset deleted: " + name, 3000);
-                    break;
-                }
-                case PresetPick::Default:
-                    updateSetting([&](Settings& st) { st.remuxDefault = pk.index < 0 ? L"" : saved[pk.index]; });
-                    break;
                 default: return;
             }
             relayout();
-        });
+        }, nullptr, S(260));
+        presetActions(px, y, a, row);
         if (customDone_) placeEdit(E_CUSTOM, editRects_[E_CUSTOM]);
         y += rh;
     }
@@ -1076,13 +1153,26 @@ void MainWindow::buildRemuxOptions(int& y, const RECT& a) {
     // (exact by default; a fixed depth is optional).
     int x = fieldLabel(a.left, y, L"CONTAINER");
     x = seg(x, y, {L"MP4", L"MOV"}, s.remuxContainer == Container::MOV ? 1 : 0, [this](int i) {
-        updateSetting([i](Settings& st) { st.remuxContainer = i == 0 ? Container::MP4 : Container::MOV; });
+        bool dropPcm = i == 0 && settingsCopy().remuxAudio == RemuxAudio::PCM;
+        updateSetting([i, dropPcm](Settings& st) {
+            st.remuxContainer = i == 0 ? Container::MP4 : Container::MOV;
+            if (dropPcm) st.remuxAudio = RemuxAudio::Original;  // MP4 players do not play PCM reliably
+        });
+        if (dropPcm) flash(L"MP4 does not carry PCM reliably: audio set to Original (AAC where MP4 cannot copy).");
         for (auto& f : remux_) f.remux.actions.clear();  // defaults depend on the container
         relayout();
     });
     x = text(x, y, L"AUDIO", S_Mid) + S(10);
     x = seg(x, y, {L"Original", L"Linear PCM", L"AAC"}, (int)s.remuxAudio, [this](int i) {
-        updateSetting([i](Settings& st) { st.remuxAudio = (RemuxAudio)i; });
+        bool toMov = i == (int)RemuxAudio::PCM && settingsCopy().remuxContainer == Container::MP4;
+        updateSetting([i, toMov](Settings& st) {
+            st.remuxAudio = (RemuxAudio)i;
+            if (toMov) st.remuxContainer = Container::MOV;  // PCM in MP4 plays wrongly in most players
+        });
+        if (toMov) {
+            flash(L"Linear PCM goes in MOV: MP4 players do not play PCM reliably.");
+            for (auto& f : remux_) f.remux.actions.clear();
+        }
         for (auto& f : remux_)  // audio tracks follow the new mode; other choices stay
             for (auto it = f.remux.actions.begin(); it != f.remux.actions.end();) {
                 bool audioTrack = false;
@@ -1093,7 +1183,8 @@ void MainWindow::buildRemuxOptions(int& y, const RECT& a) {
     });
     std::wstring note = s.remuxAudio == RemuxAudio::PCM   ? L"every audio track is decoded to PCM"
                         : s.remuxAudio == RemuxAudio::AAC ? L"AAC tracks are kept; other audio becomes AAC (lossy)"
-                                                          : L"audio copied bit-for-bit; PCM only where the container cannot hold a track";
+                        : s.remuxContainer == Container::MP4 ? L"audio copied bit-for-bit; AAC only where MP4 cannot hold a track"
+                                                          : L"audio copied bit-for-bit; exact PCM only where MOV cannot hold a track";
     if (s.remuxAudio == RemuxAudio::PCM) {
         field(x, y, a.left + labelW(), a.right, L"DEPTH", std::wstring(pcmBitsName(s.remuxPcmBits)) + (s.remuxPcmBits == 0 ? L" (lossless)" : L""), [this] {
             std::vector<std::wstring> o = {L"exact (lossless: source depth, float for lossy sources)", L"16-bit", L"24-bit", L"32-bit float"};

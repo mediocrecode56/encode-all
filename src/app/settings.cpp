@@ -58,6 +58,8 @@ json::Value Settings::toJson() const {
     v.set("keepAudioSource", keepAudioSource);
     v.set("convertDefault", convertDefault);
     v.set("remuxDefault", remuxDefault);
+    v.set("convertPresetName", convertPresetName);
+    v.set("remuxPresetName", remuxPresetName);
     v.set("remuxPresets", remuxPresets);
     v.set("convert", convert.toJson());
     v.set("convertPreset", (int)convertPreset);
@@ -83,6 +85,8 @@ void Settings::fromJson(const json::Value& v) {
     Settings d;
     convertDefault = v["convertDefault"].wstr();
     remuxDefault = v["remuxDefault"].wstr();
+    convertPresetName = v["convertPresetName"].wstr();
+    remuxPresetName = v["remuxPresetName"].wstr();
     if (v["remuxPresets"].isObj()) remuxPresets = v["remuxPresets"];
     dlDir = v["dlDir"].wstr();
     convertDir = v["convertDir"].wstr();

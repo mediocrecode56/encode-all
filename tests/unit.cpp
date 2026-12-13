@@ -132,7 +132,8 @@ static void testCompat() {
     CHECK(fitStream(Container::MP4, s) == Fit::Convert);
     CHECK(fitStream(Container::MKV, s) == Fit::Copy);
     s.codec = "pcm_s24le";
-    CHECK(fitStream(Container::MP4, s) == Fit::Copy);
+    CHECK(fitStream(Container::MP4, s) == Fit::Convert);  // PCM in MP4 plays wrongly in most players
+    CHECK(fitStream(Container::MOV, s) == Fit::Copy);
     s.type = "video";
     s.codec = "vp9";
     CHECK(fitStream(Container::MP4, s) == Fit::Copy);
@@ -354,7 +355,7 @@ static void testPlans() {
     CHECK(hasPair(p.args, L"-crf:0", L"22"));
     CHECK(anyContains(p.args, L"master-display=G(8500,39850)"));
     CHECK(hasPair(p.args, L"-color_trc:0", L"smpte2084"));
-    CHECK(hasPair(p.args, L"-c:1", L"pcm_s24le"));  // TrueHD cannot be copied into MP4: exact PCM, not AAC
+    CHECK(hasPair(p.args, L"-c:1", L"aac") && !anyContains(p.args, L"pcm_"));  // TrueHD cannot be copied into MP4, which holds no PCM: AAC
     CHECK(hasPair(p.args, L"-c:2", L"copy"));       // AAC copied
     CHECK(hasPair(p.args, L"-c:3", L"mov_text"));   // SRT converted, PGS left out with a warning
     CHECK(anyContains(p.warnings, L"image-based"));
@@ -362,9 +363,10 @@ static void testPlans() {
     CHECK(p.cls == QualityClass::Lossy);
     CHECK(p.estVariable && p.estBytes > 0);
     CHECK(!hasArg(p.args, L"-pix_fmt:0"));  // 10-bit source kept as is by x265
-    // H.264 lossless with the 10-bit source: x264 takes yuv420p10le.
+    // H.264 lossless with the 10-bit source: x264 takes yuv420p10le; the preset picks MOV, which keeps TrueHD as exact PCM.
     applyPreset(s, Preset::Lossless);
     p = planConvert(m, s, caps);
+    CHECK(p.ext == L".mov" && hasPair(p.args, L"-c:1", L"pcm_s24le"));
     CHECK(hasPair(p.args, L"-qp:0", L"0") && hasPair(p.args, L"-c:0", L"libx264"));
     CHECK(p.cls == QualityClass::Lossless);
     // NVENC H.264 cannot take 10-bit: falls to 8-bit and says so.
@@ -425,20 +427,33 @@ static void testPlans() {
     r.container = Container::MKV;
     p = planRemux(m, r);
     CHECK(p.ok && p.cls == QualityClass::Copy && p.outStreams == 6);
+    r.container = Container::MOV;
+    p = planRemux(m, r);
+    CHECK(p.ok && p.cls == QualityClass::Lossless && hasPair(p.args, L"-c:1", L"pcm_s24le"));  // TrueHD -> PCM is exact
     r.container = Container::MP4;
     p = planRemux(m, r);
-    CHECK(p.ok && p.cls == QualityClass::Lossless);  // TrueHD -> PCM is exact
+    CHECK(p.ok && p.cls == QualityClass::Lossy && hasPair(p.args, L"-c:1", L"aac"));  // MP4 holds no PCM: AAC, labelled
     CHECK(p.outStreams == 4);
+    {
+        bool pcmOffered = false;
+        for (TrackAction t : allowedActions(Container::MP4, m.streams[1])) pcmOffered = pcmOffered || t == TrackAction::ToPCM;
+        CHECK(!pcmOffered);
+    }
     CHECK(anyContains(p.warnings, L"cannot hold it") && !anyContains(p.warnings, L"MKV"));
     CHECK(hasPair(p.args, L"-c:2", L"copy"));  // AAC kept as it is (audio: original)
-    // Audio as linear PCM: every audio track decodes exactly; a fixed depth below the source rounds.
+    // Audio as linear PCM (MOV): every audio track decodes exactly; a fixed depth below the source rounds.
     r.audio = RemuxAudio::PCM;
+    p = planRemux(m, r);
+    CHECK(!anyContains(p.args, L"pcm_"));  // MP4: the PCM mode never writes PCM
+    r.container = Container::MOV;
     p = planRemux(m, r);
     CHECK(p.cls == QualityClass::Lossless && hasPair(p.args, L"-c:1", L"pcm_s24le") && hasPair(p.args, L"-c:2", L"pcm_f32le"));
     r.pcmBits = 16;
     p = planRemux(m, r);
     CHECK(p.cls == QualityClass::Lossy && hasPair(p.args, L"-c:1", L"pcm_s16le") && anyContains(p.warnings, L"rounds the samples"));
+    CHECK(anyContains(p.args, L"dither_method=triangular"));  // 24-bit to 16-bit is dithered
     r.pcmBits = 0;
+    r.container = Container::MP4;
     r.audio = RemuxAudio::Original;
     CHECK(RemuxSpec::fromJson(r.toJson()).pcmBits == 0);
     // Remux to AAC: other codecs are encoded (lossy, labelled), AAC stays bit-for-bit.
@@ -450,8 +465,10 @@ static void testPlans() {
     CHECK(anyContains(p.lines, L"AAC"));
     // A per-track choice still wins over the mode.
     r.actions[1] = TrackAction::ToPCM;
+    r.container = Container::MOV;
     p = planRemux(m, r);
     CHECK(hasPair(p.args, L"-c:1", L"pcm_s24le"));
+    r.container = Container::MP4;
     r.actions.clear();
     // Old saved specs (1.0.4) carried a PCM switch.
     json::Value old = json::Value::object();
@@ -463,7 +480,7 @@ static void testPlans() {
     // copy in MP4, PCM in MOV); a track already at that count is copied; an explicit COPY stays bit-for-bit.
     r.channels = 2;
     p = planRemux(m, r);
-    CHECK(hasPair(p.args, L"-c:1", L"pcm_s24le") && hasPair(p.args, L"-ac:1", L"2") && p.expect[1].channels == 2 && hasPair(p.args, L"-c:2", L"copy"));
+    CHECK(hasPair(p.args, L"-c:1", L"aac") && hasPair(p.args, L"-ac:1", L"2") && p.expect[1].channels == 2 && hasPair(p.args, L"-c:2", L"copy"));
     CHECK(p.cls == QualityClass::Lossy && anyContains(p.lines, L"7.1 to stereo"));
     r.channels = 1;
     p = planRemux(m, r);
@@ -534,11 +551,93 @@ static MediaInfo fakeMedia(int w, int h, const char* pix, int rotation, const ch
     return m;
 }
 
+
+// 1.0.10: the 192 kHz PCM-in-MP4 regression, two-pass bitrate encodes, tuned NVENC, 10-bit H.265.
+static void testQuality() {
+    EncoderCaps caps;
+    // The user's clip: ProRes with 192 kHz 16-bit PCM, converted to an MP4 target with audio "copy".
+    MediaInfo pro = fakeMedia(2160, 3840, "yuv422p10le", 0, "pcm_s16le", 2, 192000, "s16");
+    pro.streams[0].codec = "prores";
+    pro.streams[1].bitsPerSample = 16;
+    ConvertSpec s;
+    s.vcodec = VCodec::H265;
+    s.rate = RateMode::Bitrate;
+    s.mbps = 13;
+    s.width = 1080;
+    s.height = 1920;
+    Plan p = planConvert(pro, s, caps);
+    CHECK(p.ok && hasPair(p.args, L"-c:1", L"aac") && !anyContains(p.args, L"pcm_"));
+    CHECK(p.expect[1].sampleRate == 48000 && anyContains(p.args, L"aresample=48000:resampler=soxr"));
+    CHECK(anyContains(p.warnings, L"up to 48 kHz"));
+    // An explicit PCM choice in MP4 (an old preset) becomes AAC and says so; MOV keeps exact PCM at the source rate.
+    s.acodec = ACodec::PCM;
+    p = planConvert(pro, s, caps);
+    CHECK(hasPair(p.args, L"-c:1", L"aac") && anyContains(p.warnings, L"PCM in MP4"));
+    s.container = Container::MOV;
+    p = planConvert(pro, s, caps);
+    CHECK(hasPair(p.args, L"-c:1", L"pcm_s16le") && p.expect[1].sampleRate == 192000 && !anyContains(p.args, L"aresample"));
+    s.container = Container::MP4;
+    s.acodec = ACodec::Copy;
+    // Remux to MP4: the PCM becomes AAC 48 kHz, never ipcm.
+    RemuxSpec r;
+    p = planRemux(pro, r);
+    CHECK(p.ok && hasPair(p.args, L"-c:0", L"aac") && p.expect[0].sampleRate == 48000);  // ProRes cannot go in MP4: left out, listed
+    // A bitrate with x265 is two-pass: pass 1 analyses to the null muxer with the same streams.
+    CHECK(p.ok);
+    p = planConvert(pro, s, caps);
+    CHECK(p.twoPass && anyContains(p.args, L"pass=2:stats={PASSLOG}.log") && anyContains(p.pass1Args, L"pass=1:stats={PASSLOG}.log"));
+    CHECK(hasPair(p.pass1Args, L"-f", L"null") && !hasArg(p.pass1Args, L"-movflags") && anyContains(p.lines, L"two-pass"));
+    s.vcodec = VCodec::H264;
+    p = planConvert(pro, s, caps);
+    CHECK(p.twoPass && hasPair(p.args, L"-pass:0", L"2") && hasPair(p.pass1Args, L"-pass:0", L"1") && hasPair(p.args, L"-passlogfile:0", L"{PASSLOG}"));
+    // Quality (CRF) mode stays one pass.
+    s.rate = RateMode::Quality;
+    p = planConvert(pro, s, caps);
+    CHECK(!p.twoPass && p.pass1Args.empty());
+    // NVENC gets lookahead, AQ and multipass only where the probe accepted them.
+    caps.works["hevc_nvenc"] = true;
+    s.vcodec = VCodec::H265;
+    s.accel = Accel::NVENC;
+    p = planConvert(pro, s, caps);
+    CHECK(hasPair(p.args, L"-c:0", L"hevc_nvenc") && !hasArg(p.args, L"-spatial-aq:0") && !p.twoPass);
+    caps.works["hevc_nvenc+tuned"] = true;
+    p = planConvert(pro, s, caps);
+    CHECK(hasPair(p.args, L"-spatial-aq:0", L"1") && hasPair(p.args, L"-multipass:0", L"fullres") && hasPair(p.args, L"-rc-lookahead:0", L"32"));
+    s.rate = RateMode::Bitrate;
+    p = planConvert(pro, s, caps);
+    CHECK(hasPair(p.args, L"-temporal-aq:0", L"1") && hasPair(p.args, L"-tune:0", L"hq") && !p.twoPass);
+    // H.265 from an 8-bit 4:2:0 source encodes 10-bit; H.264 and lossless keep the source depth.
+    MediaInfo eight = fakeMedia(1920, 1080, "yuv420p", 0, "aac", 2, 48000);
+    ConvertSpec h;
+    p = planConvert(eight, h, EncoderCaps());
+    CHECK(hasPair(p.args, L"-pix_fmt:0", L"yuv420p10le") && p.expect[0].depth == 10 && anyContains(p.lines, L"10-bit encode"));
+    CHECK(p.cls == QualityClass::Lossy && !anyContains(p.warnings, L"Bit depth"));
+    h.vcodec = VCodec::H264;
+    p = planConvert(eight, h, EncoderCaps());
+    CHECK(!hasArg(p.args, L"-pix_fmt:0") && p.expect[0].depth == 8);
+    h.vcodec = VCodec::H265;
+    h.rate = RateMode::Lossless;
+    p = planConvert(eight, h, EncoderCaps());
+    CHECK(p.expect[0].depth == 8);
+    // 16-bit WAV from a 24-bit source is dithered; from a 16-bit source it is untouched.
+    MediaInfo deep = fakeMedia(640, 360, "yuv420p", 0, "flac", 2, 48000, "s32");
+    deep.streams[1].bitsPerSample = 24;
+    ConvertSpec w;
+    w.audio = AudioTarget::WAV;
+    w.bitDepth = 16;
+    p = planConvert(deep, w, caps);
+    CHECK(anyContains(p.args, L"dither_method=triangular"));
+    MediaInfo cd = fakeMedia(640, 360, "yuv420p", 0, "pcm_s16le", 2, 44100, "s16");
+    cd.streams[1].bitsPerSample = 16;
+    p = planConvert(cd, w, caps);
+    CHECK(!anyContains(p.args, L"dither") && p.cls == QualityClass::Lossless);
+}
+
 static void testEdges() {
     EncoderCaps caps;
     // AAC bitrate per channel count, and the rates AAC can store.
     CHECK(aacKbpsFor(320, 2) == 320 && aacKbpsFor(320, 1) == 160 && aacKbpsFor(320, 6) == 480 && aacKbpsFor(320, 8) == 512 && aacKbpsFor(128, 6) == 192);
-    CHECK(aacSampleRate(48000) == 48000 && aacSampleRate(96000) == 96000 && aacSampleRate(192000) == 48000 && aacSampleRate(176400) == 44100);
+    CHECK(aacSampleRate(48000) == 48000 && aacSampleRate(96000) == 48000 && aacSampleRate(88200) == 44100 && aacSampleRate(44100) == 44100 && aacSampleRate(192000) == 48000 && aacSampleRate(176400) == 44100);
     // Odd frame sizes are cropped to even sides for 4:2:0 encoders, and said so.
     MediaInfo odd = fakeMedia(321, 241, "yuv420p", 0, "aac", 2, 48000);
     ConvertSpec s;
@@ -614,13 +713,13 @@ static void testEdges() {
     ConvertSpec a;
     a.audio = AudioTarget::MP3;
     p = planConvert(hi, a, caps);
-    CHECK(hasPair(p.args, L"-ac:0", L"2") && hasPair(p.args, L"-ar:0", L"48000") && p.expect[0].channels == 2 && p.expect[0].sampleRate == 48000);
+    CHECK(hasPair(p.args, L"-ac:0", L"2") && anyContains(p.args, L"aresample=48000:resampler=soxr") && p.expect[0].channels == 2 && p.expect[0].sampleRate == 48000);
     // AAC from 192 kHz FLAC is resampled to a rate AAC stores.
     s = ConvertSpec();
     s.vcodec = VCodec::Copy;
     s.acodec = ACodec::AAC;
     p = planConvert(hi, s, caps);
-    CHECK(hasPair(p.args, L"-ar:1", L"48000") && p.expect[1].sampleRate == 48000 && p.expect[1].channels == 6);
+    CHECK(anyContains(p.args, L"aresample=48000:resampler=soxr") && p.expect[1].sampleRate == 48000 && p.expect[1].channels == 6);
     // FLAC and WAV keep the source exactly.
     a.audio = AudioTarget::FLAC;
     p = planConvert(hi, a, caps);
@@ -741,6 +840,7 @@ int wmain() {
     testPlaylistLines();
     testPlans();
     testEdges();
+    testQuality();
     testMisc();
     testHistory();
     printf("%d passed, %d failed\n", g_pass, g_fail);

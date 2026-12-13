@@ -299,19 +299,46 @@ static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const Media
     if (free != UINT64_MAX && need > (double)free)
         return fail(L"Not enough disk space: needs about " + fmtBytes(need) + L", " + fmtBytes((double)free) + L" free",
                     L"Free space or pick another output folder, then Retry.");
-    std::vector<std::wstring> args = {L"-hide_banner", L"-nostdin", L"-y", L"-v", L"error", L"-progress", L"pipe:1", L"-nostats", L"-stats_period", L"0.5", L"-i", input};
-    args.insert(args.end(), plan.args.begin(), plan.args.end());
-    args.push_back(tmp);
+    // A two-pass encode keeps its pass log in the temp folder, where FFmpeg runs (a relative name needs
+    // no escaping inside x265-params).
+    std::wstring passLog = L"ea-pass-" + std::to_wstring(c.t.id);
+    auto fullPath = [](const std::wstring& path) {
+        wchar_t buf[32768];
+        DWORD n = GetFullPathNameW(path.c_str(), 32768, buf, nullptr);
+        return n > 0 && n < 32768 ? std::wstring(buf, n) : path;
+    };
+    // FFmpeg runs in the temp folder for two passes: every path it gets is absolute.
+    std::wstring inPath = plan.twoPass ? fullPath(input) : input, outFile = plan.twoPass ? fullPath(tmp) : tmp;
+    auto passArgs = [&](const std::vector<std::wstring>& planArgs, const std::wstring& out) {
+        std::vector<std::wstring> a = {L"-hide_banner", L"-nostdin", L"-y", L"-v", L"error", L"-progress", L"pipe:1", L"-nostats", L"-stats_period", L"0.5", L"-i", inPath};
+        for (auto& x : planArgs) a.push_back(replaceAll(x, L"{PASSLOG}", passLog));
+        a.push_back(out);
+        return a;
+    };
+    auto removePassLogs = [&] {
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW(joinPath(tmpDir(), passLog + L"*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return;
+        do DeleteFileW(joinPath(tmpDir(), fd.cFileName).c_str());
+        while (FindNextFileW(h, &fd));
+        FindClose(h);
+    };
     double dur = expectDur > 0 ? expectDur : src.duration;
-    double outSec = 0, speed = 0;
-    bool end = false;
     std::string errText;
     std::mutex em;
     ProcOpts opts;
     opts.lowPriority = c.settings.lowPriority;
+    if (plan.twoPass) opts.cwd = tmpDir();
     ULONGLONG t0 = GetTickCount64();
     std::wstring startErr;
-    int code = c.run(c.deps.ffmpeg(), args, opts,
+    int passes = plan.twoPass ? 2 : 1;
+    int code = 0;
+    for (int pass = 0; pass < passes && code == 0; pass++) {
+        double outSec = 0, speed = 0;
+        bool end = false;
+        if (passes == 2) c.stage(std::wstring(L"encoding") + (plan.encoder.empty() ? L"" : L" (" + plan.encoder + L")") + L", pass " + std::to_wstring(pass + 1) + L" of 2");
+        auto args = pass == 0 && passes == 2 ? passArgs(plan.pass1Args, L"NUL") : passArgs(plan.args, outFile);
+        code = c.run(c.deps.ffmpeg(), args, opts,
                      [&](const std::string& line, bool isErr) {
                          if (isErr) {
                              std::lock_guard<std::mutex> lk(em);
@@ -322,11 +349,17 @@ static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const Media
                          if (parseFfProgress(line, outSec, speed, end) && startsWith(line, "progress")) {
                              double p = dur > 0 ? std::clamp(outSec / dur, 0.0, 1.0) : -1;
                              double eta = (speed > 0 && dur > 0) ? (dur - outSec) / speed : -1;
+                             if (passes == 2 && p >= 0) {
+                                 p = (pass + p) / 2;
+                                 if (pass == 0 && eta >= 0) eta += dur / speed;  // the second pass takes about as long again
+                             }
                              std::wstring sp = speed > 0 ? fmtFixed(speed, speed < 10 ? 2 : 1) + L"x" : L"";
                              c.progress(p, eta, sp);
                          }
                      },
                      &startErr);
+    }
+    if (plan.twoPass) removePassLogs();
     if (c.canceled()) {
         DeleteFileW(tmp.c_str());
         return fail(L"Canceled");

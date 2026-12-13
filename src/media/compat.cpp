@@ -85,7 +85,8 @@ Fit fitStream(Container c, const StreamInfo& s) {
             }
             if (s.isAudio()) {
                 if (in(k, {"aac", "mp3", "mp2", "ac3", "eac3", "alac"})) return Fit::Copy;
-                if (pcm) return in(k, {"pcm_s16le", "pcm_s16be", "pcm_s24le", "pcm_s24be", "pcm_s32le", "pcm_s32be", "pcm_f32le", "pcm_f32be", "pcm_f64le"}) ? Fit::Copy : Fit::Convert;
+                // PCM in MP4 (ipcm) is new and rare: most players refuse it or play it at the wrong speed.
+                if (pcm) return mov && in(k, {"pcm_s16le", "pcm_s16be", "pcm_s24le", "pcm_s24be", "pcm_s32le", "pcm_s32be", "pcm_f32le", "pcm_f32be", "pcm_f64le"}) ? Fit::Copy : Fit::Convert;
                 if (in(k, {"opus", "flac"})) return mov ? Fit::Convert : Fit::Copy;
                 if (k == "dts") return Fit::Copy;
                 // TrueHD in MP4 is experimental in FFmpeg; Vorbis in MP4 plays almost nowhere.
@@ -162,7 +163,8 @@ ContainerAdvice adviseContainer(Container wanted, const MediaInfo& m) {
             if (s.isSub())
                 a.notes.push_back(what + L": " + containerName(wanted) + L" needs it converted to mov_text (styling and positioning are lost)");
             else if (s.isAudio())
-                a.notes.push_back(what + L": " + containerName(wanted) + L" cannot copy it; it is decoded to PCM (exact, larger)");
+                a.notes.push_back(what + L": " + containerName(wanted) + (wanted == Container::MP4 ? L" cannot copy it; it becomes AAC (lossy; MOV keeps it exact)"
+                                                                                                  : L" cannot copy it; it is decoded to PCM (exact, larger)"));
             else
                 a.notes.push_back(what + L": needs conversion for " + containerName(wanted));
         } else {
