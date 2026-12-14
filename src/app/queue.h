@@ -71,6 +71,8 @@ struct RunCtx {
     EncoderCaps caps;
     void stage(const std::wstring& s);
     void progress(double p, double eta, const std::wstring& speed);
+    // A step of a longer job reports 0..1 of its own: it lands in [progFrom, progFrom + progSpan] of the task.
+    double progFrom = 0, progSpan = 1;
     void log(const std::wstring& line);
     void setClass(QualityClass c);
     void setOutput(const std::wstring& o);

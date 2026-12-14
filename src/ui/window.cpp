@@ -18,6 +18,7 @@
 #include "../core/util.h"
 #include "../media/hwenc.h"
 #include "../version.h"
+#include "cutter.h"
 #include "menu.h"
 
 namespace ea::ui {
@@ -343,6 +344,7 @@ void MainWindow::savePending() {
             o.set("path", f.path);
             o.set("order", (long long)f.order);
             o.set("remux", f.remux.toJson());
+            if (f.cuts.active()) o.set("cuts", f.cuts.toJson());
             rows.push(o);
         }
     if (!writeFileAtomic(joinPath(dataDir(), L"pending.json"), json::dump(rows))) logLine(L"Could not save pending items");
@@ -374,6 +376,7 @@ void MainWindow::restorePending() {
             if (files.size() > n) {
                 files.back().order = order;
                 files.back().remux = RemuxSpec::fromJson(o["remux"]);
+                if (tab == 1) files.back().cuts = CutList::fromJson(o["cuts"]);
             }
         } else if (o["entries"].isArr()) {
             DlGroup g;
@@ -1887,8 +1890,12 @@ const Plan& MainWindow::convertPlan(const FileRow& f) {
     if (inserted) {
         ConvertSpec spec = view_.convert;
         spec.accel = view_.encoder;
-        std::lock_guard<std::mutex> lk(capsMu_);
-        it->second = planConvert(f.info, spec, caps_);
+        if (f.cuts.active() && f.cuts.lossless) {
+            it->second = planLosslessCut(f.info, f.cuts);  // every stream copied: the Convert options do not apply
+        } else {
+            std::lock_guard<std::mutex> lk(capsMu_);
+            it->second = planConvert(f.info, spec, caps_, f.cuts.active() ? &f.cuts : nullptr);
+        }
     }
     return it->second;
 }
@@ -1938,6 +1945,28 @@ void MainWindow::previewFile(const RowId& id) {
     runPreview(hwnd_, title, v.width, v.height, render, theme_, fonts_, dpi_);
 }
 
+// The cut editor for one Convert file; applying replaces its cuts (and so its plan).
+void MainWindow::cutFile(const RowId& id) {
+    if (tab_ != 1) return;
+    auto it = std::find_if(conv_.begin(), conv_.end(), [&](const FileRow& f) { return f.key == id.key; });
+    if (it == conv_.end() || it->busy || !it->info.ok) return;
+    if (!deps_.ready(Dep::FFmpeg)) {
+        flash(L"FFmpeg is still being installed", 3000);
+        return;
+    }
+    const std::wstring path = it->path;
+    const MediaInfo info = it->info;
+    CutList cuts = it->cuts;
+    if (!runCutEditor(hwnd_, path, info, cuts, deps_, theme_, fonts_, dpi_)) return;
+    // The list may have changed while the editor was open: find the row again.
+    it = std::find_if(conv_.begin(), conv_.end(), [&](const FileRow& f) { return f.key == id.key; });
+    if (it == conv_.end()) return;
+    it->cuts = cuts;
+    convertPlans_.erase(it->key);
+    savePending();
+    relayout();
+}
+
 bool MainWindow::fileReady(int tab, const FileRow& f, const Settings& s) {
     if (f.busy || !f.info.ok) return false;
     if (tab == 1) return convertPlan(f).ok;
@@ -1957,6 +1986,7 @@ uint64_t MainWindow::queueFile(int tab, const FileRow& f, const Settings& s) {
     }
     spec.set("outDir", s.convertDir);
     spec.set("convert", s.convert.toJson());
+    if (f.cuts.active()) spec.set("cuts", f.cuts.toJson());
     return queue_.add(TaskKind::Convert, fileName(f.path), spec);
 }
 

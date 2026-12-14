@@ -1,5 +1,7 @@
 #include "encode.h"
 
+#include "cut.h"
+
 #include <algorithm>
 #include <cmath>
 
@@ -568,7 +570,7 @@ static OutExpect copyExpect(const StreamInfo& st) {
 
 // ---------- convert ----------
 
-static Plan planAudioTarget(const MediaInfo& m, const ConvertSpec& s) {
+static Plan planAudioTarget(const MediaInfo& m, const ConvertSpec& s, const std::vector<Range>* keep) {
     Plan p;
     int ai = -1;
     for (auto& st : m.streams)
@@ -606,6 +608,13 @@ static Plan planAudioTarget(const MediaInfo& m, const ConvertSpec& s) {
     bool remix = ch && a.channels && ch != a.channels;
     std::string filter = audioFilter(s, sr);
     double dur = m.duration > 0 ? m.duration : a.duration;
+    if (keep) {
+        double kept = 0;
+        for (auto& k : *keep) kept += k.second - k.first;
+        p.outDuration = dur = kept;
+        p.lines.push_back(L"cut: keeps " + I((int)keep->size()) + (keep->size() == 1 ? L" part, " : L" parts, ") + fmtDuration(kept) + L" of " +
+                          fmtDuration(m.duration) + L", sample-exact");
+    }
     double bps = 0;
     bool lossless = !resample && !remix && filter.empty();
     bool copied = false;
@@ -616,7 +625,7 @@ static Plan planAudioTarget(const MediaInfo& m, const ConvertSpec& s) {
     ex.sampleRate = sr;
     if (!remix && (s.audio != AudioTarget::WAV || ch > 2) && a.layout != "unknown") ex.layout = a.layout;
     if (s.audio == AudioTarget::MP3) {
-        if (a.codec == "mp3" && !resample && !remix && filter.empty()) {
+        if (a.codec == "mp3" && !resample && !remix && filter.empty() && !keep) {
             p.args.insert(p.args.end(), {L"-c:0", L"copy"});
             line = L"audio: MP3 copied bit-for-bit (already MP3)";
             copied = true;
@@ -697,6 +706,7 @@ static Plan planAudioTarget(const MediaInfo& m, const ConvertSpec& s) {
         if (s.channels) p.warnings.push_back(a.channels == 1 ? L"Mono to stereo copies the one channel to both sides; the file is larger with nothing added."
                                                              : L"A downmix mixes the channels together: not lossless.");
     }
+    if (keep) filter = cutAudioFilter(*keep, m.duration) + (filter.empty() ? "" : "," + filter);
     if (!filter.empty()) p.args.insert(p.args.end(), {L"-filter:0", W(filter)});
     p.lines.push_back(line);
     p.expect.push_back(ex);
@@ -771,14 +781,27 @@ static void frameVideo(VideoChain& vc, const ConvertSpec& s, double sar, bool ev
     h = ch;
 }
 
-Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& caps) {
+Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& caps, const CutList* cuts) {
     if (!m.ok) {
         Plan p;
         p.error = m.error.empty() ? L"File not analysed" : m.error;
         return p;
     }
-    if (s.audio != AudioTarget::None) return planAudioTarget(m, s);
+    // Exact cuts: every kept frame and sample, re-timed; the streams they touch are encoded.
+    bool cutting = cuts && cuts->active();
+    std::vector<Range> keep;
+    if (cutting) {
+        keep = cuts->keep(m.duration);
+        if (keep.empty()) {
+            Plan p;
+            p.error = L"Every part is removed: keep at least one.";
+            return p;
+        }
+    }
+    if (s.audio != AudioTarget::None) return planAudioTarget(m, s, cutting ? &keep : nullptr);
     Plan p;
+    if (cutting) p.lines.push_back(L"cut: " + describeCuts(*cuts, m.duration) + L", frame-exact");
+    auto withCut = [&](const std::string& f) { return cutting ? cutAudioFilter(keep, m.duration) + (f.empty() ? "" : "," + f) : f; };
     Container c = s.container;
     if (isDnxhr(s.vcodec) && c != Container::MOV && c != Container::MKV) {
         c = Container::MOV;
@@ -788,7 +811,8 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
     std::wstring why;
     std::string enc = pickEncoder(s.vcodec, s.accel, s.rate, caps, &why);
     if (!why.empty()) p.warnings.push_back(why);
-    double dur = m.duration;
+    double dur = cutting ? cuts->kept(m.duration) : m.duration;
+    if (cutting) p.outDuration = dur;
     double bps = 0;  // estimated output bits per second
     bool anyLossy = false, anyEncode = false;
     int o = 0;
@@ -800,6 +824,10 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
         if (st.isVideo()) {
             haveVideo = true;
             if (s.vcodec == VCodec::Copy) {
+                if (cutting) {
+                    p.error = L"An exact cut re-encodes the video: pick a codec instead of copy, or make the cut LOSSLESS (on keyframes, every stream copied).";
+                    return p;
+                }
                 if (fitStream(c, st) != Fit::Copy) {
                     p.error = describeStream(st) + L" cannot be copied into " + containerName(c) + L". Pick a codec instead of copy.";
                     return p;
@@ -903,7 +931,9 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
             if (st.hdr() && s.vcodec == VCodec::H264) p.warnings.push_back(L"H.264 HDR plays on very few devices; H.265 is the HDR codec.");
             std::string filters;
             for (const auto& f : vc.f) filters += (filters.empty() ? "" : ",") + f;
-            if (!filters.empty()) p.args.insert(p.args.end(), {L"-filter:" + idx, W(filters)});
+            std::string encFilters = filters;  // the preview shows the frames without the cut
+            if (cutting) encFilters = cutVideoFilter(keep, m.duration, st.fps > 0 ? 0.5 / st.fps : 0.001) + (filters.empty() ? "" : "," + filters);
+            if (!encFilters.empty()) p.args.insert(p.args.end(), {L"-filter:" + idx, W(encFilters)});
             if (p.preview.sourceIndex < 0) {
                 double previewSar = s.width || s.height ? 1.0 : sar;
                 double dw = tw * previewSar, dh = th;
@@ -1043,7 +1073,7 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
         } else if (st.isAudio()) {
             p.args.insert(p.args.end(), {L"-map", L"0:" + I(st.index)});
             int ch = remixTo(st.channels, s.channels);  // 0: the source's channels
-            bool fxNeeded = s.loudness || ch;
+            bool fxNeeded = s.loudness || ch || cutting;
             std::wstring fx;
             if (s.loudness) fx += L", loudness " + loudnessName(s.loudness);
             Fit fit = fitStream(c, st);
@@ -1052,7 +1082,7 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
             if (act == ACodec::Copy && fxNeeded) {
                 // Loudness and channel changes need decoded samples: AAC in MP4, exact PCM elsewhere.
                 act = c == Container::MP4 ? ACodec::AAC : ACodec::PCM;
-                reason = L" (the audio filters need a re-encode)";
+                reason = s.loudness || ch ? L" (the audio filters need a re-encode)" : L" (an exact cut needs the decoded audio)";
             } else if (act == ACodec::Copy && fit != Fit::Copy) {
                 act = c == Container::MP4 ? ACodec::AAC : ACodec::PCM;
                 reason = c == Container::MP4 ? L" (MP4 cannot copy " + W(st.codec) + L"; MOV keeps an exact PCM decode)"
@@ -1094,7 +1124,7 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
             } else if (act == ACodec::AAC) {
                 std::wstring what;
                 int sr = st.sampleRate > 0 ? aacSampleRate(st.sampleRate) : 0;
-                double ab = addAac(p, st, idx, s.aacKbps, ch, audioFilter(s, sr), what);
+                double ab = addAac(p, st, idx, s.aacKbps, ch, withCut(audioFilter(s, sr)), what);
                 if (relabel) p.expect.back().layout.clear();
                 p.lines.push_back(L"audio #" + I(st.index) + L": " + W(st.codec) + L" -> " + what + fx + reason);
                 anyLossy = true;
@@ -1109,6 +1139,8 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
                 int bits = layoutFallback ? 0 : s.pcmBits;
                 std::string pc = pcmCodecFor(st, bits);
                 std::string filter = audioFilter(s, st.sampleRate);
+                bool changed = !filter.empty();
+                filter = withCut(filter);
                 if (pc == "pcm_s16le" && needsDither16(st, 16)) appendFilter(filter, kDither16);
                 p.args.insert(p.args.end(), {L"-c:" + idx, W(pc)});
                 remixArgs(p, idx, st.channels, ch, filter);
@@ -1119,7 +1151,7 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
                     anyLossy = true;
                     p.warnings.push_back(L"Audio #" + I(st.index) + L": " + I(s.pcmBits) + L"-bit PCM rounds the samples; 'exact' keeps them identical.");
                 }
-                if (!filter.empty() || ch) anyLossy = true;
+                if (changed || ch) anyLossy = true;
                 p.expect.push_back(audioExpect(st, pc, ch));
                 bps += pcmBitrate(st, pc, 0, ch);
             }
@@ -1129,6 +1161,11 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
         } else if (st.isSub()) {
             if (!s.keepSubs) {
                 p.lines.push_back(L"subtitle #" + I(st.index) + L": excluded (subtitles off)");
+                continue;
+            }
+            if (cutting) {
+                p.lines.push_back(L"subtitle #" + I(st.index) + L": NOT included (an exact cut re-times only the picture and sound)");
+                p.warnings.push_back(L"Subtitle #" + I(st.index) + L" is left out: a LOSSLESS cut keeps subtitles, moved with their parts.");
                 continue;
             }
             Fit fit = fitStream(c, st);
@@ -1173,7 +1210,9 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
         return p;
     }
     p.args.insert(p.args.end(), {L"-map_metadata", L"0"});
-    if (m.chapters) {
+    if (m.chapters && cutting) {
+        p.lines.push_back(I(m.chapters) + L" chapters: NOT included (the cut moves them)");
+    } else if (m.chapters) {
         if (chaptersFit(c)) {
             p.args.insert(p.args.end(), {L"-map_chapters", L"0"});
             p.lines.push_back(I(m.chapters) + L" chapters: kept");

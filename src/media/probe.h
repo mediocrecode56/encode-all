@@ -42,6 +42,7 @@ struct MediaInfo {
     std::wstring path, error;
     std::string formatName, formatLong;
     double duration = 0, bitrate = 0;
+    double startTime = 0;  // the first timestamp (FFmpeg's -ss and filter times count from it)
     uint64_t size = 0;
     int chapters = 0;
     std::vector<StreamInfo> streams;

@@ -395,7 +395,7 @@ void MainWindow::buildSection(RECT a) {
     double est = 0;
     int estimated = 0, unknown = 0;
     bool approximate = false, capped = false;
-    RowId previewRow;
+    RowId previewRow, cutRow;
     DlPrefs prefs = dlPrefs(view_);
     for (auto& r : rows) {
         if (r.type == ListRow::Task) {
@@ -421,6 +421,7 @@ void MainWindow::buildSection(RECT a) {
             const FileRow& f = (tab_ == 2 ? remux_ : conv_)[r.idx];
             if (f.busy) reading++;
             else if (tab_ == 1 && f.info.ok) {
+                if (f.info.duration > 0 && (cutRow.empty() || r.id == sel_[1])) cutRow = r.id;
                 const Plan& p = convertPlan(f);
                 if (p.ok) {
                     ++ready;
@@ -476,9 +477,15 @@ void MainWindow::buildSection(RECT a) {
         int fy = list.bottom + S(3);
         int lx = text(a.left, fy, L"ESTIMATED OUTPUT", S_Bold) + S(14);
         int right = a.right;
+        int hx = a.right - tw(L"preview") - S(32);
         if (!previewRow.empty()) {
-            button(a.right - tw(L"preview") - S(32), bar.top + (bh - rh) / 2, L"preview", [this, previewRow] { previewFile(previewRow); }, S_Bold);
+            button(hx, bar.top + (bh - rh) / 2, L"preview", [this, previewRow] { previewFile(previewRow); }, S_Bold);
             items_.back().tip = L"preview the selected video (or the newest ready video)";
+            hx -= tw(L"cut", S_Bold) + S(28);
+        }
+        if (!cutRow.empty()) {
+            button(hx, bar.top + (bh - rh) / 2, L"cut", [this, cutRow] { cutFile(cutRow); }, S_Bold);
+            items_.back().tip = L"cut the selected file (or the newest ready one) on a timeline: remove parts, losslessly or frame-exact";
         }
         std::wstring label = estimated ? L"~" + fmtBytes(est) + (capped ? L" at cap" : L"") + (approximate ? L" · content-dependent" : L"") : L"—";
         if (unknown) label += L" · " + std::to_wstring(unknown) + L" unknown";
@@ -1459,6 +1466,8 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
             statusSt = S_Bold | S_Mono;
         } else {
             sub = briefMedia(f.info);
+            if (tab_ == 1 && f.cuts.active())
+                sub += L"  \u00b7  CUT " + describeCuts(f.cuts, f.info.duration) + (f.cuts.lossless ? L", lossless" : L", exact");
             status = ready ? L"ready" : tab_ == 1 ? L"see plan" : L"see tracks";
         }
         if (ready) {
@@ -1620,13 +1629,34 @@ int MainWindow::buildRowDetail(const ListRow& r, int left, int right, int y0) {
     uint64_t key = f.key;
     if (tab_ == 1) {
         const Plan& p = convertPlan(f);
-        Advice adv = adviseConvert(f.info, s.convert);
+        const bool cut = f.cuts.active();
+        if (f.info.duration > 0) {  // the cut editor
+            RowId rid = r.id;
+            int xx = button(left, y, cut ? L"edit cut" : L"cut", [this, rid] { cutFile(rid); }, S_Bold);
+            items_.back().tip = L"open the timeline: scrub the video, split it, remove parts";
+            if (cut) {
+                xx = button(xx, y, L"remove cut", [this, key] {
+                    for (auto& ff : conv_)
+                        if (ff.key == key) ff.cuts = CutList();
+                    convertPlans_.erase(key);
+                    savePending();
+                    relayout();
+                });
+                text(xx + S(6), y, describeCuts(f.cuts, f.info.duration) + (f.cuts.lossless ? L"  \u00b7  LOSSLESS: on keyframes, every stream copied" : L"  \u00b7  EXACT: re-encoded with the options above"),
+                     S_Mid, right - xx - S(6));
+            } else {
+                text(xx + S(6), y, L"remove parts of this file on a timeline (losslessly on keyframes, or frame-exact)", S_Mid, right - xx - S(6));
+            }
+            y += rh;
+        }
+        Advice adv = cut ? Advice() : adviseConvert(f.info, s.convert);
         if (adv.mode != Advice::Convert && !adv.text.empty()) {
             int xx = text(left, y, adv.text, S_Bold, right - left - S(170));
             button(xx + S(14), y, L"send to remux", [this, key] {
                 for (size_t i = 0; i < conv_.size(); i++) {
                     if (conv_[i].key != key) continue;
                     FileRow f2 = conv_[i];
+                    f2.cuts = CutList();  // remux keeps the whole file
                     convertPlans_.erase(key);
                     conv_.erase(conv_.begin() + i);
                     f2.key = nextKey_++;

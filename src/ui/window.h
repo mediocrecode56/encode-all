@@ -18,6 +18,7 @@
 #include "../app/queue.h"
 #include "../app/settings.h"
 #include "../dl/ytdlp.h"
+#include "../media/cut.h"
 #include "../media/encode.h"
 #include "../media/probe.h"
 #include "gfx.h"
@@ -77,6 +78,7 @@ struct FileRow {
     bool busy = true;
     std::wstring error;
     RemuxSpec remux;
+    CutList cuts;  // Convert: the parts to remove (the cut editor)
 };
 
 // One row of a section's list: an item not started yet (a link, a playlist entry, a file) or a task.
@@ -227,6 +229,7 @@ private:
     bool fileReady(int tab, const FileRow& f, const Settings& s);
     const Plan& convertPlan(const FileRow& file);
     void previewFile(const RowId& id);
+    void cutFile(const RowId& id);
     void repairTools(bool rebuild);
     int64_t newOrder();
     void openUrl(const std::wstring& url);

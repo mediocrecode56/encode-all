@@ -129,6 +129,7 @@ bool parseProbeJson(const std::string& text, MediaInfo& m) {
     m.formatName = f["format_name"].str();
     m.formatLong = f["format_long_name"].str();
     m.duration = f["duration"].num();
+    m.startTime = f["start_time"].num();
     m.bitrate = f["bit_rate"].num();
     m.size = (uint64_t)f["size"].num();
     m.chapters = (int)v["chapters"].size();

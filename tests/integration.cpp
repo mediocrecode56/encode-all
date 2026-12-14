@@ -14,6 +14,7 @@
 #include "../src/core/process.h"
 #include "../src/core/util.h"
 #include "../src/dl/analyze.h"
+#include "../src/media/cut.h"
 #include "../src/media/hwenc.h"
 #include "../src/media/probe.h"
 
@@ -109,6 +110,205 @@ static json::Value remuxSpec(const std::wstring& in, Container c) {
     v.set("outDir", joinPath(gWork, L"out"));
     v.set("remux", r.toJson());
     return v;
+}
+
+// ---------- cuts ----------
+// Sources with a white flash and a 1 kHz click exactly on every second: after a cut, each flash must still
+// meet its click (lip sync) and fall on the second the kept parts put it on.
+
+static bool decodesClean(const std::wstring& f, std::string& err);
+static bool anyContains(const std::vector<std::wstring>& a, const std::wstring& x) {
+    for (auto& s : a)
+        if (s.find(x) != std::wstring::npos) return true;
+    return false;
+}
+static json::Value cutSpec(const std::wstring& in, const CutList& cl, const ConvertSpec& cs = ConvertSpec()) {
+    json::Value v = convertSpec(in, cs);
+    v.set("cuts", cl.toJson());
+    return v;
+}
+static CutList cutAt(std::vector<double> points, std::vector<int> removed, bool lossless) {
+    CutList c;
+    c.points = points;
+    for (int r : removed) c.removed.push_back((char)r);
+    c.lossless = lossless;
+    return c;
+}
+// Flash times (bright frames starting) and click times (sound after silence), in seconds.
+static void syncMarks(const std::wstring& f, std::vector<double>& flashes, std::vector<double>& clicks) {
+    flashes.clear();
+    clicks.clear();
+    auto v = runCapture(gDeps.ffmpeg(), {L"-v", L"error", L"-i", f, L"-map", L"0:v:0", L"-vf", L"signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-",
+                                         L"-f", L"null", L"-"}, {}, 600000);
+    double t = 0;
+    bool on = false;
+    for (auto& l : split(v.out, '\n')) {
+        size_t a = l.find("pts_time:");
+        if (a != std::string::npos) t = atof(l.c_str() + a + 9);
+        size_t b = l.find("YAVG=");
+        if (b == std::string::npos) continue;
+        double y = atof(l.c_str() + b + 5);
+        if (y > 100 && !on) flashes.push_back(t);
+        on = y > 100;
+    }
+    auto a = runCapture(gDeps.ffmpeg(), {L"-v", L"info", L"-hide_banner", L"-i", f, L"-map", L"0:a:0", L"-af", L"silencedetect=n=-30dB:d=0.1", L"-f", L"null", L"-"},
+                        {}, 600000);
+    for (auto& l : split(a.err, '\n')) {
+        size_t e = l.find("silence_end: ");
+        if (e != std::string::npos) clicks.push_back(atof(l.c_str() + e + 13));
+    }
+}
+// The largest distance between a flash and its click (clicks right after a join can be smeared by the
+// codec restarting there, so only flashes with a click within 0.2 s count; at least `minPairs` must).
+static double syncError(const std::vector<double>& fl, const std::vector<double>& cl, int minPairs) {
+    double worst = 0;
+    int pairs = 0;
+    for (double f : fl) {
+        double best = 1e9;
+        for (double c : cl) best = std::fabs(c - f) < std::fabs(best) ? c - f : best;
+        if (std::fabs(best) > 0.2) continue;
+        worst = std::max(worst, std::fabs(best));
+        pairs++;
+    }
+    return pairs >= minPairs ? worst : 1e9;
+}
+static bool flashesOnSeconds(const std::vector<double>& fl, int count, double tol) {
+    if ((int)fl.size() != count) {
+        printf("    %d flashes, expected %d:", (int)fl.size(), count);
+        for (double f : fl) printf(" %.3f", f);
+        printf("\n");
+        return false;
+    }
+    for (int i = 0; i < count; i++)
+        if (std::fabs(fl[i] - i - fl[0]) > tol) {
+            printf("    flash %d at %.4f\n", i, fl[i] - fl[0]);
+            return false;
+        }
+    return true;
+}
+static long long packets(const std::wstring& f, const wchar_t* sel) {
+    auto c = runCapture(gDeps.ffprobe(), {L"-v", L"error", L"-select_streams", sel, L"-count_packets", L"-show_entries", L"stream=nb_read_packets", L"-of",
+                                          L"csv=p=0", f}, {}, 600000);
+    return atoll(c.out.c_str());
+}
+
+static void runCuts(Queue& q) {
+    printf("[cut]\n");
+    int code = 0;
+    TaskView t;
+    MediaInfo m;
+    std::string err;
+    std::vector<double> fl, cl;
+    const std::wstring flash = L"color=c=black:s=320x240:r=25,format=yuv420p,geq=lum='if(lt(mod(T+0.001,1),0.03),235,16)':cb=128:cr=128";
+    const std::wstring click = L"aevalsrc='if(lt(mod(t,1),0.01),0.8*sin(2*PI*1000*t),0)':s=48000";
+    std::wstring srt = joinPath(gWork, L"cut.srt");
+    writeFileAtomic(srt, "1\n00:00:01,500 --> 00:00:02,000\none\n\n2\n00:00:06,500 --> 00:00:07,000\ntwo\n\n3\n00:00:09,500 --> 00:00:10,000\ngone\n\n"
+                         "4\n00:00:12,500 --> 00:00:13,000\nthree\n\n5\n00:00:17,500 --> 00:00:18,000\nfour\n");
+    std::wstring s1 = joinPath(gWork, L"cut h264.mp4"), s2 = joinPath(gWork, L"cut hevc.mkv"), s3 = joinPath(gWork, L"cut pcm.mov"), s4 = joinPath(gWork, L"cut.wav");
+    ff({L"-v", L"error", L"-y", L"-f", L"lavfi", L"-i", flash, L"-f", L"lavfi", L"-i", click, L"-i", srt, L"-t", L"20", L"-map", L"0", L"-map", L"1", L"-map", L"2",
+        L"-c:v", L"libx264", L"-g", L"50", L"-bf", L"3", L"-c:a", L"aac", L"-b:a", L"192k", L"-c:s", L"mov_text", L"-metadata", L"title=Cut fixture",
+        L"-metadata:s:a:0", L"language=eng", s1}, &code);
+    CHECK(code == 0, "fixture: H.264 (B-frames, 2 s GOPs) + AAC + subtitles, flash and click every second");
+    ff({L"-v", L"error", L"-y", L"-i", s1, L"-map", L"0:v", L"-map", L"0:a", L"-c:v", L"libx265", L"-x265-params", L"log-level=error:keyint=50:min-keyint=50",
+        L"-c:a", L"copy", s2}, &code);
+    CHECK(code == 0, "fixture: H.265 open GOPs + AAC in MKV");
+    ff({L"-v", L"error", L"-y", L"-i", s1, L"-f", L"lavfi", L"-i", click, L"-map", L"0:v", L"-map", L"1:a", L"-t", L"20", L"-c:v", L"copy", L"-c:a", L"pcm_s24le", s3},
+       &code);
+    CHECK(code == 0, "fixture: H.264 + PCM 24-bit in MOV");
+    ff({L"-v", L"error", L"-y", L"-f", L"lavfi", L"-i", L"sine=f=440:sample_rate=48000:d=10", L"-c:a", L"pcm_s16le", s4}, &code);
+    CHECK(code == 0, "fixture: WAV 16-bit");
+
+    // Keyframes every 2 s: keep 0-4, 6-8, 12-14, 16-20 (12 s, 300 frames).
+    CutList lossless = cutAt({4, 6, 8, 12, 14, 16}, {0, 1, 0, 1, 0, 1, 0}, true);
+    probeFile(gDeps.ffprobe(), s1, m);
+    Plan pl = planLosslessCut(m, lossless);
+    CHECK(pl.ok && pl.cls == QualityClass::Copy && pl.cut.tracks.size() == 3 && std::fabs(pl.outDuration - 12) < 1e-6, "lossless cut plan: 3 streams, copy, 12 s");
+    CHECK(runTask(q, TaskKind::Convert, cutSpec(s1, lossless), t), "H.264 MP4: lossless cut finished");
+    CHECK(t.output.find(L" (cut)") != std::wstring::npos && extension(t.output) == L".mp4" && t.cls == QualityClass::Copy, "named '(cut)', same container, classed copy");
+    CHECK(packets(t.output, L"v:0") == 300, "H.264: exactly the 300 frames of the kept GOPs");
+    CHECK(decodesClean(t.output, err), ("H.264: decodes without an error " + err).c_str());
+    syncMarks(t.output, fl, cl);
+    CHECK(flashesOnSeconds(fl, 12, 0.002), "H.264: every kept second's flash, on the second (no gap at the joins)");
+    {
+        double e = syncError(fl, cl, 8);
+        printf("    worst flash-to-click %.1f ms\n", e * 1000);
+        CHECK(e <= 0.012, "H.264: sound within half an AAC packet of the picture in every part (no drift)");
+    }
+    probeFile(gDeps.ffprobe(), t.output, m);
+    CHECK(m.count("subtitle") == 1 && m.audio() && m.audio()->lang == "eng", "subtitles and the audio language kept");
+    {
+        auto c = runCapture(gDeps.ffprobe(), {L"-v", L"error", L"-select_streams", L"s:0", L"-show_entries", L"packet=pts_time,size", L"-of", L"csv=p=0", t.output}, {}, 60000);
+        std::vector<double> cues;  // MP4 text tracks fill the gaps between cues with empty (2-byte) samples
+        for (auto& l : split(c.out, '\n')) {
+            size_t comma = l.find(',');
+            if (comma != std::string::npos && atoi(l.c_str() + comma + 1) > 2) cues.push_back(atof(l.c_str()));
+        }
+        bool ok = cues.size() == 4;
+        double want[] = {1.5, 4.5, 6.5, 9.5};
+        for (size_t i = 0; ok && i < 4; i++) ok = std::fabs(cues[i] - want[i]) < 0.01;
+        if (!ok) {
+            printf("    cues:");
+            for (double x : cues) printf(" %.3f", x);
+            printf("\n");
+        }
+        CHECK(ok, "subtitle cues moved with their parts; the cue in a removed part is gone");
+    }
+    CHECK(hashOnly(streamHash(t.output, L"0:v")).size() > 0, "video readable");
+
+    CHECK(runTask(q, TaskKind::Convert, cutSpec(s2, lossless), t), "H.265 open-GOP MKV: lossless cut finished");
+    CHECK(extension(t.output) == L".mkv", "H.265: stays MKV");
+    CHECK(decodesClean(t.output, err), ("H.265 open GOPs: decodes without an error " + err).c_str());
+    syncMarks(t.output, fl, cl);
+    {
+        double e = syncError(fl, cl, 8);
+        printf("    %d frames, worst flash-to-click %.1f ms\n", (int)packets(t.output, L"v:0"), e * 1000);
+        CHECK(e <= 0.012, "H.265: in sync in every part");
+    }
+
+    CHECK(runTask(q, TaskKind::Convert, cutSpec(s3, lossless), t), "MOV with PCM: lossless cut finished");
+    probeFile(gDeps.ffprobe(), t.output, m);
+    CHECK(m.audio() && m.audio()->codec == "pcm_s24le" && extension(t.output) == L".mov", "PCM 24-bit kept in MOV");
+    syncMarks(t.output, fl, cl);
+    {
+        double e = syncError(fl, cl, 8);
+        printf("    worst flash-to-click %.1f ms\n", e * 1000);
+        CHECK(e <= 0.002, "PCM: cut to the sample, in sync");
+    }
+
+    CutList wavCut = cutAt({2, 5, 7}, {1, 0, 1, 0}, true);
+    CHECK(runTask(q, TaskKind::Convert, cutSpec(s4, wavCut), t), "WAV: lossless cut finished");
+    {
+        auto c = runCapture(gDeps.ffprobe(), {L"-v", L"error", L"-show_entries", L"stream=duration_ts", L"-of", L"csv=p=0", t.output}, {}, 60000);
+        CHECK(atoll(c.out.c_str()) == 288000, "WAV: exactly 6 s of samples (288000)");
+        CHECK(decodedAudio(t.output).size() > 0 && extension(t.output) == L".wav", "WAV stays WAV");
+    }
+
+    // Exact: cuts anywhere (1, 3, 7, 9, 13 s are not keyframes), re-encoded with the Convert options.
+    CutList exact = cutAt({1, 3, 7, 9, 13}, {1, 0, 1, 0, 1, 0}, false);
+    ConvertSpec cs;
+    cs.vcodec = VCodec::H264;
+    cs.container = Container::MP4;
+    cs.quality = 20;
+    probeFile(gDeps.ffprobe(), s1, m);
+    Plan pe = planConvert(m, cs, {}, &exact);
+    CHECK(pe.ok && std::fabs(pe.outDuration - 11) < 1e-6 && anyContains(pe.args, L"select=") && anyContains(pe.args, L"concat=n=3"),
+          "exact cut plan: select + concat filters, 11 s");
+    {
+        bool subOut = false;
+        for (auto& l : pe.lines) subOut = subOut || l.find(L"subtitle #2: NOT included") != std::wstring::npos;
+        CHECK(subOut, "exact cut: subtitles listed as not included");
+    }
+    CHECK(runTask(q, TaskKind::Convert, cutSpec(s1, exact, cs), t), "H.264: exact cut finished");
+    CHECK(packets(t.output, L"v:0") == 275, "exact: 275 frames (2 s + 2 s + 7 s at 25 fps)");
+    syncMarks(t.output, fl, cl);
+    CHECK(flashesOnSeconds(fl, 11, 0.002), "exact: every kept flash on its second");
+    {
+        double e = syncError(fl, cl, 9);
+        printf("    worst flash-to-click %.1f ms\n", e * 1000);
+        CHECK(e <= 0.003, "exact: sound and picture in sync to the sample");
+    }
+    cs.vcodec = VCodec::Copy;
+    CHECK(!planConvert(m, cs, {}, &exact).ok, "exact cut with copy video is refused (it needs an encode)");
 }
 
 // ---------- the conversion matrix ----------
@@ -656,9 +856,11 @@ static void runMatrix(Queue& q) {
 
 int wmain(int argc, wchar_t** argv) {
     SetConsoleOutputCP(CP_UTF8);
-    bool net = true;
-    for (int i = 1; i < argc; i++)
+    bool net = true, onlyCut = false;
+    for (int i = 1; i < argc; i++) {
         if (std::wstring(argv[i]) == L"--no-net") net = false;
+        if (std::wstring(argv[i]) == L"--cut") onlyCut = true;  // the cut checks only (development)
+    }
     // Own data folder: the app beside this exe must never see test tasks, history or log lines.
     setDataDir(joinPath(dirName(exePath()), L"test-data"));
     gWork = joinPath(dataDir(), L"itest");
@@ -722,6 +924,13 @@ int wmain(int argc, wchar_t** argv) {
     q.init(&gDeps, [] { return gSettings; }, [&] { return caps; }, nullptr);
     TaskView t;
     MediaInfo m;
+    if (onlyCut) {
+        runCuts(q);
+        q.shutdown();
+        gDeps.shutdown();
+        printf("\n%d passed, %d failed\n", g_pass, g_fail);
+        return g_fail ? 1 : 0;
+    }
 
     printf("[remux]\n");
     CHECK(runTask(q, TaskKind::Remux, remuxSpec(a, Container::MKV), t), "A -> MKV remux finished");
@@ -804,6 +1013,7 @@ int wmain(int argc, wchar_t** argv) {
     au.audio = AudioTarget::WAV;
     CHECK(probeFile(gDeps.ffprobe(), b, m) && !planConvert(m, au, {}).ok, "Multi-track MKV -> WAV refuses to discard audio");
 
+    runCuts(q);
     runMatrix(q);
 
     printf("[queue control]\n");

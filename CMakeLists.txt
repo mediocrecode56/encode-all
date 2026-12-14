@@ -16,7 +16,7 @@ endif()
 
 set(CORE
   src/core/util.cpp src/core/json.cpp src/core/process.cpp src/core/net.cpp
-  src/media/probe.cpp src/media/compat.cpp src/media/encode.cpp src/media/hwenc.cpp
+  src/media/probe.cpp src/media/compat.cpp src/media/encode.cpp src/media/cut.cpp src/media/hwenc.cpp
   src/dl/ytdlp.cpp src/dl/analyze.cpp
   src/app/settings.cpp src/app/deps.cpp src/app/queue.cpp src/app/runners.cpp src/app/appupdate.cpp)
 set(LIBS winhttp bcrypt shell32 ole32 uuid advapi32 user32 gdi32 shlwapi)
@@ -25,7 +25,7 @@ add_library(eacore STATIC ${CORE})
 target_link_libraries(eacore PUBLIC ${LIBS})
 
 add_executable(EncodeAll WIN32
-  src/ui/main.cpp src/ui/gfx.cpp src/ui/menu.cpp src/ui/window.cpp src/ui/views.cpp src/ui/thumbs.cpp
+  src/ui/main.cpp src/ui/gfx.cpp src/ui/menu.cpp src/ui/window.cpp src/ui/views.cpp src/ui/thumbs.cpp src/ui/cutter.cpp
   src/app.rc)
 # windres does not report header dependencies: rebuild the resources when the version, icon or manifest changes.
 set_source_files_properties(src/app.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/src/version.h;${CMAKE_SOURCE_DIR}/src/app.manifest;${CMAKE_SOURCE_DIR}/assets/encodeall.ico")

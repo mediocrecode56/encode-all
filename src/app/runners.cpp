@@ -9,6 +9,7 @@
 
 #include "../core/util.h"
 #include "../dl/ytdlp.h"
+#include "../media/cut.h"
 #include "../media/probe.h"
 
 namespace ea {
@@ -290,8 +291,9 @@ static bool finalizeTmp(const std::wstring& tmp, std::wstring& finalPath) {
 }
 
 // Runs FFmpeg for a planned job: progress, cancel, verification and the final rename.
+// `inputs` replaces "-i input" (a lossless cut joins its parts).
 static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const MediaInfo& src, const Plan& plan, std::wstring outPath, double expectDur,
-                               std::wstring& finalPath, MediaInfo& outInfo) {
+                               std::wstring& finalPath, MediaInfo& outInfo, const std::vector<std::wstring>& inputs = {}) {
     std::wstring tmp = outPath + L"." + std::to_wstring(c.t.id) + L".tmp";
     DeleteFileW(tmp.c_str());
     double need = plan.estBytes > 0 ? plan.estBytes * 1.1 : (double)src.size;
@@ -310,7 +312,9 @@ static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const Media
     // FFmpeg runs in the temp folder for two passes: every path it gets is absolute.
     std::wstring inPath = plan.twoPass ? fullPath(input) : input, outFile = plan.twoPass ? fullPath(tmp) : tmp;
     auto passArgs = [&](const std::vector<std::wstring>& planArgs, const std::wstring& out) {
-        std::vector<std::wstring> a = {L"-hide_banner", L"-nostdin", L"-y", L"-v", L"error", L"-progress", L"pipe:1", L"-nostats", L"-stats_period", L"0.5", L"-i", inPath};
+        std::vector<std::wstring> a = {L"-hide_banner", L"-nostdin", L"-y", L"-v", L"error", L"-progress", L"pipe:1", L"-nostats", L"-stats_period", L"0.5"};
+        if (inputs.empty()) a.insert(a.end(), {L"-i", inPath});
+        else a.insert(a.end(), inputs.begin(), inputs.end());
         for (auto& x : planArgs) a.push_back(replaceAll(x, L"{PASSLOG}", passLog));
         a.push_back(out);
         return a;
@@ -712,6 +716,266 @@ RunResult runDownload(RunCtx& c) {
     return r;
 }
 
+// ---------- lossless cut ----------
+// Each stream is cut on its own, so no stream's timing decides where another one ends: the video from a
+// keyframe up to the next part's keyframe (whole GOPs, counted in decode order), the audio on the packets
+// that keep it gapless and in sync (pickAudioPackets), PCM to the sample, subtitles by their cue times.
+// The parts go to NUT files (exact timestamps for every codec), then one copy joins them with the
+// source's metadata into the final file, which is verified like every other output.
+
+namespace {
+struct ProbePacket {
+    double pts = 0;
+    bool key = false;
+};
+std::wstring secs(double v) { return fmtFixed(v, 6); }
+// The packets of one stream inside `intervals` (ffprobe -read_intervals, absolute times), in file order.
+bool probePackets(RunCtx& c, const std::wstring& input, int index, const std::wstring& intervals, double startTime, std::vector<ProbePacket>& out,
+                  std::wstring& err) {
+    Capture r = runCapture(c.deps.ffprobe(), {L"-v", L"error", L"-select_streams", std::to_wstring(index), L"-read_intervals", intervals,
+                                              L"-show_entries", L"packet=pts_time,flags", L"-of", L"csv=p=0", input},
+                           {}, 3600000, &c.t.cancel);
+    if (c.canceled()) {
+        err = L"Canceled";
+        return false;
+    }
+    if (!r.started || r.code != 0) {
+        err = L"Could not read the packets of stream #" + std::to_wstring(index) + L": " + (r.started ? lastLines(r.err, 2) : r.startError);
+        return false;
+    }
+    out.clear();
+    size_t i = 0;
+    while (i < r.out.size()) {
+        size_t e = r.out.find('\n', i);
+        if (e == std::string::npos) e = r.out.size();
+        std::string line = r.out.substr(i, e - i);
+        i = e + 1;
+        char* end = nullptr;
+        double t = strtod(line.c_str(), &end);
+        if (end == line.c_str() || !std::isfinite(t)) continue;
+        size_t comma = line.find(',');
+        out.push_back({t - startTime, comma != std::string::npos && line.find('K', comma) != std::string::npos});
+    }
+    return true;
+}
+// An ffprobe read interval from `from` to `to` (relative seconds; from the file's start when from <= 0).
+std::wstring span(double from, double to, double startTime) { return (from <= 0 ? L"" : secs(from + startTime)) + L"%" + secs(to + startTime); }
+std::string concatPath(const std::wstring& p) { return "'" + narrow(replaceAll(p, L"'", L"'\\''")) + "'"; }
+}  // namespace
+
+static RunResult runLosslessCut(RunCtx& c, const std::wstring& input, const MediaInfo& mi, const Plan& plan, const std::wstring& outPath,
+                                std::wstring& finalPath, MediaInfo& outInfo) {
+    const CutJob& job = plan.cut;
+    const auto& keep = job.keep;
+    const int parts = (int)keep.size();
+    const double st = mi.startTime;
+    auto atEnd = [&](int k) { return k == parts - 1 && keep[k].second >= mi.duration - 1e-6; };
+    uint64_t free = freeSpace(dirName(outPath));
+    if (free != UINT64_MAX && plan.estBytes * 2.1 > (double)free)
+        return fail(L"Not enough disk space: the cut needs about " + fmtBytes(plan.estBytes * 2.1) + L" while it works, " + fmtBytes((double)free) +
+                        L" free",
+                    L"Free space or pick another output folder, then Retry.");
+    std::vector<std::wstring> temps;
+    struct Cleanup {
+        std::vector<std::wstring>& f;
+        ~Cleanup() {
+            for (auto& x : f) DeleteFileW(x.c_str());
+        }
+    } cleanup{temps};
+    std::wstring base = outPath + L"." + std::to_wstring(c.t.id) + L".cut";
+    ProcOpts opts;
+    opts.lowPriority = c.settings.lowPriority;
+    std::wstring err;
+    auto ff = [&](std::vector<std::wstring> args) {
+        std::vector<std::wstring> a = {L"-hide_banner", L"-nostdin", L"-y", L"-v", L"error"};
+        a.insert(a.end(), args.begin(), args.end());
+        std::string errText;
+        std::mutex em;
+        std::wstring startErr;
+        int code = c.run(c.deps.ffmpeg(), a, opts,
+                         [&](const std::string& line, bool isErr) {
+                             if (!isErr) return;
+                             std::lock_guard<std::mutex> lk(em);
+                             if (errText.size() < 65536) errText += line + "\n";
+                             c.log(widen(line));
+                         },
+                         &startErr);
+        if (c.canceled()) err = L"Canceled";
+        else if (code != 0) err = startErr.empty() ? L"FFmpeg failed while cutting: " + lastLines(errText, 3) : startErr;
+        return !c.canceled() && code == 0;
+    };
+    const std::wstring dropEarly = L"noise=drop=lt(pts*tb\\,0)";  // packets the seek returned from before the cut
+    const int steps = parts * (int)job.tracks.size();
+    int step = 0;
+    std::vector<std::wstring> inputs;
+    for (size_t ti = 0; ti < job.tracks.size(); ti++) {
+        const CutTrack& t = job.tracks[ti];
+        const std::wstring idx = std::to_wstring(t.index);
+        const wchar_t* what = t.mode == CutTrack::Video ? L"video" : t.mode == CutTrack::Subtitle ? L"subtitles" : L"audio";
+        std::string list = "ffconcat version 1.0\n";
+        double offset = 0;  // where the first part starts on the output timeline (a stream that starts late, AAC priming)
+        auto entry = [&](const std::wstring& file, double duration, bool inpoint) {
+            list += "file " + concatPath(file) + "\n";
+            if (inpoint) list += "inpoint 0\n";
+            if (duration > 0) list += "duration " + narrow(secs(duration)) + "\n";
+        };
+        // NUT keeps every timestamp exactly; it cannot hold subtitles, which go in their own kind of file.
+        const bool movText = t.mode == CutTrack::Subtitle && t.codec == "mov_text";
+        const std::wstring partFmt = t.mode != CutTrack::Subtitle ? L"nut" : movText ? L"mp4" : L"matroska";
+        auto partFile = [&](int k) {
+            std::wstring f = base + L"-s" + idx + L"-p" + std::to_wstring(k) + (t.mode != CutTrack::Subtitle ? L".nut" : movText ? L".mp4" : L".mkv");
+            temps.push_back(f);
+            return f;
+        };
+        auto stepStage = [&](int k) {
+            c.stage(L"cutting " + std::wstring(what) + L" #" + idx + L", part " + std::to_wstring(k + 1) + L" of " + std::to_wstring(parts));
+            c.progress(steps ? 0.85 * step / steps : 0, -1, L"");
+            step++;
+        };
+        // A stream from the very start of the file: where its first packet is (a late start, a priming packet).
+        auto firstPts = [&](double& v) {
+            std::vector<ProbePacket> pk;
+            if (!probePackets(c, input, t.index, L"%+#32", st, pk, err)) return false;
+            if (pk.empty()) {
+                v = 0;
+                return true;
+            }
+            v = pk[0].pts;
+            for (auto& p : pk) v = std::min(v, p.pts);
+            return true;
+        };
+        if (t.mode == CutTrack::Video) {
+            for (int k = 0; k < parts; k++) {
+                stepStage(k);
+                double a = keep[k].first, b = keep[k].second, len = b - a;
+                bool fromStart = a <= 0.0005;
+                // Whole GOPs: from the keyframe at the cut up to the next part's keyframe in decode order. Frames
+                // that come after that keyframe in decode order but show before it (open GOPs) need it, so they stay out.
+                long long frames = -1;
+                const double tol = 0.002;
+                if (!atEnd(k) || !fromStart) {
+                    std::vector<ProbePacket> pk;
+                    if (!probePackets(c, input, t.index, span(a - 1, atEnd(k) ? a + 1 : b + 2, st), st, pk, err)) return fail(err);
+                    size_t ia = 0, ib = pk.size();
+                    if (!fromStart) {
+                        ia = pk.size();
+                        for (size_t i = 0; i < pk.size(); i++)
+                            if (pk[i].key && std::fabs(pk[i].pts - a) <= tol) {
+                                ia = i;
+                                break;
+                            }
+                        if (ia == pk.size())
+                            return fail(L"The cut at " + fmtFixed(a, 3) + L" s is not on a keyframe of this file.", L"Open the cut editor again: it shows the keyframes.");
+                    }
+                    if (!atEnd(k)) {
+                        ib = pk.size();
+                        for (size_t i = ia + 1; i < pk.size(); i++)
+                            if (pk[i].key && std::fabs(pk[i].pts - b) <= tol) {
+                                ib = i;
+                                break;
+                            }
+                        if (ib == pk.size())
+                            return fail(L"The cut at " + fmtFixed(b, 3) + L" s is not on a keyframe of this file.", L"Open the cut editor again: it shows the keyframes.");
+                        frames = 0;  // from the start of the file nothing is dropped, so every packet counts
+                        for (size_t i = ia; i < ib; i++)
+                            if (fromStart || pk[i].pts >= a - tol) frames++;
+                    }
+                }
+                std::wstring f = partFile(k);
+                std::vector<std::wstring> args;
+                if (!fromStart) args.insert(args.end(), {L"-ss", secs(a - 0.0005)});
+                args.insert(args.end(), {L"-i", input, L"-map", L"0:" + idx, L"-c", L"copy"});
+                if (!fromStart) args.insert(args.end(), {L"-bsf:0", dropEarly});
+                if (frames >= 0) args.insert(args.end(), {L"-frames:0", std::to_wstring(frames)});
+                args.insert(args.end(), {L"-f", partFmt, f});
+                if (!ff(args)) return fail(err);
+                if (fromStart && !firstPts(offset)) return fail(err);
+                entry(f, atEnd(k) ? 0 : len - (fromStart ? offset : 0), false);
+            }
+        } else if (t.mode == CutTrack::Pcm) {
+            for (int k = 0; k < parts; k++) {
+                stepStage(k);
+                double a = keep[k].first, len = keep[k].second - a;
+                bool fromStart = a <= 0.0005;
+                if (fromStart && !firstPts(offset)) return fail(err);
+                std::wstring f = partFile(k);
+                std::vector<std::wstring> args;
+                if (!fromStart) args.insert(args.end(), {L"-ss", secs(a)});  // decoded: trimmed to the sample
+                args.insert(args.end(), {L"-i", input, L"-map", L"0:" + idx, L"-c:0", widen(t.codec)});
+                if (!atEnd(k)) args.insert(args.end(), {L"-t", secs(len)});  // output times count from the cut (or the file's start)
+                args.insert(args.end(), {L"-f", partFmt, f});
+                if (!ff(args)) return fail(err);
+                entry(f, atEnd(k) ? 0 : len - (fromStart ? offset : 0), false);
+            }
+        } else if (t.mode == CutTrack::Subtitle) {
+            for (int k = 0; k < parts; k++) {
+                stepStage(k);
+                double a = keep[k].first, len = keep[k].second - a;
+                bool fromStart = a <= 0.0005;
+                std::wstring f = partFile(k);
+                std::vector<std::wstring> args;
+                if (!fromStart) args.insert(args.end(), {L"-ss", secs(a)});
+                args.insert(args.end(), {L"-i", input, L"-map", L"0:" + idx, L"-c", L"copy"});
+                if (!fromStart) args.insert(args.end(), {L"-bsf:0", dropEarly});
+                if (!atEnd(k)) args.insert(args.end(), {L"-t", secs(len)});
+                args.insert(args.end(), {L"-f", partFmt, f});
+                if (!ff(args)) return fail(err);
+                entry(f, atEnd(k) ? 0 : len, true);  // cues keep their place in the part (not moved to its start)
+            }
+        } else {
+            // Packets near every cut, then the parts: the audio's own timeline (`placed`) follows the picture's (`at`).
+            std::wstring iv;
+            for (int k = 0; k < parts; k++) {
+                double a = keep[k].first, b = keep[k].second;
+                iv += (iv.empty() ? L"" : L",") + (a <= 0.0005 ? std::wstring(L"%+#32") : span(a - 1, a + 1, st));
+                if (!atEnd(k)) iv += L"," + span(b - 1, b + 1, st);
+            }
+            std::vector<ProbePacket> raw;
+            if (!probePackets(c, input, t.index, iv, st, raw, err)) return fail(err);
+            std::vector<CutPacket> pk;
+            for (auto& p : raw) pk.push_back({p.pts});
+            std::sort(pk.begin(), pk.end(), [](const CutPacket& x, const CutPacket& y) { return x.pts < y.pts; });
+            pk.erase(std::unique(pk.begin(), pk.end(), [](const CutPacket& x, const CutPacket& y) { return std::fabs(x.pts - y.pts) < 1e-7; }), pk.end());
+            double placed = 0, at = 0;
+            for (int k = 0; k < parts; k++) {
+                stepStage(k);
+                double a = keep[k].first, len = keep[k].second - a;
+                bool fromStart = a <= 0.0005;
+                AudioCut ac = pickAudioPackets(pk, placed, at, a, atEnd(k) ? 0 : len, fromStart);
+                if (!ac.ok) return fail(L"Audio #" + idx + L" has no packets near the cut at " + fmtFixed(a, 3) + L" s.");
+                if (fromStart) placed = offset = ac.first;
+                std::wstring f = partFile(k);
+                std::vector<std::wstring> args;
+                if (!fromStart) args.insert(args.end(), {L"-ss", secs(ac.first - 0.0001)});
+                args.insert(args.end(), {L"-i", input, L"-map", L"0:" + idx, L"-c", L"copy"});
+                if (!fromStart) args.insert(args.end(), {L"-bsf:0", dropEarly});
+                // Stops before the packet that starts the next part (copied packets stop by their timestamps).
+                if (ac.length > 0) args.insert(args.end(), {L"-t", secs(fromStart ? ac.first + ac.length : ac.length)});
+                args.insert(args.end(), {L"-f", partFmt, f});
+                if (!ff(args)) return fail(err);
+                entry(f, ac.length, false);
+                placed += ac.length;
+                at += len;
+            }
+        }
+        std::wstring listFile = base + L"-s" + idx + L".txt";
+        temps.push_back(listFile);
+        if (!writeFileAtomic(listFile, list)) return fail(L"Cannot write the cut list beside the output.");
+        if (std::fabs(offset) > 1e-6) inputs.insert(inputs.end(), {L"-itsoffset", secs(offset)});
+        inputs.insert(inputs.end(), {L"-f", L"concat", L"-safe", L"0", L"-i", listFile});
+        c.log(L"cut " + std::wstring(what) + L" #" + idx + L": " + std::to_wstring(parts) + L" parts" +
+              (std::fabs(offset) > 1e-6 ? L", starts at " + fmtFixed(offset, 3) + L" s" : L""));
+    }
+    inputs.insert(inputs.end(), {L"-i", input});
+    c.stage(L"joining the parts");
+    c.progFrom = 0.85;
+    c.progSpan = 0.15;
+    RunResult r = runFfmpegPlan(c, input, mi, plan, outPath, plan.outDuration, finalPath, outInfo, inputs);
+    c.progFrom = 0;
+    c.progSpan = 1;
+    return r;
+}
+
 // ---------- convert and remux ----------
 
 static RunResult runEncodeTask(RunCtx& c, bool remux) {
@@ -724,12 +988,16 @@ static RunResult runEncodeTask(RunCtx& c, bool remux) {
     MediaInfo mi;
     if (!probeFile(c.deps.ffprobe(), input, mi, &c.t.cancel)) return fail(mi.error);
     Plan plan;
+    CutList cuts = remux ? CutList() : CutList::fromJson(sp["cuts"]);
+    bool cut = cuts.active();
     if (remux) {
         plan = planRemux(mi, RemuxSpec::fromJson(sp["remux"]));
+    } else if (cut && cuts.lossless) {
+        plan = planLosslessCut(mi, cuts);  // every stream copied: the Convert options do not apply
     } else {
         ConvertSpec cs = ConvertSpec::fromJson(sp["convert"]);
         cs.accel = c.t.triedSoftware ? Accel::Software : c.settings.encoder;  // the encoder is a global setting
-        plan = planConvert(mi, cs, c.caps);
+        plan = planConvert(mi, cs, c.caps, cut ? &cuts : nullptr);
     }
     if (!plan.ok) return fail(plan.error);
     c.setClass(plan.cls);
@@ -738,12 +1006,13 @@ static RunResult runEncodeTask(RunCtx& c, bool remux) {
     std::wstring outDir = sp["outDir"].wstr();
     if (outDir.empty()) outDir = dirName(input);
     if (!makeDirs(outDir)) return fail(L"Cannot create the output folder " + outDir);
-    std::wstring outPath = uniquePath(joinPath(outDir, stem(input) + plan.ext));
+    std::wstring outPath = uniquePath(joinPath(outDir, stem(input) + (cut ? kCutSuffix : L"") + plan.ext));
     c.setOutput(outPath);
-    c.stage(remux ? L"remuxing" : (plan.cls == QualityClass::Copy ? L"copying" : L"encoding" + (plan.encoder.empty() ? L"" : L" (" + plan.encoder + L")")));
+    c.stage(remux ? L"remuxing" : plan.cut.active() ? L"cutting" : (plan.cls == QualityClass::Copy ? L"copying" : L"encoding" + (plan.encoder.empty() ? L"" : L" (" + plan.encoder + L")")));
     std::wstring finalPath;
     MediaInfo outInfo;
-    RunResult r = runFfmpegPlan(c, input, mi, plan, outPath, mi.duration, finalPath, outInfo);
+    RunResult r = plan.cut.active() ? runLosslessCut(c, input, mi, plan, outPath, finalPath, outInfo)
+                                    : runFfmpegPlan(c, input, mi, plan, outPath, plan.outDuration > 0 ? plan.outDuration : mi.duration, finalPath, outInfo);
     if (r.ok) c.setOutput(finalPath);
     return r;
 }

@@ -85,6 +85,18 @@ struct OutExpect {
     std::string layout, language;
 };
 
+// A lossless cut (cut.h): the runner extracts every stream's kept parts, then joins them with Plan::args.
+struct CutTrack {
+    enum Mode { Video, Packets, Pcm, Subtitle } mode = Packets;
+    int index = -1;     // source stream
+    std::string codec;  // PCM tracks are decoded and written again in their own codec (identical samples)
+};
+struct CutJob {
+    std::vector<std::pair<double, double>> keep;  // [start, end) from the file's start; the last may end at the duration
+    std::vector<CutTrack> tracks;                  // in join input order (the source is the input after them)
+    bool active() const { return !tracks.empty(); }
+};
+
 struct VideoPreview {
     int sourceIndex = -1, width = 0, height = 0;
     std::wstring filters;  // identical to the first encoded video stream's filter chain
@@ -110,6 +122,8 @@ struct Plan {
     // either list is the pass log's name, relative to the folder FFmpeg runs in.
     bool twoPass = false;
     std::vector<std::wstring> pass1Args;
+    double outDuration = 0;  // the output's length when it differs from the source's (cuts)
+    CutJob cut;              // set for a lossless cut
 };
 
 const wchar_t* className(QualityClass c);  // "STREAM COPY (bit-for-bit)", ...
@@ -124,7 +138,9 @@ int aacSampleRate(int sourceRate);  // the source rate when AAC takes it, else 4
 // stays as it is. Downmixes use FFmpeg's standard matrix; mono to stereo duplicates the channel.
 int remixTo(int sourceChannels, int want);
 const wchar_t* channelsChoiceName(int want);  // "source", "mono", "stereo"
-Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& caps);
+struct CutList;
+// `cuts` (EXACT mode, see cut.h): the removed parts are dropped frame-exactly; the audio is encoded.
+Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& caps, const CutList* cuts = nullptr);
 // NVENC's efficiency options for one output stream (`idx`): full-resolution two-pass analysis, 32-frame
 // lookahead, spatial and temporal adaptive quantisation, three B-frames used as references. Only where
 // the encoder probe accepted them (EncoderCaps "<encoder>+tuned").

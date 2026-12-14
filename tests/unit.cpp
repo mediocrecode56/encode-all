@@ -1,6 +1,7 @@
 // Fast logic tests (no processes, no network). Run: build\unit_tests.exe
 #include <windows.h>
 
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -12,6 +13,7 @@
 #include "../src/core/util.h"
 #include "../src/dl/analyze.h"
 #include "../src/dl/ytdlp.h"
+#include "../src/media/cut.h"
 #include "../src/media/encode.h"
 #include "../src/media/hwenc.h"
 #include "../src/media/probe.h"
@@ -552,6 +554,135 @@ static MediaInfo fakeMedia(int w, int h, const char* pix, int rotation, const ch
 }
 
 
+// 1.0.12: the cut model, its filters and the lossless plan.
+static void testCuts() {
+    const double d = 10;
+    CutList c;
+    CHECK(!c.active() && c.parts() == 1 && c.keep(d).size() == 1 && c.kept(d) == 10);
+    c.split(4, d);
+    c.split(2, d);
+    c.split(2.0004, d);  // within a millisecond of a point: ignored
+    c.split(0, d);       // the very start: ignored
+    c.split(d, d);       // the very end: ignored
+    CHECK(c.points == std::vector<double>({2, 4}) && c.removed.size() == 3);
+    CHECK(c.partAt(1) == 0 && c.partAt(2) == 1 && c.partAt(3.9) == 1 && c.partAt(9) == 2);
+    CHECK(c.part(1, d) == Range(2, 4) && c.part(2, d) == Range(4, 10));
+    c.removed[1] = 1;
+    CHECK(c.active() && c.kept(d) == 8 && c.keep(d).size() == 2);
+    c.split(3, d);  // both halves of a removed part stay removed
+    CHECK(c.removed == std::vector<char>({0, 1, 1, 0}) && c.keep(d).size() == 2);
+    c.erase(1);  // joins two removed parts: removed
+    CHECK(c.points == std::vector<double>({2, 4}) && c.removed == std::vector<char>({0, 1, 0}));
+    c.erase(0);  // a kept and a removed part join as kept
+    CHECK(c.points == std::vector<double>({4}) && !c.active());
+    CutList n;
+    n.points = {7, 3, 3.0002, -1, 12, NAN};
+    n.removed = {0, 1, 0, 0, 0, 0, 0};
+    n.normalize(d);
+    CHECK(n.points == std::vector<double>({3, 7}) && n.removed.size() == 3);
+    CutList s;
+    s.points = {1.9, 6.2};
+    s.removed = {0, 1, 0};
+    s.snap({0, 2, 4, 6, 8}, d);
+    CHECK(s.points == std::vector<double>({2, 6}) && s.removed == std::vector<char>({0, 1, 0}));
+    CutList merge;
+    merge.points = {2.1, 2.4};
+    merge.removed = {0, 1, 0};
+    merge.snap({0, 2, 4}, d);  // both land on 2: the removed part between them is gone
+    CHECK(merge.points == std::vector<double>({2}) && !merge.active());
+    CutList all;
+    all.points = {5};
+    all.removed = {1, 1};
+    CHECK(all.active() && all.keep(d).empty() && describeCuts(all, d) == L"every part removed");
+    CutList j = CutList::fromJson(c.toJson());
+    CHECK(j.points == c.points && j.removed == c.removed && j.lossless);
+    c.lossless = false;
+    c.removed = {1, 0};
+    CHECK(!CutList::fromJson(c.toJson()).lossless && CutList::fromJson(c.toJson()).removed[0] == 1);
+    CHECK(!CutList::fromJson(json::Value()).active());
+    CHECK(describeCuts(s, d) == L"keeps 2 parts, 00:06 of 00:10");
+
+    // Frame-exact filters: kept 0-2 and 5-10 (open end), half a frame of guard.
+    std::vector<Range> keep{{0, 2}, {5, 10}};
+    std::string vf = cutVideoFilter(keep, d, 0.02);
+    CHECK(vf == "select='gte(t,-0.020000)*lt(t,1.980000)+gte(t,4.980000)',setpts='PTS-(gte(T,4.980000)*3.000000)/TB'");
+    std::string af = cutAudioFilter(keep, d);
+    CHECK(af.find("asplit=2") == 0 && af.find("atrim=start=0.000000:end=2.000000[eapart0]") != std::string::npos &&
+          af.find("atrim=start=5.000000,asetpts=PTS-STARTPTS[eapart1]") != std::string::npos && af.find("concat=n=2:v=0:a=1") != std::string::npos);
+    CHECK(cutAudioFilter({{3, 6}}, d) == "atrim=start=3.000000:end=6.000000,asetpts=PTS-STARTPTS");
+
+    // Keyframes from ffprobe's packet list (relative to the start time; "N/A" skipped).
+    auto k = parseKeyframes("1.400000,K__\n1.440000,___\nN/A,K__\n3.400000,K_\n1.400000,K__\n", 1.4);
+    CHECK(k.size() == 2 && std::fabs(k[0]) < 1e-9 && std::fabs(k[1] - 2) < 1e-9);
+    CHECK(nearestIn(k, 0.9) == k[0] && nearestIn(k, 1.1) == k[1] && nearestIn({}, 3.5) == 3.5);
+
+    // AAC packets every 1024/48000 s from -1024/48000 (priming): five parts of 2 s in a row never drift.
+    std::vector<CutPacket> pk;
+    const double pd = 1024.0 / 48000;
+    for (int i = -1; i < 48000 * 20 / 1024; i++) pk.push_back({i * pd});
+    double placed = 0, at = 0, worst = 0;
+    for (int part = 0; part < 5; part++) {
+        double start = part * 4.0, len = 2;  // keeps 0-2, 4-6, 8-10, ...
+        AudioCut ac = pickAudioPackets(pk, placed, at, start, len, part == 0);
+        CHECK(ac.ok);
+        if (part == 0) {
+            CHECK(ac.first == -pd);  // the priming packet stays
+            placed = ac.first;
+        }
+        worst = std::max(worst, std::fabs((placed - at) - (ac.first - start)));
+        placed += ac.length;
+        at += len;
+        worst = std::max(worst, std::fabs(placed - at));
+    }
+    CHECK(worst <= pd / 2 + 1e-9);
+
+    // The lossless plan: every stream copied, the same container, chapters and data listed as not included.
+    MediaInfo m = fakeMedia(1920, 1080, "yuv420p", 0, "aac", 2, 48000);
+    m.path = L"C:\\x\\clip.mp4";
+    m.chapters = 3;
+    StreamInfo sub;
+    sub.index = 2;
+    sub.type = "subtitle";
+    sub.codec = "mov_text";
+    m.streams.push_back(sub);
+    StreamInfo data;
+    data.index = 3;
+    data.type = "data";
+    data.codec = "bin_data";
+    m.streams.push_back(data);
+    CutList lc;
+    lc.points = {2, 6};
+    lc.removed = {0, 1, 0};
+    Plan p = planLosslessCut(m, lc);
+    CHECK(p.ok && p.cls == QualityClass::Copy && p.ext == L".mp4" && p.outDuration == 6 && p.cut.tracks.size() == 3);
+    CHECK(p.cut.tracks[0].mode == CutTrack::Video && p.cut.tracks[1].mode == CutTrack::Packets && p.cut.tracks[2].mode == CutTrack::Subtitle);
+    CHECK(hasPair(p.args, L"-map", L"0:0") && hasPair(p.args, L"-map", L"2:0") && hasPair(p.args, L"-map_metadata", L"3") && hasPair(p.args, L"-f", L"mp4"));
+    CHECK(std::fabs(p.estBytes - 600000) < 1 && p.expect.size() == 3);
+    bool chapterLine = false, dataLine = false;
+    for (auto& l : p.lines) {
+        chapterLine = chapterLine || l.find(L"chapters: NOT included") != std::wstring::npos;
+        dataLine = dataLine || l.find(L"data #3 (bin_data): NOT included") != std::wstring::npos;
+    }
+    CHECK(chapterLine && dataLine);
+    MediaInfo pcm = fakeMedia(1920, 1080, "yuv422p10le", 0, "pcm_s24le", 2, 48000, "s32");
+    pcm.path = L"C:\\x\\clip.avi";
+    Plan pp = planLosslessCut(pcm, lc);
+    CHECK(pp.ok && pp.ext == L".mkv" && pp.cut.tracks[1].mode == CutTrack::Pcm && hasPair(pp.args, L"-f", L"matroska"));
+    CHECK(!planLosslessCut(m, all).ok);
+
+    // The exact cut: an encode with the cut filters; copying the video cannot cut it.
+    ConvertSpec cs;
+    cs.vcodec = VCodec::H264;
+    CutList ec;
+    ec.points = {1, 3};
+    ec.removed = {1, 0, 1};
+    ec.lossless = false;
+    Plan e = planConvert(m, cs, {}, &ec);
+    CHECK(e.ok && e.outDuration == 2 && anyContains(e.args, L"select='gte(t,0.980000)*lt(t,2.980000)'") && anyContains(e.args, L"atrim=start=1.000000:end=3.000000"));
+    cs.vcodec = VCodec::Copy;
+    CHECK(!planConvert(m, cs, {}, &ec).ok);
+}
+
 // 1.0.10: the 192 kHz PCM-in-MP4 regression, two-pass bitrate encodes, tuned NVENC, 10-bit H.265.
 static void testQuality() {
     EncoderCaps caps;
@@ -841,6 +972,7 @@ int wmain() {
     testPlans();
     testEdges();
     testQuality();
+    testCuts();
     testMisc();
     testHistory();
     printf("%d passed, %d failed\n", g_pass, g_fail);

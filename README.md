@@ -43,6 +43,9 @@ LINKS  1 ready (~812 MiB)  .  1 running   [clear all]  [pause all]  [download al
 - PICTURE keeps size and frame rate in view; pixel format, deinterlace, rotate, denoise and sharpen fold under "more options", which says how many of them are on.
 - Every plan is labelled **STREAM COPY**, **LOSSLESS ENCODE** or **LOSSY ENCODE**, lists what happens to each stream, estimates the size (variable-bitrate estimates are marked), warns about bitrates above what the source needs, upscaling, bit-depth or chroma loss, and recommends Remux when the codec already matches.
 - Metadata, chapters, colour tags and HDR10 mastering data are carried over.
+- **Cut**: the "cut" button (at the top right, or in a file's details) opens a timeline. Scrub it to see the exact frame, split it (`S`), and click the parts to remove or keep them; `I`/`O` trim the start or end at the playhead. Left/Right step a frame, Shift a second, Ctrl a keyframe; the wheel zooms. Cuts can be dragged, and right-clicked to delete. The output is named `<file> (cut)`.
+  - **LOSSLESS** (the default): cuts land on keyframes (the ticks under the parts), and every stream is copied bit-for-bit into the same container. Nothing is re-encoded and the Convert options do not apply. Audio is cut on its own packets, within half a packet of the picture (about 10 ms for AAC) and with no drift however many parts there are; PCM is cut to the sample. Subtitles keep their cues in the kept parts. Chapters are left out (the plan says so).
+  - **EXACT**: cuts land on any frame. The video and audio are encoded with the Convert options (copy video cannot cut on a frame). Subtitles and chapters are left out.
 
 ## Remux
 - Change container without re-encoding: MP4 or MOV.

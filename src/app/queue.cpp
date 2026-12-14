@@ -35,6 +35,7 @@ void RunCtx::stage(const std::wstring& s) {
 }
 
 void RunCtx::progress(double p, double eta, const std::wstring& speed) {
+    if (p >= 0) p = progFrom + p * progSpan;
     q.update(t, [&](Task& x) {
         x.progress = p;
         x.eta = eta;
