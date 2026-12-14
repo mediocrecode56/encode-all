@@ -105,7 +105,8 @@ struct VideoPreview {
 struct Plan {
     bool ok = false;
     std::wstring error;
-    std::vector<std::wstring> args;  // after "-i input", before the output path
+    std::vector<std::wstring> inputArgs;  // before "-i input" (an exact cut opens the input near its first kept frame)
+    std::vector<std::wstring> args;       // after "-i input", before the output path
     std::wstring ext;                // ".mp4"
     QualityClass cls = QualityClass::Copy;
     std::wstring encoder;            // libx265, h264_nvenc, ... (empty for copy)

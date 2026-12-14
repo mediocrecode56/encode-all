@@ -602,6 +602,37 @@ static void testCuts() {
     CHECK(!CutList::fromJson(json::Value()).active());
     CHECK(describeCuts(s, d) == L"keeps 2 parts, 00:06 of 00:10");
 
+    // 1.0.13: one In and one Out; a new one replaces the old, inner removed parts stay.
+    CutList io;
+    CHECK(io.inPoint(d) == 0 && io.outPoint(d) == d);
+    io.setIn(2, d);
+    io.setIn(3, d);  // replaces: no point left at 2
+    CHECK(io.points == std::vector<double>({3}) && io.removed == std::vector<char>({1, 0}) && io.inPoint(d) == 3 && io.outPoint(d) == d);
+    io.setOut(8, d);
+    io.setOut(7, d);
+    CHECK(io.points == std::vector<double>({3, 7}) && io.removed == std::vector<char>({1, 0, 1}) && io.kept(d) == 4);
+    io.setIn(1, d);  // earlier: the part between is kept again
+    CHECK(io.points == std::vector<double>({1, 7}) && io.inPoint(d) == 1 && io.outPoint(d) == 7);
+    io.split(4, d);
+    io.split(5, d);
+    io.removed[2] = 1;  // 4-5 removed inside
+    CHECK(io.innerRemoved(d) == std::vector<Range>({{4, 5}}));
+    io.setOut(9, d);
+    CHECK(io.points == std::vector<double>({1, 4, 5, 9}) && io.removed == std::vector<char>({1, 0, 1, 0, 1}));
+    io.setIn(4.5, d);  // In inside the removed part: kept from 5
+    CHECK(io.inPoint(d) == 5 && io.outPoint(d) == 9 && io.keep(d).size() == 1);
+    io.setIn(9.5, d);  // at or after Out: Out goes to the end
+    CHECK(io.inPoint(d) == 9.5 && io.outPoint(d) == d);
+    io.setOut(2, d);  // before In: In goes to the start
+    CHECK(io.inPoint(d) == 0 && io.outPoint(d) == 2 && io.points == std::vector<double>({2}));
+    io.setOut(d, d);
+    CHECK(!io.active() && io.points.empty());
+    for (int i = 0; i < 200; i++) {  // never accumulates points
+        io.setIn((i * 37 % 97) / 10.0, d);
+        io.setOut((i * 53 % 101) / 10.0, d);
+        CHECK(io.points.size() <= 2);
+    }
+
     // Frame-exact filters: kept 0-2 and 5-10 (open end), half a frame of guard.
     std::vector<Range> keep{{0, 2}, {5, 10}};
     std::string vf = cutVideoFilter(keep, d, 0.02);
@@ -679,6 +710,21 @@ static void testCuts() {
     ec.lossless = false;
     Plan e = planConvert(m, cs, {}, &ec);
     CHECK(e.ok && e.outDuration == 2 && anyContains(e.args, L"select='gte(t,0.980000)*lt(t,2.980000)'") && anyContains(e.args, L"atrim=start=1.000000:end=3.000000"));
+    CHECK(!hasArg(e.inputArgs, L"-ss") && hasPair(e.inputArgs, L"-t", L"5.000"));  // near the start: decoded from 0, up to 2 s past the cut
+    // 1.0.13: far from the start the input opens 2 s before the first kept frame, stops 2 s after the last,
+    // and the filters count from there.
+    m.duration = 100;
+    CutList late;
+    late.points = {40, 50};
+    late.removed = {1, 0, 1};
+    late.lossless = false;
+    Plan fe = planConvert(m, cs, {}, &late);
+    CHECK(fe.ok && fe.outDuration == 10 && hasPair(fe.inputArgs, L"-ss", L"38.000") && hasPair(fe.inputArgs, L"-t", L"14.000"));
+    CHECK(anyContains(fe.args, L"select='gte(t,1.980000)*lt(t,11.980000)'") && anyContains(fe.args, L"atrim=start=2.000000:end=12.000000"));
+    late.removed = {1, 0, 0};  // to the end: no -t, open-ended filters
+    Plan fo = planConvert(m, cs, {}, &late);
+    CHECK(fo.ok && hasPair(fo.inputArgs, L"-ss", L"38.000") && !hasArg(fo.inputArgs, L"-t") && anyContains(fo.args, L"select='gte(t,1.980000)'"));
+    m.duration = 10;
     cs.vcodec = VCodec::Copy;
     CHECK(!planConvert(m, cs, {}, &ec).ok);
 }

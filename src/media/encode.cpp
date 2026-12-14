@@ -801,7 +801,23 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
     if (s.audio != AudioTarget::None) return planAudioTarget(m, s, cutting ? &keep : nullptr);
     Plan p;
     if (cutting) p.lines.push_back(L"cut: " + describeCuts(*cuts, m.duration) + L", frame-exact");
-    auto withCut = [&](const std::string& f) { return cutting ? cutAudioFilter(keep, m.duration) + (f.empty() ? "" : "," + f) : f; };
+    // An exact cut decodes only what it needs: the input opens shortly before the first kept frame (an accurate
+    // seek moves every timestamp back by exactly `skip`, so the filters use the cut times minus skip) and stops
+    // reading shortly after the last one. Nothing outside that span is decoded.
+    std::vector<Range> fkeep = keep;
+    double fdur = m.duration;
+    if (cutting) {
+        double skip = keep.front().first > 5 ? std::floor((keep.front().first - 2) * 1000) / 1000 : 0;
+        if (skip > 0) {
+            p.inputArgs.insert(p.inputArgs.end(), {L"-ss", fmtFixed(skip, 3)});
+            for (auto& r : fkeep) r.first -= skip, r.second -= skip;
+            fdur -= skip;
+        }
+        if (keep.back().second < m.duration - 1e-6 && keep.back().second + 2 < m.duration)
+            p.inputArgs.insert(p.inputArgs.end(), {L"-t", fmtFixed(keep.back().second - skip + 2, 3)});
+        if (!p.inputArgs.empty()) p.lines.push_back(L"decodes only " + fmtDuration(keep.front().first - skip) + L" to " + fmtDuration(std::min(m.duration, keep.back().second + 2)) + L" of the source");
+    }
+    auto withCut = [&](const std::string& f) { return cutting ? cutAudioFilter(fkeep, fdur) + (f.empty() ? "" : "," + f) : f; };
     Container c = s.container;
     if (isDnxhr(s.vcodec) && c != Container::MOV && c != Container::MKV) {
         c = Container::MOV;
@@ -932,7 +948,7 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
             std::string filters;
             for (const auto& f : vc.f) filters += (filters.empty() ? "" : ",") + f;
             std::string encFilters = filters;  // the preview shows the frames without the cut
-            if (cutting) encFilters = cutVideoFilter(keep, m.duration, st.fps > 0 ? 0.5 / st.fps : 0.001) + (filters.empty() ? "" : "," + filters);
+            if (cutting) encFilters = cutVideoFilter(fkeep, fdur, st.fps > 0 ? 0.5 / st.fps : 0.001) + (filters.empty() ? "" : "," + filters);
             if (!encFilters.empty()) p.args.insert(p.args.end(), {L"-filter:" + idx, W(encFilters)});
             if (p.preview.sourceIndex < 0) {
                 double previewSar = s.width || s.height ? 1.0 : sar;

@@ -395,7 +395,7 @@ void MainWindow::buildSection(RECT a) {
     double est = 0;
     int estimated = 0, unknown = 0;
     bool approximate = false, capped = false;
-    RowId previewRow, cutRow;
+    RowId previewRow;
     DlPrefs prefs = dlPrefs(view_);
     for (auto& r : rows) {
         if (r.type == ListRow::Task) {
@@ -421,7 +421,6 @@ void MainWindow::buildSection(RECT a) {
             const FileRow& f = (tab_ == 2 ? remux_ : conv_)[r.idx];
             if (f.busy) reading++;
             else if (tab_ == 1 && f.info.ok) {
-                if (f.info.duration > 0 && (cutRow.empty() || r.id == sel_[1])) cutRow = r.id;
                 const Plan& p = convertPlan(f);
                 if (p.ok) {
                     ++ready;
@@ -480,12 +479,7 @@ void MainWindow::buildSection(RECT a) {
         int hx = a.right - tw(L"preview") - S(32);
         if (!previewRow.empty()) {
             button(hx, bar.top + (bh - rh) / 2, L"preview", [this, previewRow] { previewFile(previewRow); }, S_Bold);
-            items_.back().tip = L"preview the selected video (or the newest ready video)";
-            hx -= tw(L"cut", S_Bold) + S(28);
-        }
-        if (!cutRow.empty()) {
-            button(hx, bar.top + (bh - rh) / 2, L"cut", [this, cutRow] { cutFile(cutRow); }, S_Bold);
-            items_.back().tip = L"cut the selected file (or the newest ready one) on a timeline: remove parts, losslessly or frame-exact";
+            items_.back().tip = L"preview the selected video (or the newest ready video) with the filters above";
         }
         std::wstring label = estimated ? L"~" + fmtBytes(est) + (capped ? L" at cap" : L"") + (approximate ? L" · content-dependent" : L"") : L"—";
         if (unknown) label += L" · " + std::to_wstring(unknown) + L" unknown";
@@ -1324,6 +1318,8 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
     std::function<void()> primary, open, folder;
     bool checkbox = false, checked = false;
     std::function<void()> onCheck;
+    std::function<void()> cutFn;  // Convert: the cut editor for this file
+    std::wstring cutTip;
     auto segText = [](const std::wstring& a, const std::wstring& b) {
         if (a.empty() && b.empty()) return std::wstring();
         return L"  \u00b7  segment " + (a.empty() ? L"0" : a) + L" - " + (b.empty() ? L"end" : b);
@@ -1468,12 +1464,25 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
             sub = briefMedia(f.info);
             if (tab_ == 1 && f.cuts.active())
                 sub += L"  \u00b7  CUT " + describeCuts(f.cuts, f.info.duration) + (f.cuts.lossless ? L", lossless" : L", exact");
-            status = ready ? L"ready" : tab_ == 1 ? L"see plan" : L"see tracks";
+            status = ready ? L"ready" : tab_ == 1 ? L"cannot convert" : L"see tracks";
+            if (!ready && tab_ == 1) {
+                const Plan& pl = convertPlan(f);
+                if (!pl.ok && !pl.error.empty()) {
+                    sub += L"  ·  ! " + pl.error;
+                    subSt = S_Bold;
+                }
+            }
         }
         if (ready) {
             primaryIcon = I_Go;
             primaryTip = tab_ == 1 ? L"convert this file (Space)" : L"remux this file (Space)";
             primary = act(&MainWindow::startRow);
+        }
+        if (tab_ == 1 && !f.busy && f.info.ok && f.info.duration > 0) {
+            RowId rid = r.id;
+            cutTip = f.cuts.active() ? L"edit the cut of this file (In, Out, parts removed; then the next files)"
+                                     : L"cut this file: play it, set In and Out, then go on to the next file";
+            cutFn = [this, rid] { cutFile(rid); };
         }
         std::wstring p = f.path;
         openTip = L"play the file";
@@ -1504,6 +1513,8 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
     ix = rowIcon(ix, iy, is, I_Close, closeTip, act(&MainWindow::removeRow)) - gap;
     ix = rowIcon(ix, iy, is, I_Folder, folderTip, folder) - gap;
     ix = rowIcon(ix, iy, is, I_Open, openTip, open) - gap;
+    if (cutFn) ix = rowIcon(ix, iy, is, I_Cut, cutTip, cutFn) - gap;
+    else if (tab_ == 1) ix -= is + gap;  // the column stays even where there is nothing to cut
     if (primaryIcon >= 0) rowIcon(ix, iy, is, primaryIcon, primaryTip, primary);
     ix -= is;  // the column stays even when there is nothing to start
     int textRight = ix - S(24);
@@ -1633,7 +1644,7 @@ int MainWindow::buildRowDetail(const ListRow& r, int left, int right, int y0) {
         if (f.info.duration > 0) {  // the cut editor
             RowId rid = r.id;
             int xx = button(left, y, cut ? L"edit cut" : L"cut", [this, rid] { cutFile(rid); }, S_Bold);
-            items_.back().tip = L"open the timeline: scrub the video, split it, remove parts";
+            items_.back().tip = L"open the cut editor: play the file, set In and Out, then go on to the next file";
             if (cut) {
                 xx = button(xx, y, L"remove cut", [this, key] {
                     for (auto& ff : conv_)
@@ -1645,11 +1656,11 @@ int MainWindow::buildRowDetail(const ListRow& r, int left, int right, int y0) {
                 text(xx + S(6), y, describeCuts(f.cuts, f.info.duration) + (f.cuts.lossless ? L"  \u00b7  LOSSLESS: on keyframes, every stream copied" : L"  \u00b7  EXACT: re-encoded with the options above"),
                      S_Mid, right - xx - S(6));
             } else {
-                text(xx + S(6), y, L"remove parts of this file on a timeline (losslessly on keyframes, or frame-exact)", S_Mid, right - xx - S(6));
+                text(xx + S(6), y, L"play it, set In and Out or remove parts (losslessly on keyframes, or frame-exact); Ctrl+K", S_Mid, right - xx - S(6));
             }
             y += rh;
         }
-        Advice adv = cut ? Advice() : adviseConvert(f.info, s.convert);
+        Advice adv = cut || !p.ok ? Advice() : adviseConvert(f.info, s.convert);  // a failed plan says why itself
         if (adv.mode != Advice::Convert && !adv.text.empty()) {
             int xx = text(left, y, adv.text, S_Bold, right - left - S(170));
             button(xx + S(14), y, L"send to remux", [this, key] {

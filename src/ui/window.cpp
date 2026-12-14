@@ -1056,6 +1056,16 @@ bool MainWindow::preTranslate(MSG& m) {
         return true;
     }
     if (overlay_ != Overlay::None) return false;
+    if (ctrl && k == 'K' && tab_ == 1) {  // the cut editor, from the selected file (or the first one)
+        RowId first;
+        for (auto& r : collectRows(1))
+            if (r.type == ListRow::Pending && r.idx >= 0 && r.idx < (int)conv_.size() && conv_[r.idx].info.ok && conv_[r.idx].info.duration > 0) {
+                if (first.empty() || r.id == sel_[1]) first = r.id;
+                if (r.id == sel_[1]) break;
+            }
+        if (!first.empty()) cutFile(first);
+        return true;
+    }
     // The list: arrows select, Space starts, pauses or resumes, Delete removes (or cancels a running task).
     if ((k == VK_UP || k == VK_DOWN) && !rowIds_.empty()) {
         int i = 0;
@@ -1945,25 +1955,39 @@ void MainWindow::previewFile(const RowId& id) {
     runPreview(hwnd_, title, v.width, v.height, render, theme_, fonts_, dpi_);
 }
 
-// The cut editor for one Convert file; applying replaces its cuts (and so its plan).
+// The cut editor, opened on one Convert file: it steps through every file that can be cut, in list order,
+// and their cuts (and so their plans) change as the user goes.
 void MainWindow::cutFile(const RowId& id) {
     if (tab_ != 1) return;
-    auto it = std::find_if(conv_.begin(), conv_.end(), [&](const FileRow& f) { return f.key == id.key; });
-    if (it == conv_.end() || it->busy || !it->info.ok) return;
     if (!deps_.ready(Dep::FFmpeg)) {
         flash(L"FFmpeg is still being installed", 3000);
         return;
     }
-    const std::wstring path = it->path;
-    const MediaInfo info = it->info;
-    CutList cuts = it->cuts;
-    if (!runCutEditor(hwnd_, path, info, cuts, deps_, theme_, fonts_, dpi_)) return;
-    // The list may have changed while the editor was open: find the row again.
-    it = std::find_if(conv_.begin(), conv_.end(), [&](const FileRow& f) { return f.key == id.key; });
-    if (it == conv_.end()) return;
-    it->cuts = cuts;
-    convertPlans_.erase(it->key);
-    savePending();
+    std::vector<CutClip> clips;
+    int start = -1;
+    for (auto& r : collectRows(1)) {
+        if (r.type != ListRow::Pending || r.idx < 0 || r.idx >= (int)conv_.size()) continue;
+        const FileRow& f = conv_[r.idx];
+        if (f.busy || !f.info.ok || f.info.duration <= 0) continue;
+        if (f.key == id.key) start = (int)clips.size();
+        clips.push_back({f.key, f.path, f.info, f.cuts});
+    }
+    if (start < 0) return;
+    std::vector<CutList> before;
+    for (auto& c : clips) before.push_back(c.cuts);
+    runCutEditor(hwnd_, clips, start, deps_, theme_, fonts_, dpi_);
+    // The list may have changed while the editor was open: find each row again.
+    bool any = false;
+    for (size_t i = 0; i < clips.size(); i++) {
+        if (json::dump(clips[i].cuts.toJson()) == json::dump(before[i].toJson())) continue;
+        for (auto& f : conv_)
+            if (f.key == clips[i].key) {
+                f.cuts = clips[i].cuts;
+                convertPlans_.erase(f.key);
+                any = true;
+            }
+    }
+    if (any) savePending();
     relayout();
 }
 

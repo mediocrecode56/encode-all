@@ -316,6 +316,15 @@ void Painter::icon(int k, const RECT& r, COLORREF c, int size) {
             g.DrawLines(&pen, a, 3);
             break;
         }
+        case I_Cut: {  // scissors: two blades crossing above two finger rings
+            float R = h * 0.30f;
+            float ly = cy + h * 0.52f, lx = cx - h * 0.46f, rx = cx + h * 0.46f;
+            g.DrawEllipse(&pen, lx - R, ly - R, 2 * R, 2 * R);
+            g.DrawEllipse(&pen, rx - R, ly - R, 2 * R, 2 * R);
+            line(lx + R * 0.62f, ly - R * 0.78f, cx + h * 0.56f, cy - h * 0.86f);
+            line(rx - R * 0.62f, ly - R * 0.78f, cx - h * 0.56f, cy - h * 0.86f);
+            break;
+        }
         // Window buttons: square glyphs of whole pixels, like Windows' own.
         case I_Min: line(cx - h, cy, cx + h, cy); break;
         case I_Max: g.DrawRectangle(&pen, cx - h, cy - h, 2 * h, 2 * h); break;

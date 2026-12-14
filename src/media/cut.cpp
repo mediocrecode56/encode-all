@@ -93,6 +93,77 @@ void CutList::snap(const std::vector<double>& grid, double duration) {
     normalize(duration);
 }
 
+double CutList::inPoint(double duration) const {
+    auto k = keep(duration);
+    return k.empty() ? 0 : k.front().first;
+}
+
+double CutList::outPoint(double duration) const {
+    auto k = keep(duration);
+    return k.empty() ? duration : k.back().second;
+}
+
+std::vector<Range> CutList::innerRemoved(double duration) const {
+    std::vector<Range> r;
+    auto k = keep(duration);
+    for (size_t i = 1; i < k.size(); i++) r.push_back({k[i - 1].second, k[i].first});
+    return r;
+}
+
+CutList CutList::fromKeep(const std::vector<Range>& keep, double duration, bool lossless) {
+    CutList c;
+    c.lossless = lossless;
+    std::vector<Range> k;
+    for (auto r : keep) {
+        r.first = std::max(0.0, r.first);
+        r.second = std::min(duration, r.second);
+        if (r.second - r.first >= 0.001) k.push_back(r);
+    }
+    std::sort(k.begin(), k.end());
+    for (auto& r : k) {
+        if (r.first > 0.0005) c.points.push_back(r.first);
+        if (r.second < duration - 0.0005) c.points.push_back(r.second);
+    }
+    c.normalize(duration);
+    for (int i = 0; i < c.parts(); i++) {
+        Range p = c.part(i, duration);
+        double mid = (p.first + p.second) / 2;
+        bool in = false;
+        for (auto& r : k) in = in || (mid >= r.first && mid < r.second);
+        c.removed[i] = in ? 0 : 1;
+    }
+    return c;
+}
+
+// The span [a, b] kept, minus the removed parts inside it.
+static CutList withSpan(const CutList& c, double a, double b, double duration) {
+    std::vector<Range> keep;
+    double at = a;
+    for (auto& r : c.innerRemoved(duration)) {
+        if (r.second <= a || r.first >= b) continue;
+        if (r.first > at) keep.push_back({at, r.first});
+        at = std::max(at, r.second);
+    }
+    if (b > at) keep.push_back({at, b});
+    return CutList::fromKeep(keep, duration, c.lossless);
+}
+
+void CutList::setIn(double t, double duration) {
+    t = std::clamp(t, 0.0, duration);
+    double out = outPoint(duration);
+    if (t >= out - 0.0005) out = duration;
+    if (t >= duration - 0.0005) return;
+    *this = withSpan(*this, t, out, duration);
+}
+
+void CutList::setOut(double t, double duration) {
+    t = std::clamp(t, 0.0, duration);
+    double in = inPoint(duration);
+    if (t <= in + 0.0005) in = 0;
+    if (t <= 0.0005) return;
+    *this = withSpan(*this, in, t, duration);
+}
+
 json::Value CutList::toJson() const {
     json::Value v = json::Value::object();
     json::Value p = json::Value::array(), r = json::Value::array();

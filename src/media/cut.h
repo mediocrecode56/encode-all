@@ -33,6 +33,18 @@ struct CutList {
     void erase(int point);                  // joins the parts beside it (kept if either was)
     // Moves every point to its nearest one in `grid` (keyframes); flags follow the parts' middles.
     void snap(const std::vector<double>& grid, double duration);
+    // One In and one Out per file: In is where the first kept part starts, Out where the last one ends
+    // (0 and duration when nothing at the ends is removed). Setting one replaces it: everything before In
+    // and after Out is removed, parts removed between them stay removed, the rest is kept. An In at or
+    // after Out moves Out to the end (an Out at or before In moves In to the start).
+    double inPoint(double duration) const;
+    double outPoint(double duration) const;
+    void setIn(double t, double duration);
+    void setOut(double t, double duration);
+    // The parts between In and Out that are removed (splits inside the kept span).
+    std::vector<Range> innerRemoved(double duration) const;
+    // Kept ranges back into points and flags.
+    static CutList fromKeep(const std::vector<Range>& keep, double duration, bool lossless);
     json::Value toJson() const;
     static CutList fromJson(const json::Value& v);
 };

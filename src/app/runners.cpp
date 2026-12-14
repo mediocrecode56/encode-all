@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <map>
+#include <thread>
 
 #include "../core/util.h"
 #include "../dl/ytdlp.h"
@@ -217,21 +218,43 @@ bool checkExpect(const MediaInfo& out, const std::vector<OutExpect>& ex, std::ws
     return true;
 }
 
-// The start and the end of every video and audio stream decode (a file that opens can still be unplayable).
-// A decoder that crashes (an exception status, not an FFmpeg error) runs once more: on an unstable PC a
-// good file must not be thrown away, and a broken one fails again.
-static bool decodeCheck(RunCtx& c, const std::wstring& path, double dur, std::wstring& err) {
-    for (int pass = 0; pass < (dur > 12 ? 2 : 1); pass++) {
-        std::vector<std::wstring> a = {L"-hide_banner", L"-nostdin", L"-v", L"error"};
-        if (pass == 1) a.insert(a.end(), {L"-sseof", L"-5"});
-        a.insert(a.end(), {L"-i", path, L"-map", L"0:v?", L"-map", L"0:a?", L"-t", L"5", L"-f", L"null", L"-"});
+// Windows of every video and audio stream decode: the start, the middle and the end (a file that opens can
+// still be unplayable), and a lossless cut's joins, where a missing reference would show. The windows run
+// side by side. At a join any decode error fails (-xerror): the parts there are this app's own work. A
+// decoder that crashes (an exception status, not an FFmpeg error) runs once more: on an unstable PC a good
+// file must not be thrown away, and a broken one fails again.
+static bool decodeCheck(RunCtx& c, const std::wstring& path, double dur, const std::vector<double>& joins, std::wstring& err) {
+    struct Window {
+        std::vector<std::wstring> args;
+        std::wstring what, err;
+        bool ok = true;
+    };
+    std::vector<Window> ws;
+    auto add = [&](std::vector<std::wstring> seek, double len, bool strict, const std::wstring& what) {
+        Window w;
+        w.args = {L"-hide_banner", L"-nostdin", L"-v", L"error"};
+        if (strict) w.args.push_back(L"-xerror");
+        w.args.insert(w.args.end(), seek.begin(), seek.end());
+        w.args.insert(w.args.end(), {L"-i", path, L"-map", L"0:v?", L"-map", L"0:a?", L"-t", fmtFixed(len, 3), L"-f", L"null", L"-"});
+        w.what = what;
+        ws.push_back(std::move(w));
+    };
+    bool cutStart = false;  // a lossless cut that starts after the source's start: its first GOP is checked strictly
+    for (double j : joins) cutStart = cutStart || j <= 0.5;
+    add({}, 5, cutStart, L"start");
+    if (dur > 12) add({L"-sseof", L"-5"}, 5, false, L"end");
+    if (dur > 60) add({L"-ss", fmtFixed(dur / 2, 3)}, 3, false, L"middle");
+    for (double j : joins)
+        if (j > 0.5 && j < dur - 0.5) add({L"-ss", fmtFixed(std::max(0.0, j - 2), 3)}, 4, true, L"the join at " + fmtDuration(j));
+    auto run = [&](Window& w) {
         for (int attempt = 0; attempt < 2; attempt++) {
-            Capture r = runCapture(c.deps.ffmpeg(), a, {}, 300000, &c.t.cancel);
+            Capture r = runCapture(c.deps.ffmpeg(), w.args, {}, 300000, &c.t.cancel);
             if (c.canceled()) {
-                err = L"Canceled";
-                return false;
+                w.ok = false;
+                w.err = L"Canceled";
+                return;
             }
-            if (r.started && r.code == 0) break;
+            if (r.started && r.code == 0) return;
             bool crashed = r.started && (unsigned)r.code >= 0xC0000000u;
             if (crashed && attempt == 0) {
                 c.log(L"the decoder crashed (exit 0x" + widen(hex32((unsigned)r.code)) + L"); checking again");
@@ -239,16 +262,27 @@ static bool decodeCheck(RunCtx& c, const std::wstring& path, double dur, std::ws
             }
             std::wstring why = r.started ? lastLines(r.err, 2) : r.startError;
             if (why.empty()) why = L"FFmpeg exit code 0x" + widen(hex32((unsigned)r.code));
-            err = L"Output does not decode: " + why;
+            w.ok = false;
+            w.err = L"Output does not decode at " + w.what + L": " + why;
+            return;
+        }
+    };
+    std::vector<std::thread> th;
+    for (size_t i = 1; i < ws.size(); i++) th.emplace_back([&, i] { run(ws[i]); });
+    run(ws[0]);
+    for (auto& t : th) t.join();
+    for (auto& w : ws)
+        if (!w.ok) {
+            err = w.err;
             return false;
         }
-    }
     return true;
 }
 
 // Checks the written file against the plan; fills `summary` with what was confirmed.
 static bool verify(RunCtx& c, const std::wstring& path, int expectStreams, double expectDur, const std::vector<std::string>& expectCodecs,
-                   MediaInfo& out, std::wstring& summary, std::wstring& err, const std::vector<OutExpect>* expect = nullptr) {
+                   MediaInfo& out, std::wstring& summary, std::wstring& err, const std::vector<OutExpect>* expect = nullptr,
+                   const std::vector<double>& joins = {}) {
     if (!probeFile(c.deps.ffprobe(), path, out, &c.t.cancel)) {
         err = L"Output does not open: " + out.error;
         return false;
@@ -276,7 +310,7 @@ static bool verify(RunCtx& c, const std::wstring& path, int expectStreams, doubl
             return false;
         }
     }
-    if (!decodeCheck(c, path, out.duration, err)) return false;
+    if (!decodeCheck(c, path, out.duration, joins, err)) return false;
     summary = L"verified: " + std::to_wstring(n) + L" streams, " + fmtDuration(out.duration) + L", " + fmtBytes((double)fileSize(path));
     return true;
 }
@@ -313,7 +347,10 @@ static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const Media
     std::wstring inPath = plan.twoPass ? fullPath(input) : input, outFile = plan.twoPass ? fullPath(tmp) : tmp;
     auto passArgs = [&](const std::vector<std::wstring>& planArgs, const std::wstring& out) {
         std::vector<std::wstring> a = {L"-hide_banner", L"-nostdin", L"-y", L"-v", L"error", L"-progress", L"pipe:1", L"-nostats", L"-stats_period", L"0.5"};
-        if (inputs.empty()) a.insert(a.end(), {L"-i", inPath});
+        if (inputs.empty()) {
+            a.insert(a.end(), plan.inputArgs.begin(), plan.inputArgs.end());
+            a.insert(a.end(), {L"-i", inPath});
+        }
         else a.insert(a.end(), inputs.begin(), inputs.end());
         for (auto& x : planArgs) a.push_back(replaceAll(x, L"{PASSLOG}", passLog));
         a.push_back(out);
@@ -391,7 +428,13 @@ static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const Media
             if (s.index == idx) codecs.push_back(s.codec);
     std::wstring summary, verr;
     c.log(L"verifying " + std::to_wstring(plan.expect.size()) + L" streams against the plan, then decoding the start and the end");
-    if (!verify(c, tmp, plan.outStreams, dur, codecs, outInfo, summary, verr, &plan.expect)) {
+    std::vector<double> joins;  // a lossless cut's joins, on the output timeline
+    if (plan.cut.active()) {
+        double at = 0;
+        if (plan.cut.keep.front().first > 0.0005) joins.push_back(0);
+        for (size_t k = 0; k + 1 < plan.cut.keep.size(); k++) joins.push_back(at += plan.cut.keep[k].second - plan.cut.keep[k].first);
+    }
+    if (!verify(c, tmp, plan.outStreams, dur, codecs, outInfo, summary, verr, &plan.expect, joins)) {
         if (c.canceled()) {
             DeleteFileW(tmp.c_str());
             return fail(L"Canceled");
@@ -763,6 +806,40 @@ std::wstring span(double from, double to, double startTime) { return (from <= 0 
 std::string concatPath(const std::wstring& p) { return "'" + narrow(replaceAll(p, L"'", L"'\\''")) + "'"; }
 }  // namespace
 
+// LOSSLESS cuts land on keyframes. Points saved before the editor had read the keyframes go to the
+// nearest one here (read near each point, or across the whole file when a GOP is longer than that).
+static bool snapCutToKeyframes(RunCtx& c, const std::wstring& input, const MediaInfo& mi, CutList& cuts, std::wstring& err) {
+    const StreamInfo* v = mi.video();
+    if (!v || cuts.points.empty()) return true;
+    const double st = mi.startTime;
+    auto keysIn = [&](const std::wstring& iv, std::vector<double>& keys) {
+        std::vector<ProbePacket> pk;
+        if (!probePackets(c, input, v->index, iv, st, pk, err)) return false;
+        keys.clear();
+        for (auto& p : pk)
+            if (p.key) keys.push_back(p.pts);
+        std::sort(keys.begin(), keys.end());
+        keys.erase(std::unique(keys.begin(), keys.end(), [](double a, double b) { return std::fabs(a - b) < 1e-6; }), keys.end());
+        return true;
+    };
+    const double window = 20;
+    std::wstring iv;
+    for (double p : cuts.points) iv += (iv.empty() ? L"" : L",") + span(p - window, p + window, st);
+    std::vector<double> keys;
+    if (!keysIn(iv, keys)) return false;
+    bool close = !keys.empty();
+    for (double p : cuts.points) close = close && std::fabs(nearestIn(keys, p) - p) < window;
+    if (!close && !keysIn(span(0, mi.duration + 1, st), keys)) return false;
+    if (keys.empty()) {
+        err = L"No keyframes could be read in the video.";
+        return false;
+    }
+    auto before = cuts.points;
+    cuts.snap(keys, mi.duration);
+    if (cuts.points != before) c.log(L"cut: points moved to the nearest keyframes");
+    return true;
+}
+
 static RunResult runLosslessCut(RunCtx& c, const std::wstring& input, const MediaInfo& mi, const Plan& plan, const std::wstring& outPath,
                                 std::wstring& finalPath, MediaInfo& outInfo) {
     const CutJob& job = plan.cut;
@@ -993,6 +1070,8 @@ static RunResult runEncodeTask(RunCtx& c, bool remux) {
     if (remux) {
         plan = planRemux(mi, RemuxSpec::fromJson(sp["remux"]));
     } else if (cut && cuts.lossless) {
+        std::wstring err;
+        if (!snapCutToKeyframes(c, input, mi, cuts, err)) return fail(err, L"Use EXACT in the cut editor to cut this file on any frame.");
         plan = planLosslessCut(mi, cuts);  // every stream copied: the Convert options do not apply
     } else {
         ConvertSpec cs = ConvertSpec::fromJson(sp["convert"]);

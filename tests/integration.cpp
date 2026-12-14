@@ -307,6 +307,29 @@ static void runCuts(Queue& q) {
         printf("    worst flash-to-click %.1f ms\n", e * 1000);
         CHECK(e <= 0.003, "exact: sound and picture in sync to the sample");
     }
+    // 1.0.13: an exact cut far from the start opens the input there (keeps 6.2-11.4 and 13-15.8: 200 frames).
+    CutList late = cutAt({6.2, 11.4, 13, 15.8}, {1, 0, 1, 0, 1}, false);
+    Plan pll = planConvert(m, cs, {}, &late);
+    CHECK(pll.ok && anyContains(pll.inputArgs, L"-ss") && anyContains(pll.inputArgs, L"-t"), "late exact cut: the input opens near the first kept frame");
+    CHECK(runTask(q, TaskKind::Convert, cutSpec(s1, late, cs), t), "H.264: late exact cut finished");
+    CHECK(packets(t.output, L"v:0") == 200, "late exact cut: 200 frames (5.2 s + 2.8 s at 25 fps)");
+    CHECK(decodesClean(t.output, err), ("late exact cut: decodes without an error " + err).c_str());
+    syncMarks(t.output, fl, cl);
+    {
+        double e = syncError(fl, cl, 6);
+        printf("    %d flashes, worst flash-to-click %.1f ms\n", (int)fl.size(), e * 1000);
+        CHECK(fl.size() == 8 && e <= 0.003, "late exact cut: 8 kept flashes, sound in sync to the sample");
+    }
+    // One In and one Out (the bulk editor's cut) on keyframes: 4-14 s, 250 frames.
+    CutList inOut;
+    inOut.setIn(4, 20);
+    inOut.setOut(14, 20);
+    CHECK(runTask(q, TaskKind::Convert, cutSpec(s1, inOut), t), "H.264: lossless In/Out cut finished");
+    CHECK(packets(t.output, L"v:0") == 250 && decodesClean(t.output, err), "In/Out: exactly the 250 frames between In and Out, clean decode");
+    // A lossless cut saved off the keyframes (the editor had not read them yet): the runner moves it to the nearest ones.
+    CutList off = cutAt({3.7, 12.2}, {1, 0, 1}, true);
+    CHECK(runTask(q, TaskKind::Convert, cutSpec(s1, off), t), "lossless cut off the keyframes: finished");
+    CHECK(packets(t.output, L"v:0") == 200, "moved to the keyframes at 4 and 12: 200 frames");
     cs.vcodec = VCodec::Copy;
     CHECK(!planConvert(m, cs, {}, &exact).ok, "exact cut with copy video is refused (it needs an encode)");
 }

@@ -43,9 +43,12 @@ LINKS  1 ready (~812 MiB)  .  1 running   [clear all]  [pause all]  [download al
 - PICTURE keeps size and frame rate in view; pixel format, deinterlace, rotate, denoise and sharpen fold under "more options", which says how many of them are on.
 - Every plan is labelled **STREAM COPY**, **LOSSLESS ENCODE** or **LOSSY ENCODE**, lists what happens to each stream, estimates the size (variable-bitrate estimates are marked), warns about bitrates above what the source needs, upscaling, bit-depth or chroma loss, and recommends Remux when the codec already matches.
 - Metadata, chapters, colour tags and HDR10 mastering data are carried over.
-- **Cut**: the "cut" button (at the top right, or in a file's details) opens a timeline. Scrub it to see the exact frame, split it (`S`), and click the parts to remove or keep them; `I`/`O` trim the start or end at the playhead. Left/Right step a frame, Shift a second, Ctrl a keyframe; the wheel zooms. Cuts can be dragged, and right-clicked to delete. The output is named `<file> (cut)`.
-  - **LOSSLESS** (the default): cuts land on keyframes (the ticks under the parts), and every stream is copied bit-for-bit into the same container. Nothing is re-encoded and the Convert options do not apply. Audio is cut on its own packets, within half a packet of the picture (about 10 ms for AAC) and with no drift however many parts there are; PCM is cut to the sample. Subtitles keep their cues in the kept parts. Chapters are left out (the plan says so).
-  - **EXACT**: cuts land on any frame. The video and audio are encoded with the Convert options (copy video cannot cut on a frame). Subtitles and chapters are left out.
+- **Cut**: each file has its own cut. The scissors on a file's row (or `Ctrl+K`, or "cut" in its details) open the cut editor on that file, with every pending Convert file a page away, so a batch is cut in one pass and converted together:
+  - Play it with sound (`Space`, or click the picture; `K` pauses, `L` plays); playback skips removed parts. Scrub the timeline to see the exact frame; Left/Right step a frame, Shift a second, Ctrl a keyframe; the wheel zooms.
+  - `I` and `O` set the one In and one Out of the file at the playhead: a new In or Out replaces the old one. `Shift+I`/`Shift+O` jump to them. For more than one part, split at the playhead (`S`) and remove or keep parts (`Del`, or click them); `Backspace` deletes the nearest cut, `X` clears, `Ctrl+Z` undoes.
+  - `Enter` moves to the next file (or finishes on the last), `PgUp`/`PgDn` go back and forth, `Esc` closes. Edits are kept per file; the row says what is kept, and the output is named `<file> (cut)`. The source is never changed.
+  - **LOSSLESS** (the default): cuts land on keyframes (the ticks under the parts), and every stream is copied bit-for-bit into the same container. Nothing is re-encoded, the Convert options do not apply, and the output is the size of the kept parts. Cuts made before the keyframes are read are moved to the nearest keyframe when they arrive, or when the task runs. Audio is cut on its own packets, within half a packet of the picture (about 10 ms for AAC) and with no drift however many parts there are; PCM is cut to the sample. Subtitles keep their cues in the kept parts. Chapters are left out (the plan says so).
+  - **EXACT**: cuts land on any frame. The video and audio are encoded with the Convert options (copy video cannot cut on a frame). Only the span from the first to the last kept part is decoded. Subtitles and chapters are left out.
 
 ## Remux
 - Change container without re-encoding: MP4 or MOV.
@@ -67,7 +70,8 @@ History lists every finished download: play it, show it, copy its path or link, 
 (the files stay). Concurrency is per kind (Settings); tasks survive
 restarts and updates.
 Outputs are written under a temporary name and renamed only after every stream is checked against
-the plan (codec, size, bit depth, chroma, channels, sample rate, duration) and the start and end decode;
+the plan (codec, size, bit depth, chroma, channels, sample rate, duration) and the start, end and (for
+long files) middle decode cleanly, as does every join of a cut;
 existing files are never overwritten.
 
 ## Install and updates
