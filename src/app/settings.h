@@ -28,6 +28,8 @@ struct Settings {
     int theme = 0;  // 0 system, 1 dark, 2 light
     bool autoUpdateApp = true, autoUpdateDeps = true, nightlyFallback = true;
     bool keepAudioSource = false;
+    bool autoClear = true;     // Download: a playlist leaves the list once it is started and finished
+    bool explorerMenu = true;  // "Convert with Encode All" on media files in Explorer
     std::wstring convertDefault, remuxDefault;          // the saved presets to start with (empty: the options last used)
     std::wstring convertPresetName, remuxPresetName;    // the saved preset last picked (shown as "edited" once the options change)
     json::Value remuxPresets = json::Value::object();  // name -> RemuxSpec (Convert presets live in presets.json)
@@ -40,7 +42,12 @@ struct Settings {
     int remuxChannels = 0;   // 0 source, 1 mono, 2 stereo
     RemuxSpec remuxSpec(const RemuxSpec& tracks) const;  // the track choices with the Remux options above
     void applyRemux(const RemuxSpec& r);                  // a saved Remux preset back to the options above
-    Accel encoder = Accel::Auto;  // every encode: Auto = fastest available (GPU first); set only in Settings
+    // The encoder: each section that encodes video has its own CPU only switch. `gpu` is the graphics encoder
+    // the others use (Auto = the fastest that works here); it never holds Software.
+    bool dlCpu = false, convertCpu = false;
+    Accel gpu = Accel::Auto;
+    Accel dlEncoder() const { return dlCpu ? Accel::Software : gpu; }
+    Accel convertEncoder() const { return convertCpu ? Accel::Software : gpu; }
     int winX = INT32_MIN, winY = INT32_MIN, winW = 0, winH = 0;
     bool winMax = false;
     int tab = 0;

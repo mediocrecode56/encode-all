@@ -28,11 +28,11 @@
 
 namespace ea::ui {
 
-enum : UINT { WM_APP_QUEUE = WM_APP + 1, WM_APP_DEPS, WM_APP_RESULT, WM_APP_THUMB, WM_APP_UPDATE, WM_APP_CAPS, WM_APP_EDITMENU, WM_APP_PASTE };
+enum : UINT { WM_APP_QUEUE = WM_APP + 1, WM_APP_DEPS, WM_APP_RESULT, WM_APP_THUMB, WM_APP_UPDATE, WM_APP_CAPS, WM_APP_EDITMENU, WM_APP_PASTE, WM_APP_OPEN };
 
 constexpr unsigned S_Bold = 1, S_Mid = 2, S_Invert = 4, S_Disabled = 8, S_Click = 16, S_Right = 32, S_Selected = 64, S_Big = 128, S_Center = 256,
                    S_Mono = 512;
-constexpr UINT_PTR T_QUEUE = 1, T_FLASH = 2, T_HEALTHY = 3, T_SAVE = 4;
+constexpr UINT_PTR T_QUEUE = 1, T_FLASH = 2, T_HEALTHY = 3, T_SAVE = 4, T_OPEN = 5;
 constexpr WORD EN_ENTER = 0x7001, EN_ESCAPE = 0x7002, EN_LEFT = 0x7004;  // what an edit box tells the window (WM_COMMAND codes)
 enum Kind { K_Text, K_Fill, K_Line, K_Progress, K_Thumb, K_Region, K_Frame, K_Button, K_Check, K_Box, K_Cell, K_WinBtn, K_Icon, K_Bar, K_Chip };
 // K_Icon: a square icon button (value = Icon, S_Invert when its view is open; without S_Click a plain glyph).
@@ -60,6 +60,19 @@ struct DlItem {
     YtEntry e;  // empty for a single video (DlGroup::info has it), so its index is 0
     bool checked = true;
     std::wstring from, to;  // the segment; empty: the whole video
+    CutList cuts;           // the cut editor's parts to remove (then there is no segment)
+    double cutLength = 0;   // the length of the video they were made on
+};
+
+using CancelFlag = std::shared_ptr<std::atomic<bool>>;
+
+// The small copy of a link's video that the cut editor plays, fetched when its scissors are first clicked.
+struct CutPreview {
+    enum State { Loading, Ready, Failed } state = Loading;
+    int percent = -1;
+    std::wstring path, error;
+    MediaInfo info;
+    CancelFlag cancel = std::make_shared<std::atomic<bool>>(false);
 };
 
 struct DlGroup {
@@ -68,7 +81,7 @@ struct DlGroup {
     std::wstring url;
     bool busy = true, playlist = false;
     bool loading = false;  // a playlist whose entries are still arriving
-    std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);  // stops its reading
+    CancelFlag cancel = std::make_shared<std::atomic<bool>>(false);  // stops its reading
     std::wstring error, hint, title;
     std::wstring note;  // a playlist read only in part: why
     YtInfo info;
@@ -80,6 +93,7 @@ struct DlGroup {
             if (it.e.index == index) return &it;
         return nullptr;
     }
+    std::wstring itemUrl(const DlItem& it) const;
     int checkedCount() const { return (int)std::count_if(items.begin(), items.end(), [](const DlItem& it) { return it.checked; }); }
 };
 std::wstring rangesText(const DlGroup& g);                 // checked entries by playlist number: "1-3,7"
@@ -125,7 +139,8 @@ struct Lane {
 
 // What a worker hands to the window.
 struct WorkResult {
-    enum Type { Nothing, Link, Entries, File } type = Nothing;  // Entries: some of a playlist's, more may follow
+    // Entries: some of a playlist's, more may follow. Progress and Preview: a link's cut preview.
+    enum Type { Nothing, Link, Entries, File, Progress, Preview } type = Nothing;
     uint64_t key = 0;
     Lane* slot = nullptr;  // the reading slot this gives back
     YtInfo info;
@@ -134,6 +149,9 @@ struct WorkResult {
     std::vector<YtEntry> entries;
     std::wstring infoFile, error, hint, note;
     MediaInfo media;
+    std::wstring url, path;  // the preview's link and file
+    int percent = -1;
+    CancelFlag cancel;  // tells a preview from an earlier one of the same link
 };
 
 class MainWindow {
@@ -267,7 +285,21 @@ private:
     const Selection& picked(const DlGroup& g);
     void clearTrackChoices();  // Remux: every track back to what the options say
     void previewFile(const RowId& id);
-    void cutFile(const RowId& id);
+    // The cut editor on a Convert file or a Download link, with every other one that can be cut a page away.
+    void cutRow(const RowId& id);
+    bool cuttable(const ListRow& r);
+    void cutPreview(const RowId& id);  // Download: fetches the small copy first (again: stops fetching)
+    void readPreview(const std::wstring& url, const std::wstring& infoFile, double duration, const CancelFlag& cancel);  // on a worker
+    void dropPreviews();  // of links that are gone
+    void setCuts(int tab, const RowId& id, const CutList& cuts, double length);
+    // LOSSLESS or EXACT, whichever the output makes of a download's cut.
+    static bool cutLossless(const Settings& s, const CutList& c) { return s.dlOut == DlOut::Original || s.dlOut == DlOut::AudioOriginal || (!dlOutIsAudio(s.dlOut) && c.lossless); }
+    static std::wstring cutBrief(const std::wstring& brief, const CutList& c, const Settings& s);
+    // The cut line in a row's details: edit, remove, and what it keeps.
+    void cutLine(int left, int right, int y, const RowId& id, const CutList& cuts, double length, bool lossless);
+    // CPU ONLY for one section, and the encoder it gives at the right end of the row when it fits.
+    int cpuToggle(int x, int y, int right, bool Settings::*cpu, VCodec codec, RateMode rate);
+    void clearFinishedPlaylists();
     void repairTools(bool rebuild);
     int64_t newOrder();
     void openUrl(const std::wstring& url);
@@ -276,7 +308,7 @@ private:
     void enqueue(Lane& lane, std::function<void()> read);  // `read` runs on a worker once the lane has a slot, and posts it back
     void pump(Lane& lane);
     void post(WorkResult&& r);  // from a worker
-    void readLink(uint64_t key, const std::wstring& url, const std::shared_ptr<std::atomic<bool>>& cancel);  // on a worker
+    void readLink(uint64_t key, const std::wstring& url, const CancelFlag& cancel);                          // on a worker
     void readFileInfo(uint64_t key, const std::wstring& path);                                               // on a worker
     void editMenu(HWND edit, LPARAM at);
     void analyzeUrls();                     // the link box: Enter
@@ -368,7 +400,10 @@ private:
     std::function<void(const std::wstring&)> customDone_;
     std::atomic<bool> stop_{false};
     std::atomic<bool> queuePosted_{false};
-    Lane linkLane_, fileLane_;
+    Lane linkLane_, fileLane_, previewLane_;
+    std::map<std::wstring, CutPreview> previews_;  // by link
+    RowId cutNext_;                                 // the row whose editor opens when its preview is here
+    std::vector<std::wstring> openNext_;            // files and links from other launches, gathered for a moment
     std::mutex resMu_;
     std::vector<WorkResult> results_;
     struct Worker {

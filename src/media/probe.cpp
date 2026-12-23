@@ -157,6 +157,21 @@ static void readSideData(const json::Value& list, StreamInfo& si) {
     }
 }
 
+const std::vector<const wchar_t*>& mediaExtensions() {
+    static const std::vector<const wchar_t*> ext = {
+        L".mp4", L".m4v", L".mov", L".mkv", L".webm", L".avi", L".wmv", L".asf", L".flv", L".ts", L".m2ts", L".mts", L".mpg", L".mpeg", L".vob", L".3gp",
+        L".ogv", L".mxf", L".dv", L".y4m", L".m4a", L".mp3", L".flac", L".wav", L".aac", L".ac3", L".eac3", L".dts", L".opus", L".ogg", L".oga", L".wma",
+        L".aiff", L".aif", L".alac", L".ape", L".wv", L".mka", L".thd", L".caf", L".w64", L".rf64"};
+    return ext;
+}
+
+bool mediaExtension(const std::wstring& path) {
+    const std::wstring e = lower(extension(path));
+    for (auto x : mediaExtensions())
+        if (e == x) return true;
+    return false;
+}
+
 bool parseProbeJson(const std::string& text, MediaInfo& m) {
     json::Value v;
     std::string err;

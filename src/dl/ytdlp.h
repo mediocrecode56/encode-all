@@ -76,13 +76,16 @@ struct Selection {
     std::wstring finalExt;         // extension after the optional MP4/MOV conversion
     bool needsConvert = false;
     std::wstring summary;          // "1080p60 HDR10 av1 + opus 160 kb/s -> MP4 (copy)" (log)
-    std::wstring brief;            // "1080p60 VP9 + Opus \u2192 MP4 H.264 CRF 16 + AAC" (list row)
+    std::wstring brief;            // "1080p60 VP9 + Opus \u2192 MP4 H.264 + AAC" (list row)
     std::vector<std::wstring> notes;
     double estBytes = 0, outputBytes = 0;  // download bytes and estimated full-duration output, respectively
     std::string formatSpec() const;  // "399+251"
 };
 
 Selection selectFormats(const YtInfo& info, const DlPrefs& prefs);
+
+// Quality names of the MP4/MOV outputs, from their CRF.
+const wchar_t* dlQualityName(int crf);
 
 struct DlOptions {
     std::wstring url, infoJsonPath;  // infoJsonPath wins when set
@@ -99,6 +102,9 @@ struct DlOptions {
 // flatPlaylist: -j lines for parseYtLine; otherwise one -J document for parseYtJson.
 std::vector<std::wstring> buildInfoArgs(const std::wstring& url, bool flatPlaylist, const std::wstring& deno, const DlOptions* auth);
 std::vector<std::wstring> buildDownloadArgs(const DlOptions& o);
+// The small copy the cut editor plays: H.264 where there is one, at a height that keeps it quick to fetch for
+// this length. Uses url or infoJsonPath, outDir, outStem, pathFile, the tools and the cookies.
+std::vector<std::wstring> buildPreviewArgs(const DlOptions& o, double duration);
 
 struct DlProgress {
     bool isDownload = false, isPost = false;

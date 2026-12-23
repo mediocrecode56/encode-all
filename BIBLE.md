@@ -5,13 +5,16 @@ Native Windows downloader, converter and remuxer around yt-dlp, FFmpeg and FFpro
 ## Rules (never break)
 - The yt-dlp step is bit-for-bit: format IDs from `src/dl/ytdlp.cpp`, merged or remuxed with `-c copy` only (never `--recode-video`, `--force-keyframes-at-cuts`, `--audio-format` or filters).
 - Every lossy step is labelled LOSSY; any filter, crop, downmix or depth/chroma drop makes a lossless encode LOSSY. Video already in the target codec is copied.
-- The encoder is chosen only in Settings (`Settings::encoder`, Auto = `pickEncoder`), never per job; runners read `c.settings`. A hardware failure retries once in software.
+- CPU only is one switch per section that encodes video (`dlCpu`, `convertCpu`), never shared or app-wide; `Settings::gpu` only names the graphics encoder (Auto = `pickEncoder`). Runners read `c.settings.dlEncoder()`/`convertEncoder()`; the encoder is never a job option. A hardware failure retries once in software.
+- Download "normal" must stay fast: `downloadVideo` (fast preset, no NVENC multipass, GPU level = CRF + 4, chosen with VMAF).
 - Never overwrite: outputs go through `uniquePath` and a `.tmp` name, renamed only after `checkExpect` (every stream matches the plan), duration matches and start/end decode. Never drop a stream silently: list it in the plan.
 - AAC rates via `aacKbpsFor`/`aacSampleRate`. 4:2:0, 4:2:2 and DNxHR crop odd sizes to even; rotation is applied before size math.
 - Performance: no timers while idle, repaint only changed rectangles, FFmpeg at below-normal priority, all work off the UI thread. Runners read specs only through `RunCtx::spec()`/`specSet()`.
 - UI: monochrome, no colours, no animation. Sizes are `S()` design units (`kUiScale`); fonts and icons are sized separately, never shrunk with the scale. Text widths are measured (`tw`). Every menu, dropdown and confirmation is the app's own (`src/ui/menu.cpp`), never native menus or `MessageBox`; only file pickers stay native. `relayout()` never nests (`building_`). Row actions look up their row by `RowId` (`withRow`). The playlist RANGE speaks playlist numbers (`YtEntry::index`).
 - Links are read streamed (`analyzeLink`: `-j --flat-playlist --lazy-playlist`, entries posted in batches, capped at `kPlaylistMax`), never as one `-J` document: a big playlist must show entries at once and never block the UI or the analysis slots.
 - Tests never share the app's data: `setDataDir(build\test-data...)` is the first line of each test `main` (the default folder is the owner's real one); never put a `portable` file in `build\`.
+- Download cuts are made on a small preview (`buildPreviewArgs`, `cut-*` in the temp folder) whose keyframes are not the download's: `runDownload` snaps LOSSLESS cuts on the real file.
+- Explorer's menu (`shellmenu.cpp`, HKCU) is written by the installed app at start: never from tests (own key) or a portable copy.
 - UI items are found by key (`group`, `file`, `DlGroup::item`), again after anything modal; plans and format choices come from the caches (`plan`, `picked`), erased when the item changes. Links and files are read through a `Lane`, not a thread each.
 - Updates never touch running tasks: tool swaps wait for idle, app updates are checked at every start and applied (restart in place) once nothing runs, waits or is paused. The project-root `EncodeAll.exe` is always the latest build (`build.ps1` renames a running one aside and checks the copied version). Tool swaps are atomic with leases.
 

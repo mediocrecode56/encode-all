@@ -68,7 +68,11 @@ json::Value Settings::toJson() const {
     v.set("remuxAacKbps", remuxAacKbps);
     v.set("remuxChannels", remuxChannels);
     v.set("remuxPcmBits", remuxPcmBits);
-    v.set("encoder", (int)encoder);
+    v.set("dlCpu", dlCpu);
+    v.set("convertCpu", convertCpu);
+    v.set("gpu", (int)gpu);
+    v.set("autoClear", autoClear);
+    v.set("explorerMenu", explorerMenu);
     v.set("winX", winX);
     v.set("winY", winY);
     v.set("winW", winW);
@@ -120,7 +124,15 @@ void Settings::fromJson(const json::Value& v) {
     remuxChannels = std::clamp((int)v["remuxChannels"].num(0), 0, 2);
     remuxPcmBits = (int)v["remuxPcmBits"].num(0);
     if (remuxPcmBits != 16 && remuxPcmBits != 24 && remuxPcmBits != 32) remuxPcmBits = 0;
-    encoder = (Accel)std::clamp((int)v["encoder"].num(0), 0, (int)Accel::AMF);
+    // 1.0.14 and earlier had one encoder for the whole app, whose CPU only switch sat on Convert: it stays
+    // a Convert choice, and downloads go back to the graphics card.
+    const Accel old = (Accel)std::clamp((int)v["encoder"].num(0), 0, (int)Accel::AMF);
+    dlCpu = v["dlCpu"].boolean(false);
+    convertCpu = v["convertCpu"].boolean(old == Accel::Software);
+    gpu = v.has("gpu") ? (Accel)std::clamp((int)v["gpu"].num(0), 0, (int)Accel::AMF) : old;
+    if (gpu == Accel::Software) gpu = Accel::Auto;
+    autoClear = v["autoClear"].boolean(true);
+    explorerMenu = v["explorerMenu"].boolean(!isPortable());  // a portable copy leaves no trace unless asked
     winX = (int)v["winX"].num(INT32_MIN);
     winY = (int)v["winY"].num(INT32_MIN);
     winW = (int)v["winW"].num(0);
@@ -135,6 +147,7 @@ Settings loadSettings() {
     Settings s;
     std::string t;
     json::Value v;
+    s.explorerMenu = !isPortable();
     if (readFile(settingsPath(), t) && json::parse(t, v)) s.fromJson(v);
     if (s.dlDir.empty()) s.dlDir = downloadsFolder();
     return s;

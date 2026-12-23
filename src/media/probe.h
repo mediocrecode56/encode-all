@@ -57,6 +57,10 @@ struct MediaInfo {
 bool parseProbeJson(const std::string& json, MediaInfo& out);
 bool probeFile(const std::wstring& ffprobe, const std::wstring& path, MediaInfo& out, const std::atomic<bool>* cancel = nullptr);
 
+// The file types a dropped folder contributes, the file picker lists and Explorer's menu shows on (".mp4", ...).
+const std::vector<const wchar_t*>& mediaExtensions();
+bool mediaExtension(const std::wstring& path);
+
 // One line per stream for the UI: "#0 video h264 High 10 1920x1080 23.976 fps 10-bit 8.2 Mb/s"
 std::wstring describeStream(const StreamInfo& s);
 std::wstring describeMedia(const MediaInfo& m);  // "mkv · 00:10:12 · 612 MiB · 8.4 Mb/s"

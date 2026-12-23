@@ -33,7 +33,8 @@ void cleanTmp() {
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         ULARGE_INTEGER t{{fd.ftLastWriteTime.dwLowDateTime, fd.ftLastWriteTime.dwHighDateTime}};
-        if (n.QuadPart - t.QuadPart > 2ull * 24 * 3600 * 10000000) DeleteFileW(joinPath(d, fd.cFileName).c_str());
+        // The cut editor's previews belong to the window that fetched them.
+        if (startsWith(std::wstring(fd.cFileName), L"cut-") || n.QuadPart - t.QuadPart > 2ull * 24 * 3600 * 10000000) DeleteFileW(joinPath(d, fd.cFileName).c_str());
     } while (FindNextFileW(h, &fd));
     FindClose(h);
 }
@@ -60,6 +61,8 @@ static long long fileAgeBase(const std::wstring& path) {
     u.HighPart = fa.ftLastWriteTime.dwHighDateTime;
     return (long long)(u.QuadPart / 10000000ULL) - 11644473600LL;
 }
+
+bool infoIsFresh(const std::wstring& infoFile) { return !infoFile.empty() && nowUnix() - fileAgeBase(infoFile) < 1800; }
 
 json::Value makeDownloadSpec(const Settings& s, const std::wstring& url, const std::wstring& infoFile, const std::wstring& a,
                              const std::wstring& b) {
@@ -454,299 +457,6 @@ static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const Media
     return r;
 }
 
-// ---------- download ----------
-
-RunResult runDownload(RunCtx& c) {
-    json::Value sp = c.spec();  // copy: the UI thread reads the task's spec under the queue lock
-    std::wstring url = sp["url"].wstr();
-    if (sp["followDownloadSettings"].boolean()) {
-        // Snapshot once when a worker actually starts, not when Start All submits it.
-        // Retries and interrupted downloads keep exactly that snapshot.
-        auto current = makeDownloadSpec(c.settings, url, L"", L"", L"");
-        current.set("channels", c.settings.dlChannels);
-        current.set("followDownloadSettings", false);
-        for (auto& kv : current.o) c.specSet(kv.first, kv.second);
-        sp = c.spec();
-        c.saveSpec();
-    }
-    DlOut out = (DlOut)std::clamp((int)sp["out"].num(0), 0, 5);
-    if (auto why = waitTools(c, {Dep::YtDlp, Dep::FFmpeg, Dep::Deno}); !why.empty()) return fail(why);
-    Hold hy(c.deps, Dep::YtDlp), hf(c.deps, Dep::FFmpeg), hd(c.deps, Dep::Deno);
-    const std::wstring ytVersion = c.deps.view(Dep::YtDlp).version;  // held: it does not change while this runs
-    DlOptions o;
-    o.cookiesBrowser = c.settings.cookiesBrowser;
-    o.cookiesFile = c.settings.cookiesFile;
-    o.deno = c.deps.deno();
-    o.ffmpegDir = c.deps.ffmpegDir();
-    ProcOpts popts;
-    popts.env = {{L"PYTHONIOENCODING", L"utf-8"}, {L"PYTHONUTF8", L"1"}};
-    popts.pathPrepend = {c.deps.ffmpegDir(), dirName(c.deps.deno())};
-    popts.lowPriority = c.settings.lowPriority;  // yt-dlp starts FFmpeg itself
-
-    auto handleYtError = [&](const std::string& errText) -> RunResult {
-        std::wstring msg, hint;
-        DlError e = classifyError(errText, msg, hint);
-        RunResult r = fail(msg.empty() ? L"yt-dlp failed" : msg, hint);
-        const bool refused = contains(lower(errText), "http error 403");
-        if (e == DlError::Extraction && !c.t.triedUpdate) {
-            c.stage(L"site changed: updating yt-dlp");
-            hy.drop();
-            std::wstring note;
-            auto update = c.deps.updateYtDlpNow(ytVersion, c.settings.nightlyFallback, note);
-            c.log(note);
-            c.t.triedUpdate = update != Deps::YtUpdate::Staged;  // a staged one is not in use yet: look again next time
-            if (update == Deps::YtUpdate::Newer) {
-                c.specSet("infoFile", "");
-                r.retryNow = true;
-            } else if (update == Deps::YtUpdate::Staged) {
-                c.specSet("infoFile", "");
-                r.retryAfterMs = 30000 * (c.t.autoRetries + 1);
-                r.hint = L"A newer yt-dlp is ready and takes over once the other running downloads finish. Retry then.";
-            } else if (refused) {
-                // A refused stream URL is often a one-off: read the link again (fresh URLs) and retry, twice at most.
-                c.specSet("infoFile", "");
-                r.retryAfterMs = 4000 * (c.t.autoRetries + 1);
-                r.hint = L"The site refused the stream (HTTP 403). Encode All reads the link again and retries.";
-            } else {
-                r.hint = L"yt-dlp is already the newest build and still cannot read this page. Try again later; the fix usually ships within days.";
-            }
-        } else if (e == DlError::Network) {
-            r.retryAfterMs = 5000 * (c.t.autoRetries + 1);
-        } else if (e == DlError::Extraction && refused) {
-            c.specSet("infoFile", "");  // yt-dlp was updated on an earlier try: fresh URLs are all that is left
-            r.retryAfterMs = 4000 * (c.t.autoRetries + 1);
-        } else if (e == DlError::Format && !c.t.triedUpdate) {
-            c.t.triedUpdate = true;
-            c.specSet("infoFile", "");
-            r.retryNow = true;
-        }
-        return r;
-    };
-
-    // 1. Info (reuse the analysis if it is fresh: format URLs expire after a few hours).
-    std::string infoText;
-    std::wstring infoFile = sp["infoFile"].wstr();
-    bool fresh = !infoFile.empty() && fileExists(infoFile) && nowUnix() - sp["infoTime"].integer(0) < 1800 && readFile(infoFile, infoText);
-    if (!fresh) {
-        c.stage(L"reading video info");
-        std::string errText;
-        std::mutex em;
-        std::wstring startErr;
-        int code = c.run(c.deps.ytdlp(), buildInfoArgs(url, false, o.deno, &o), popts,
-                         [&](const std::string& line, bool) {
-                             std::lock_guard<std::mutex> lk(em);
-                             errText += line + "\n";
-                             c.log(widen(line));
-                         },
-                         &startErr, &infoText);
-        if (c.canceled()) return fail(L"Canceled");
-        if (code != 0) return startErr.empty() ? handleYtError(errText) : fail(startErr);
-        infoFile = joinPath(tmpDir(), L"info-" + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(c.t.id) + L".json");
-        writeFileAtomic(infoFile, infoText);
-        c.specSet("infoFile", infoFile);
-        c.specSet("infoTime", (long long)nowUnix());
-    }
-    YtResult yr = parseYtJson(infoText);
-    if (!yr.ok) return fail(yr.error);
-    if (yr.playlist) return fail(L"This link is a playlist; analyse it to choose entries.");
-    DlPrefs prefs;
-    prefs.out = out;
-    prefs.preferH264 = sp["preferH264"].boolean(true);
-    prefs.crf = std::clamp((int)sp["crf"].num(16), 0, 51);
-    prefs.hevc = sp["hevc"].boolean(false);
-    prefs.channels = out == DlOut::Original || out == DlOut::AudioOriginal ? 0 : std::clamp((int)sp["channels"].num(0), 0, 2);
-    Selection sel = selectFormats(yr.info, prefs);
-    if (!sel.ok) return fail(sel.error);
-    c.setTitle(widen(yr.info.title));
-    c.log(L"formats: " + widen(sel.formatSpec()) + L"  " + sel.summary);
-    for (auto& n : sel.notes) c.log(n);
-
-    // 2. Output name, fixed on the first run so a resume continues the same .part files.
-    std::wstring outDir = sp["outDir"].wstr();
-    if (outDir.empty()) outDir = c.settings.dlDir;
-    if (!makeDirs(outDir)) return fail(L"Cannot create the output folder " + outDir);
-    std::wstring finalExt = sel.finalExt.empty() ? sel.ext : sel.finalExt;
-    std::wstring secA = sp["sectionStart"].wstr(), secB = sp["sectionEnd"].wstr();
-    const std::wstring titleStem = downloadStem(widen(yr.info.title), secA, secB);  // the published name
-    std::wstring stemName = sp["stem"].wstr();
-    if (stemName.empty()) {
-        std::wstring base = titleStem + L".ea-" + std::to_wstring(c.t.id);  // the working name: unique per task
-        std::wstring cand = base;
-        for (int i = 1; i < 10000; i++) {
-            bool taken = fileExists(joinPath(outDir, cand + finalExt)) || fileExists(joinPath(outDir, cand + L".src" + sel.ext));
-            if (!taken) break;
-            cand = base + L" (" + std::to_wstring(i) + L")";
-        }
-        stemName = cand;
-        c.specSet("stem", stemName);
-        c.saveSpec();
-    }
-    // 3. Disk space: the parts plus the merged file.
-    double need = sel.estBytes * 2.1;
-    if (out == DlOut::AudioWAV) need += yr.info.duration * 48000 * 2 * 4;
-    uint64_t freeB = freeSpace(outDir);
-    if (need > 0 && freeB != UINT64_MAX && need > (double)freeB)
-        return fail(L"Not enough disk space: needs about " + fmtBytes(need) + L", " + fmtBytes((double)freeB) + L" free", L"Free space or change the folder, then Retry.");
-
-    // 4. Download (bit-for-bit; merging and remuxing copy streams).
-    o.url = url;
-    o.infoJsonPath = infoFile;
-    o.outDir = outDir;
-    // A download that is converted afterwards gets a ".src" name so the result can take the plain one.
-    std::wstring dlStem = sel.needsConvert ? stemName + L".src" : stemName;
-    o.outStem = dlStem;
-    o.sel = sel;
-    o.audioExtract = dlOutIsAudio(out);
-    o.metadata = sp["metadata"].boolean(true);
-    o.chapters = sp["chapters"].boolean(true) && yr.info.chapters > 0;
-    o.thumbnail = sp["thumbnail"].boolean(false);
-    o.subs = sp["subs"].boolean(false) && yr.info.hasSubs;
-    o.fragments = c.settings.fragments;
-    o.sectionStart = secA;
-    o.sectionEnd = secB;
-    o.pathFile = joinPath(tmpDir(), L"path-" + std::to_wstring(c.t.id) + L"-" + std::to_wstring(GetTickCount64()) + L".txt");
-    DeleteFileW(o.pathFile.c_str());
-    c.setClass(QualityClass::Copy);
-    c.stage(L"downloading");
-    std::map<std::string, std::pair<double, double>> parts;  // format id -> done, total
-    double vBytes = sel.v.bytes(yr.info.duration), aBytes = sel.audioId.empty() ? 0 : sel.a.bytes(yr.info.duration);
-    std::string errText;
-    std::mutex em;
-    std::wstring startErr;
-    int code = c.run(c.deps.ytdlp(), buildDownloadArgs(o), popts,
-                     [&](const std::string& line, bool isErr) {
-                         DlProgress p;
-                         if (parseProgressLine(line, p)) {
-                             if (p.isDownload) {
-                                 parts[p.formatId] = {p.done, p.total};
-                                 double done = 0, total = 0;
-                                 bool known = true;
-                                 for (auto& kv : parts) {
-                                     done += std::max(0.0, kv.second.first);
-                                     if (kv.second.second > 0) total += kv.second.second;
-                                     else known = false;
-                                 }
-                                 // Formats not started yet still count toward the total.
-                                 if (!sel.audioId.empty() && parts.size() < 2) total += parts.count(sel.videoId) ? aBytes : vBytes;
-                                 double frac = (known && total > 0) ? std::clamp(done / total, 0.0, 1.0) : -1;
-                                 std::wstring speed = p.speed > 0 ? fmtBytes(p.speed) + L"/s" : L"";
-                                 double eta = (p.speed > 0 && total > done) ? (total - done) / p.speed : p.eta;
-                                 if (frac < 0 && p.done > 0) speed = fmtBytes(done) + (speed.empty() ? L"" : L"  " + speed);
-                                 c.progress(frac, eta, speed);
-                             } else if (p.isPost && p.status == "started") {
-                                 std::wstring pp = widen(p.postprocessor);
-                                 c.stage(pp == L"Merger" ? L"merging streams (copy)" : pp == L"ExtractAudio" ? L"extracting audio (copy)"
-                                                         : pp == L"FFmpegMetadata" ? L"writing metadata (copy)" : L"finishing: " + pp);
-                             }
-                             return;
-                         }
-                         if (isErr || startsWith(line, "ERROR") || startsWith(line, "WARNING")) {
-                             std::lock_guard<std::mutex> lk(em);
-                             if (errText.size() < 65536) errText += line + "\n";
-                         }
-                         c.log(widen(line));
-                     },
-                     &startErr);
-    if (c.canceled()) {
-        // A user cancel discards the partial files; an app shutdown keeps them so the next start resumes.
-        if (!c.interrupted()) deleteDownloadLeftovers(outDir, dlStem);
-        return fail(L"Canceled");
-    }
-    if (code != 0) return startErr.empty() ? handleYtError(errText) : fail(startErr);
-
-    // 5. Locate and verify.
-    std::string pathText;
-    std::wstring got;
-    if (readFile(o.pathFile, pathText)) {
-        auto lines = split(pathText, '\n');
-        for (auto& l : lines)
-            if (!trim(l).empty()) got = widen(trim(l));
-    }
-    DeleteFileW(o.pathFile.c_str());
-    if (got.empty() || !fileExists(got)) got = joinPath(outDir, dlStem + sel.ext);
-    if (!fileExists(got)) return fail(L"yt-dlp finished but the file is missing", L"Open the log; Retry downloads it again.");
-    c.setOutput(got);
-    c.stage(L"verifying");
-    MediaInfo mi;
-    std::vector<std::string> codecs;
-    std::string vc = normalizeYtCodec(sel.v.vcodec), ac = normalizeYtCodec(sel.a.acodec);
-    if (!o.audioExtract && !vc.empty() && vc != "unknown") codecs.push_back(vc);
-    if ((o.audioExtract || !sel.audioId.empty()) && !ac.empty() && ac != "unknown") codecs.push_back(ac);
-    double expDur = (secA.empty() && secB.empty()) ? yr.info.duration : 0;
-    std::wstring summary, verr;
-    if (!verify(c, got, expDur, [&](const MediaInfo& m, std::wstring& err) { return checkCodecs(m, codecs, err); }, mi, summary, verr)) {
-        if (c.canceled()) return fail(L"Canceled");
-        return fail(L"Verification failed: " + verr, L"The file was kept for inspection: " + got);
-    }
-    c.log(L"download " + summary);
-    if (!o.audioExtract && sel.v.width && mi.video() && (mi.video()->width != sel.v.width || mi.video()->height != sel.v.height))
-        c.log(L"note: stream is " + std::to_wstring(mi.video()->width) + L"x" + std::to_wstring(mi.video()->height) + L", listed as " +
-              std::to_wstring(sel.v.width) + L"x" + std::to_wstring(sel.v.height));
-    // The verified download takes the published name when it is the result (Original) or is kept
-    // beside the converted file; otherwise it is deleted once the conversion is verified.
-    auto publish = [&](std::wstring& path) {
-        std::wstring to = joinPath(outDir, titleStem + extension(path));
-        if (!finalizeTmp(path, to)) return false;
-        path = to;
-        return true;
-    };
-    auto keepOrDelete = [&](std::wstring src) {
-        if (!sp["keepAudioSource"].boolean(false)) DeleteFileW(src.c_str());
-        else if (!publish(src)) c.log(L"note: the original download stays as " + src);
-    };
-    std::wstring finalPath = got;
-    if (out == DlOut::Original || out == DlOut::AudioOriginal) {
-        if (!publish(finalPath)) return fail(L"Could not name the verified download", got);
-        c.setOutput(finalPath);
-    }
-    RunResult r;
-    r.ok = true;
-    r.result = briefMedia(mi) + L"  \u00b7  verified";
-
-    // 6. The conversion, for every output but Original.
-    if (out != DlOut::Original && out != DlOut::AudioOriginal) {
-        ConvertSpec cs;
-        cs.channels = prefs.channels;  // a change re-encodes the audio (AAC in MP4, exact PCM in MOV)
-        std::wstring doing;
-        if (dlOutIsAudio(out)) {  // MP3 is a labelled lossy step; WAV is an exact decode
-            cs.audio = out == DlOut::AudioMP3 ? AudioTarget::MP3 : AudioTarget::WAV;
-            cs.mp3Vbr = false;
-            cs.mp3Kbps = 320;
-            doing = out == DlOut::AudioMP3 ? L"encoding MP3 320 kb/s (lossy)" : L"decoding to WAV (exact)";
-        } else {  // MP4 (H.264 or H.265 at the chosen CRF + AAC) or MOV (exact audio), copying what already fits
-            cs.container = out == DlOut::MP4 ? Container::MP4 : Container::MOV;
-            cs.keepSubs = true;
-            const StreamInfo* v = mi.video();
-            const StreamInfo* au = mi.audio();
-            cs.vcodec = v && v->codec == (prefs.hevc ? "hevc" : "h264") ? VCodec::Copy : prefs.hevc ? VCodec::H265 : VCodec::H264;
-            cs.rate = RateMode::Quality;
-            cs.quality = prefs.crf;
-            cs.speed = "slow";  // slow for downloads: best quality per bit at these CRFs (NVENC p6)
-            cs.accel = c.t.triedSoftware ? Accel::Software : c.settings.encoder;  // fastest encoder unless Settings says otherwise
-            cs.aacKbps = 320;  // stereo 320k, mono 160k, surround 80k per channel (aacKbpsFor)
-            // MOV: planConvert decodes to exact PCM what it cannot copy.
-            cs.acodec = out == DlOut::MOV || !au || au->codec == "aac" ? ACodec::Copy : ACodec::AAC;
-            doing = cs.vcodec == VCodec::Copy ? L"converting audio" : std::wstring(prefs.hevc ? L"encoding H.265 CRF " : L"encoding H.264 CRF ") + std::to_wstring(prefs.crf);
-        }
-        Plan plan = planConvert(mi, cs, c.caps);
-        if (!plan.ok) return fail(plan.error);
-        c.setClass(plan.cls);
-        for (auto& l : plan.lines) c.log(L"plan: " + l);
-        for (auto& w : plan.warnings) c.log(L"note: " + w);
-        c.stage(plan.cls == QualityClass::Copy ? L"remuxing (copy)" : doing);
-        std::wstring target = uniquePath(joinPath(outDir, titleStem + plan.ext));
-        MediaInfo outInfo;
-        RunResult rr = runFfmpegPlan(c, got, mi, plan, target, mi.duration, finalPath, outInfo);
-        if (!rr.ok) return rr;
-        keepOrDelete(got);
-        c.setOutput(finalPath);
-        r.result = rr.result;
-    }
-    if (!infoFile.empty()) DeleteFileW(infoFile.c_str());
-    appendHistory({nowStamp(), widen(yr.info.title), url, finalPath});
-    return r;
-}
-
 // ---------- lossless cut ----------
 // Each stream is cut on its own, so no stream's timing decides where another one ends: the video from a
 // keyframe up to the next part's keyframe (whole GOPs, counted in decode order), the audio on the packets
@@ -1030,6 +740,348 @@ static RunResult runLosslessCut(RunCtx& c, const std::wstring& input, const Medi
     return r;
 }
 
+// ---------- download ----------
+
+RunResult runDownload(RunCtx& c) {
+    json::Value sp = c.spec();  // copy: the UI thread reads the task's spec under the queue lock
+    std::wstring url = sp["url"].wstr();
+    if (sp["followDownloadSettings"].boolean()) {
+        // Snapshot once when a worker actually starts, not when Start All submits it.
+        // Retries and interrupted downloads keep exactly that snapshot.
+        auto current = makeDownloadSpec(c.settings, url, L"", L"", L"");
+        current.set("channels", c.settings.dlChannels);
+        current.set("followDownloadSettings", false);
+        for (auto& kv : current.o) c.specSet(kv.first, kv.second);
+        sp = c.spec();
+        c.saveSpec();
+    }
+    DlOut out = (DlOut)std::clamp((int)sp["out"].num(0), 0, 5);
+    if (auto why = waitTools(c, {Dep::YtDlp, Dep::FFmpeg, Dep::Deno}); !why.empty()) return fail(why);
+    Hold hy(c.deps, Dep::YtDlp), hf(c.deps, Dep::FFmpeg), hd(c.deps, Dep::Deno);
+    const std::wstring ytVersion = c.deps.view(Dep::YtDlp).version;  // held: it does not change while this runs
+    DlOptions o;
+    o.cookiesBrowser = c.settings.cookiesBrowser;
+    o.cookiesFile = c.settings.cookiesFile;
+    o.deno = c.deps.deno();
+    o.ffmpegDir = c.deps.ffmpegDir();
+    ProcOpts popts;
+    popts.env = {{L"PYTHONIOENCODING", L"utf-8"}, {L"PYTHONUTF8", L"1"}};
+    popts.pathPrepend = {c.deps.ffmpegDir(), dirName(c.deps.deno())};
+    popts.lowPriority = c.settings.lowPriority;  // yt-dlp starts FFmpeg itself
+
+    auto handleYtError = [&](const std::string& errText) -> RunResult {
+        std::wstring msg, hint;
+        DlError e = classifyError(errText, msg, hint);
+        RunResult r = fail(msg.empty() ? L"yt-dlp failed" : msg, hint);
+        const bool refused = contains(lower(errText), "http error 403");
+        if (e == DlError::Extraction && !c.t.triedUpdate) {
+            c.stage(L"site changed: updating yt-dlp");
+            hy.drop();
+            std::wstring note;
+            auto update = c.deps.updateYtDlpNow(ytVersion, c.settings.nightlyFallback, note);
+            c.log(note);
+            c.t.triedUpdate = update != Deps::YtUpdate::Staged;  // a staged one is not in use yet: look again next time
+            if (update == Deps::YtUpdate::Newer) {
+                c.specSet("infoFile", "");
+                r.retryNow = true;
+            } else if (update == Deps::YtUpdate::Staged) {
+                c.specSet("infoFile", "");
+                r.retryAfterMs = 30000 * (c.t.autoRetries + 1);
+                r.hint = L"A newer yt-dlp is ready and takes over once the other running downloads finish. Retry then.";
+            } else if (refused) {
+                // A refused stream URL is often a one-off: read the link again (fresh URLs) and retry, twice at most.
+                c.specSet("infoFile", "");
+                r.retryAfterMs = 4000 * (c.t.autoRetries + 1);
+                r.hint = L"The site refused the stream (HTTP 403). Encode All reads the link again and retries.";
+            } else {
+                r.hint = L"yt-dlp is already the newest build and still cannot read this page. Try again later; the fix usually ships within days.";
+            }
+        } else if (e == DlError::Network) {
+            r.retryAfterMs = 5000 * (c.t.autoRetries + 1);
+        } else if (e == DlError::Extraction && refused) {
+            c.specSet("infoFile", "");  // yt-dlp was updated on an earlier try: fresh URLs are all that is left
+            r.retryAfterMs = 4000 * (c.t.autoRetries + 1);
+        } else if (e == DlError::Format && !c.t.triedUpdate) {
+            c.t.triedUpdate = true;
+            c.specSet("infoFile", "");
+            r.retryNow = true;
+        }
+        return r;
+    };
+
+    // 1. Info (reuse the analysis if it is fresh: format URLs expire after a few hours).
+    std::string infoText;
+    std::wstring infoFile = sp["infoFile"].wstr();
+    bool fresh = !infoFile.empty() && fileExists(infoFile) && nowUnix() - sp["infoTime"].integer(0) < 1800 && readFile(infoFile, infoText);
+    if (!fresh) {
+        c.stage(L"reading video info");
+        std::string errText;
+        std::mutex em;
+        std::wstring startErr;
+        int code = c.run(c.deps.ytdlp(), buildInfoArgs(url, false, o.deno, &o), popts,
+                         [&](const std::string& line, bool) {
+                             std::lock_guard<std::mutex> lk(em);
+                             errText += line + "\n";
+                             c.log(widen(line));
+                         },
+                         &startErr, &infoText);
+        if (c.canceled()) return fail(L"Canceled");
+        if (code != 0) return startErr.empty() ? handleYtError(errText) : fail(startErr);
+        infoFile = joinPath(tmpDir(), L"info-" + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(c.t.id) + L".json");
+        writeFileAtomic(infoFile, infoText);
+        c.specSet("infoFile", infoFile);
+        c.specSet("infoTime", (long long)nowUnix());
+    }
+    YtResult yr = parseYtJson(infoText);
+    if (!yr.ok) return fail(yr.error);
+    if (yr.playlist) return fail(L"This link is a playlist; analyse it to choose entries.");
+    DlPrefs prefs;
+    prefs.out = out;
+    prefs.preferH264 = sp["preferH264"].boolean(true);
+    prefs.crf = std::clamp((int)sp["crf"].num(16), 0, 51);
+    prefs.hevc = sp["hevc"].boolean(false);
+    prefs.channels = out == DlOut::Original || out == DlOut::AudioOriginal ? 0 : std::clamp((int)sp["channels"].num(0), 0, 2);
+    Selection sel = selectFormats(yr.info, prefs);
+    if (!sel.ok) return fail(sel.error);
+    c.setTitle(widen(yr.info.title));
+    c.log(L"formats: " + widen(sel.formatSpec()) + L"  " + sel.summary);
+    for (auto& n : sel.notes) c.log(n);
+
+    // 2. Output name, fixed on the first run so a resume continues the same .part files.
+    std::wstring outDir = sp["outDir"].wstr();
+    if (outDir.empty()) outDir = c.settings.dlDir;
+    if (!makeDirs(outDir)) return fail(L"Cannot create the output folder " + outDir);
+    std::wstring finalExt = sel.finalExt.empty() ? sel.ext : sel.finalExt;
+    std::wstring secA = sp["sectionStart"].wstr(), secB = sp["sectionEnd"].wstr();
+    // A cut made in the cut editor applies to the whole video, once it is here.
+    CutList cuts = CutList::fromJson(sp["cuts"]);
+    const bool cut = cuts.active();
+    if (cut) secA.clear(), secB.clear();
+    if (out == DlOut::Original || out == DlOut::AudioOriginal) cuts.lossless = true;  // nothing is re-encoded there
+    else if (dlOutIsAudio(out)) cuts.lossless = false;                                // the sound is written again anyway: cut to the sample
+    const std::wstring wholeStem = downloadStem(widen(yr.info.title), secA, secB);
+    const std::wstring titleStem = wholeStem + (cut ? kCutSuffix : L"");  // the published name
+    std::wstring stemName = sp["stem"].wstr();
+    if (stemName.empty()) {
+        std::wstring base = titleStem + L".ea-" + std::to_wstring(c.t.id);  // the working name: unique per task
+        std::wstring cand = base;
+        for (int i = 1; i < 10000; i++) {
+            bool taken = fileExists(joinPath(outDir, cand + finalExt)) || fileExists(joinPath(outDir, cand + L".src" + sel.ext));
+            if (!taken) break;
+            cand = base + L" (" + std::to_wstring(i) + L")";
+        }
+        stemName = cand;
+        c.specSet("stem", stemName);
+        c.saveSpec();
+    }
+    // 3. Disk space: the parts plus the merged file.
+    double need = sel.estBytes * 2.1;
+    if (out == DlOut::AudioWAV) need += yr.info.duration * 48000 * 2 * 4;
+    uint64_t freeB = freeSpace(outDir);
+    if (need > 0 && freeB != UINT64_MAX && need > (double)freeB)
+        return fail(L"Not enough disk space: needs about " + fmtBytes(need) + L", " + fmtBytes((double)freeB) + L" free", L"Free space or change the folder, then Retry.");
+
+    // 4. Download (bit-for-bit; merging and remuxing copy streams).
+    o.url = url;
+    o.infoJsonPath = infoFile;
+    o.outDir = outDir;
+    // A download that is cut or converted afterwards gets a ".src" name so the result can take the plain one.
+    const bool working = sel.needsConvert || cut;
+    std::wstring dlStem = working ? stemName + L".src" : stemName;
+    o.outStem = dlStem;
+    o.sel = sel;
+    o.audioExtract = dlOutIsAudio(out);
+    o.metadata = sp["metadata"].boolean(true);
+    o.chapters = sp["chapters"].boolean(true) && yr.info.chapters > 0;
+    o.thumbnail = sp["thumbnail"].boolean(false);
+    o.subs = sp["subs"].boolean(false) && yr.info.hasSubs;
+    o.fragments = c.settings.fragments;
+    o.sectionStart = secA;
+    o.sectionEnd = secB;
+    o.pathFile = joinPath(tmpDir(), L"path-" + std::to_wstring(c.t.id) + L"-" + std::to_wstring(GetTickCount64()) + L".txt");
+    DeleteFileW(o.pathFile.c_str());
+    c.setClass(QualityClass::Copy);
+    c.stage(L"downloading");
+    std::map<std::string, std::pair<double, double>> parts;  // format id -> done, total
+    double vBytes = sel.v.bytes(yr.info.duration), aBytes = sel.audioId.empty() ? 0 : sel.a.bytes(yr.info.duration);
+    std::string errText;
+    std::mutex em;
+    std::wstring startErr;
+    int code = c.run(c.deps.ytdlp(), buildDownloadArgs(o), popts,
+                     [&](const std::string& line, bool isErr) {
+                         DlProgress p;
+                         if (parseProgressLine(line, p)) {
+                             if (p.isDownload) {
+                                 parts[p.formatId] = {p.done, p.total};
+                                 double done = 0, total = 0;
+                                 bool known = true;
+                                 for (auto& kv : parts) {
+                                     done += std::max(0.0, kv.second.first);
+                                     if (kv.second.second > 0) total += kv.second.second;
+                                     else known = false;
+                                 }
+                                 // Formats not started yet still count toward the total.
+                                 if (!sel.audioId.empty() && parts.size() < 2) total += parts.count(sel.videoId) ? aBytes : vBytes;
+                                 double frac = (known && total > 0) ? std::clamp(done / total, 0.0, 1.0) : -1;
+                                 std::wstring speed = p.speed > 0 ? fmtBytes(p.speed) + L"/s" : L"";
+                                 double eta = (p.speed > 0 && total > done) ? (total - done) / p.speed : p.eta;
+                                 if (frac < 0 && p.done > 0) speed = fmtBytes(done) + (speed.empty() ? L"" : L"  " + speed);
+                                 c.progress(frac, eta, speed);
+                             } else if (p.isPost && p.status == "started") {
+                                 std::wstring pp = widen(p.postprocessor);
+                                 c.stage(pp == L"Merger" ? L"merging streams (copy)" : pp == L"ExtractAudio" ? L"extracting audio (copy)"
+                                                         : pp == L"FFmpegMetadata" ? L"writing metadata (copy)" : L"finishing: " + pp);
+                             }
+                             return;
+                         }
+                         if (isErr || startsWith(line, "ERROR") || startsWith(line, "WARNING")) {
+                             std::lock_guard<std::mutex> lk(em);
+                             if (errText.size() < 65536) errText += line + "\n";
+                         }
+                         c.log(widen(line));
+                     },
+                     &startErr);
+    if (c.canceled()) {
+        // A user cancel discards the partial files; an app shutdown keeps them so the next start resumes.
+        if (!c.interrupted()) deleteDownloadLeftovers(outDir, dlStem);
+        return fail(L"Canceled");
+    }
+    if (code != 0) return startErr.empty() ? handleYtError(errText) : fail(startErr);
+
+    // 5. Locate and verify.
+    std::string pathText;
+    std::wstring got;
+    if (readFile(o.pathFile, pathText)) {
+        auto lines = split(pathText, '\n');
+        for (auto& l : lines)
+            if (!trim(l).empty()) got = widen(trim(l));
+    }
+    DeleteFileW(o.pathFile.c_str());
+    if (got.empty() || !fileExists(got)) got = joinPath(outDir, dlStem + sel.ext);
+    if (!fileExists(got)) return fail(L"yt-dlp finished but the file is missing", L"Open the log; Retry downloads it again.");
+    c.setOutput(got);
+    c.stage(L"verifying");
+    MediaInfo mi;
+    std::vector<std::string> codecs;
+    std::string vc = normalizeYtCodec(sel.v.vcodec), ac = normalizeYtCodec(sel.a.acodec);
+    if (!o.audioExtract && !vc.empty() && vc != "unknown") codecs.push_back(vc);
+    if ((o.audioExtract || !sel.audioId.empty()) && !ac.empty() && ac != "unknown") codecs.push_back(ac);
+    double expDur = (secA.empty() && secB.empty()) ? yr.info.duration : 0;
+    std::wstring summary, verr;
+    if (!verify(c, got, expDur, [&](const MediaInfo& m, std::wstring& err) { return checkCodecs(m, codecs, err); }, mi, summary, verr)) {
+        if (c.canceled()) return fail(L"Canceled");
+        return fail(L"Verification failed: " + verr, L"The file was kept for inspection: " + got);
+    }
+    c.log(L"download " + summary);
+    if (!o.audioExtract && sel.v.width && mi.video() && (mi.video()->width != sel.v.width || mi.video()->height != sel.v.height))
+        c.log(L"note: stream is " + std::to_wstring(mi.video()->width) + L"x" + std::to_wstring(mi.video()->height) + L", listed as " +
+              std::to_wstring(sel.v.width) + L"x" + std::to_wstring(sel.v.height));
+    // The verified download takes the published name when it is the result (Original) or is kept beside
+    // the finished file; otherwise it is deleted once that one is verified, or when the user cancels.
+    auto publish = [&](std::wstring& path) {
+        std::wstring to = joinPath(outDir, wholeStem + extension(path));
+        if (!finalizeTmp(path, to)) return false;
+        path = to;
+        return true;
+    };
+    auto keepOrDelete = [&](std::wstring src) {
+        if (!sp["keepAudioSource"].boolean(false)) DeleteFileW(src.c_str());
+        else if (!publish(src)) c.log(L"note: the original download stays as " + src);
+    };
+    struct Working {  // the files between the download and the result
+        RunCtx& c;
+        std::wstring source, cutFile;
+        ~Working() {
+            if (!cutFile.empty()) DeleteFileW(cutFile.c_str());
+            if (!source.empty() && c.canceled() && !c.interrupted()) DeleteFileW(source.c_str());
+        }
+    } files{c, working ? got : L"", L""};
+    const bool original = out == DlOut::Original || out == DlOut::AudioOriginal;
+    std::wstring finalPath = got;
+    if (original && !cut) {
+        if (!publish(finalPath)) return fail(L"Could not name the verified download", got);
+        c.setOutput(finalPath);
+    }
+    RunResult r;
+    r.ok = true;
+    r.result = briefMedia(mi) + L"  \u00b7  verified";
+    std::wstring input = got;  // what the conversion reads: the download, or its lossless cut
+
+    // 6. The cut, when it lands on keyframes: every stream copied, as on Convert. An EXACT one is part of the
+    // conversion below.
+    if (cut && cuts.lossless) {
+        std::wstring err;
+        if (!snapCutToKeyframes(c, got, mi, cuts, err)) return fail(err, L"Use EXACT in the cut editor to cut this video on any frame.");
+        Plan plan = planLosslessCut(mi, cuts);
+        if (!plan.ok) return fail(plan.error, L"The kept parts are shorter than the distance between keyframes: keep more, or cut with EXACT.");
+        for (auto& l : plan.lines) c.log(L"plan: " + l);
+        for (auto& w : plan.warnings) c.log(L"note: " + w);
+        c.stage(L"cutting");
+        std::wstring target = original ? uniquePath(joinPath(outDir, titleStem + plan.ext)) : joinPath(outDir, stemName + L".cut" + plan.ext);
+        if (!original) {
+            DeleteFileW(target.c_str());  // this task's own, from a run that was interrupted
+            files.cutFile = target;
+        }
+        MediaInfo cutInfo;
+        std::wstring cutPath;
+        RunResult rr = runLosslessCut(c, got, mi, plan, target, cutPath, cutInfo);
+        if (!rr.ok) return rr;
+        r.result = rr.result;
+        mi = cutInfo;
+        if (original) {
+            keepOrDelete(got);
+            finalPath = cutPath;
+            c.setOutput(finalPath);
+        } else {
+            input = files.cutFile = cutPath;
+        }
+    }
+
+    // 7. The conversion, for every output but Original.
+    if (!original) {
+        const CutList* exact = cut && !cuts.lossless ? &cuts : nullptr;
+        ConvertSpec cs;
+        cs.channels = prefs.channels;  // a change re-encodes the audio (AAC in MP4, exact PCM in MOV)
+        std::wstring doing;
+        if (dlOutIsAudio(out)) {  // MP3 is a labelled lossy step; WAV is an exact decode
+            cs.audio = out == DlOut::AudioMP3 ? AudioTarget::MP3 : AudioTarget::WAV;
+            cs.mp3Vbr = false;
+            cs.mp3Kbps = 320;
+            doing = out == DlOut::AudioMP3 ? L"encoding MP3 320 kb/s (lossy)" : L"decoding to WAV (exact)";
+        } else {  // MP4 (H.264 or H.265 at the chosen CRF + AAC) or MOV (exact audio), copying what already fits
+            cs.container = out == DlOut::MP4 ? Container::MP4 : Container::MOV;
+            cs.keepSubs = true;
+            const StreamInfo* v = mi.video();
+            const StreamInfo* au = mi.audio();
+            // Video already in the codec is copied; an exact cut has to encode it.
+            cs.vcodec = !exact && v && v->codec == (prefs.hevc ? "hevc" : "h264") ? VCodec::Copy : prefs.hevc ? VCodec::H265 : VCodec::H264;
+            cs.accel = c.t.triedSoftware ? Accel::Software : c.settings.dlEncoder();
+            downloadVideo(cs, prefs.crf, c.caps);
+            cs.aacKbps = 320;  // stereo 320k, mono 160k, surround 80k per channel (aacKbpsFor)
+            // MOV: planConvert decodes to exact PCM what it cannot copy.
+            cs.acodec = out == DlOut::MOV || !au || au->codec == "aac" ? ACodec::Copy : ACodec::AAC;
+            doing = cs.vcodec == VCodec::Copy ? L"converting audio" : prefs.hevc ? L"encoding H.265" : L"encoding H.264";
+        }
+        Plan plan = planConvert(mi, cs, c.caps, exact);
+        if (!plan.ok) return fail(plan.error);
+        if (!dlOutIsAudio(out) && !plan.encoder.empty() && plan.encoder != L"copy") doing += isHwEncoder(narrow(plan.encoder)) ? L" on the graphics card" : L" on the CPU";
+        c.setClass(plan.cls);
+        for (auto& l : plan.lines) c.log(L"plan: " + l);
+        for (auto& w : plan.warnings) c.log(L"note: " + w);
+        c.stage(plan.cls == QualityClass::Copy ? L"remuxing (copy)" : doing);
+        std::wstring target = uniquePath(joinPath(outDir, titleStem + plan.ext));
+        MediaInfo outInfo;
+        RunResult rr = runFfmpegPlan(c, input, mi, plan, target, plan.outDuration > 0 ? plan.outDuration : mi.duration, finalPath, outInfo);
+        if (!rr.ok) return rr;
+        keepOrDelete(got);
+        c.setOutput(finalPath);
+        r.result = rr.result;
+    }
+    if (!infoFile.empty()) DeleteFileW(infoFile.c_str());
+    appendHistory({nowStamp(), widen(yr.info.title), url, finalPath});
+    return r;
+}
+
 // ---------- convert and remux ----------
 
 static RunResult runEncodeTask(RunCtx& c, bool remux) {
@@ -1052,7 +1104,7 @@ static RunResult runEncodeTask(RunCtx& c, bool remux) {
         plan = planLosslessCut(mi, cuts);  // every stream copied: the Convert options do not apply
     } else {
         ConvertSpec cs = ConvertSpec::fromJson(sp["convert"]);
-        cs.accel = c.t.triedSoftware ? Accel::Software : c.settings.encoder;  // the encoder is a global setting
+        cs.accel = c.t.triedSoftware ? Accel::Software : c.settings.convertEncoder();
         plan = planConvert(mi, cs, c.caps, cut ? &cuts : nullptr);
     }
     if (!plan.ok) return fail(plan.error);

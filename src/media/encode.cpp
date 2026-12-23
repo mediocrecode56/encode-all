@@ -392,9 +392,20 @@ static std::string nvencPreset(const std::string& s) {
     return "p1";
 }
 
-std::vector<std::wstring> nvencTunedArgs(const std::wstring& idx) {
-    return {L"-multipass:" + idx, L"fullres", L"-rc-lookahead:" + idx, L"32", L"-spatial-aq:" + idx, L"1", L"-temporal-aq:" + idx, L"1",
-            L"-bf:" + idx, L"3", L"-b_ref_mode:" + idx, L"middle"};
+static bool fastSpeed(const std::string& s) { return s == "fast" || s == "faster" || s == "veryfast" || s == "superfast" || s == "ultrafast"; }
+
+std::vector<std::wstring> nvencTunedArgs(const std::wstring& idx, bool multipass) {
+    std::vector<std::wstring> a;
+    if (multipass) a = {L"-multipass:" + idx, L"fullres"};
+    a.insert(a.end(), {L"-rc-lookahead:" + idx, L"32", L"-spatial-aq:" + idx, L"1", L"-temporal-aq:" + idx, L"1", L"-bf:" + idx, L"3", L"-b_ref_mode:" + idx, L"middle"});
+    return a;
+}
+
+void downloadVideo(ConvertSpec& s, int crf, const EncoderCaps& caps) {
+    const bool normal = crf >= 16;
+    s.rate = RateMode::Quality;
+    s.speed = normal ? "fast" : "slow";
+    s.quality = normal && isHwEncoder(pickEncoder(s.vcodec, s.accel, s.rate, caps)) ? crf + 4 : crf;
 }
 
 // The first pass of a two-pass encode: the same streams and options, analysis only (nothing is written
@@ -980,7 +991,7 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
                 if (enc == "libx264" || enc == "libx265") p.args.insert(p.args.end(), {L"-preset:" + idx, W(s.speed)});
                 else if (contains(enc, "nvenc")) {
                     p.args.insert(p.args.end(), {L"-preset:" + idx, W(nvencPreset(s.speed)), L"-tune:" + idx, L"hq"});
-                    if (caps.has(enc + "+tuned")) for (auto& a : nvencTunedArgs(idx)) p.args.push_back(a);
+                    if (caps.has(enc + "+tuned")) for (auto& a : nvencTunedArgs(idx, !fastSpeed(s.speed))) p.args.push_back(a);
                 }
                 // A bitrate is best spent with two passes: the first measures every scene, the second
                 // gives the hard ones the bits the easy ones do not need, and the size lands on target.
@@ -1006,7 +1017,7 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
                     rateText = L"CRF " + I(q);
                 } else if (contains(enc, "nvenc")) {
                     p.args.insert(p.args.end(), {L"-preset:" + idx, W(nvencPreset(s.speed)), L"-tune:" + idx, L"hq", L"-rc:" + idx, L"vbr", L"-cq:" + idx, I(std::clamp(q + 1, 1, 51)), L"-b:" + idx, L"0"});
-                    if (caps.has(enc + "+tuned")) for (auto& a : nvencTunedArgs(idx)) p.args.push_back(a);
+                    if (caps.has(enc + "+tuned")) for (auto& a : nvencTunedArgs(idx, !fastSpeed(s.speed))) p.args.push_back(a);
                     rateText = L"CQ " + I(std::clamp(q + 1, 1, 51));
                 } else if (contains(enc, "qsv")) {
                     p.args.insert(p.args.end(), {L"-preset:" + idx, W(s.speed == "ultrafast" || s.speed == "superfast" ? std::string("veryfast") : s.speed == "placebo" ? std::string("veryslow") : s.speed),

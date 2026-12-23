@@ -561,11 +561,11 @@ bool runDialog(HWND owner, const std::wstring& title, const std::wstring& messag
         if (c.next && !c.done) renderNext();
     }
     stop = true;
+    EnableWindow(owner, TRUE);  // before the dialog goes: Windows then activates the owner, not another program
     DestroyWindow(hw);
     if (worker.joinable()) worker.join();
     if (frame.first) DeleteObject(frame.first);
     if (c.frame) DeleteObject(c.frame);
-    EnableWindow(owner, TRUE);
     SetForegroundWindow(owner);
     return c.result;
 }

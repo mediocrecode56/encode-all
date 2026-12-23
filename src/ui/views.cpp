@@ -12,6 +12,7 @@
 #include <cmath>
 
 #include "../app/runners.h"
+#include "../app/shellmenu.h"
 #include "../core/util.h"
 #include "../version.h"
 
@@ -25,6 +26,7 @@ double downloadBytes(const Selection& s, const DlGroup& g) {
     const DlItem& it = g.items[0];
     if (!it.from.empty() && !parseTime(it.from, start)) return 0;
     if (!it.to.empty() && !parseTime(it.to, end)) return 0;
+    if (it.cuts.active()) return s.outputBytes * std::clamp(it.cuts.kept(duration) / duration, 0., 1.);
     return s.outputBytes * std::clamp((std::min(end, duration) - start) / duration, 0., 1.);
 }
 
@@ -364,7 +366,7 @@ void MainWindow::buildSection(RECT a) {
     view_ = settingsCopy();
     // Plans and format choices last until the options they were made with change.
     std::string options = tab_ == 0   ? std::to_string((int)view_.dlOut) + ":" + std::to_string(view_.dlCrf) + ":" + std::to_string(view_.dlHevc) + ":" + std::to_string(view_.dlChannels)
-                          : tab_ == 1 ? json::dump(view_.convert.toJson()) + ":" + std::to_string((int)view_.encoder)
+                          : tab_ == 1 ? json::dump(view_.convert.toJson()) + ":" + std::to_string((int)view_.convertEncoder())
                                       : json::dump(view_.remuxSpec({}).toJson());
     if (options != plansFor_[tab_]) {
         plansFor_[tab_] = std::move(options);
@@ -453,6 +455,15 @@ void MainWindow::buildSection(RECT a) {
         }
     }
     int x = sectionTitle(a.left, y, tab_ == 0 ? L"LINKS" : L"FILES") + S(16);
+    if (tab_ == 0) {
+        x = toggle(x, y, L"auto-clear playlists", view_.autoClear, [this] {
+            updateSetting([](Settings& st) { st.autoClear = !st.autoClear; });
+            clearFinishedPlaylists();
+            relayout();
+        });
+        items_.back().tip = view_.autoClear ? L"on: a playlist leaves the list once it is downloaded, with the entries left unchecked (files and History stay)"
+                                            : L"off: finished videos and unchecked entries stay in the list";
+    }
     std::wstring sum;
     auto part = [&](int n, const std::wstring& what) {
         if (n) sum += (sum.empty() ? L"" : L"  \u00b7  ") + std::to_wstring(n) + L" " + what;
@@ -618,8 +629,10 @@ void MainWindow::buildDownloadOptions(int& y, const RECT& a) {
         }
         relayout();
     }, nullptr, pathMax);
+    const bool encodes = s.dlOut == DlOut::MP4 || s.dlOut == DlOut::MOV;
     int togglesW = 0;
-    for (auto* l : {L"metadata", L"chapters", L"thumbnail", L"subtitles"}) togglesW += checkBox() + S(7) + tw(l) + S(16);
+    for (auto* l : {L"metadata", L"chapters", L"thumbnail", L"subtitles", L"CPU only"})
+        if (encodes || l != std::wstring(L"CPU only")) togglesW += checkBox() + S(7) + tw(l) + S(16);
     if (x + togglesW > a.right) {
         y += rh;
         x = a.left + labelW();
@@ -627,8 +640,39 @@ void MainWindow::buildDownloadOptions(int& y, const RECT& a) {
     x = toggle(x, y, L"metadata", s.metadata, [this] { updateSetting([](Settings& st) { st.metadata = !st.metadata; }); relayout(); });
     x = toggle(x, y, L"chapters", s.chapters, [this] { updateSetting([](Settings& st) { st.chapters = !st.chapters; }); relayout(); });
     x = toggle(x, y, L"thumbnail", s.thumbnail, [this] { updateSetting([](Settings& st) { st.thumbnail = !st.thumbnail; }); relayout(); });
-    toggle(x, y, L"subtitles", s.subs, [this] { updateSetting([](Settings& st) { st.subs = !st.subs; }); relayout(); });
+    x = toggle(x, y, L"subtitles", s.subs, [this] { updateSetting([](Settings& st) { st.subs = !st.subs; }); relayout(); });
+    if (encodes) cpuToggle(x, y, a.right, &Settings::dlCpu, s.dlHevc ? VCodec::H265 : VCodec::H264, RateMode::Quality);
     y += rh;
+}
+
+int MainWindow::cpuToggle(int x, int y, int right, bool Settings::*cpu, VCodec codec, RateMode rate) {
+    const bool on = view_.*cpu;
+    if (!isDnxhr(codec)) {
+        x = toggle(x, y, L"CPU only", on, [this, cpu] {
+            updateSetting([cpu](Settings& st) { st.*cpu = !(st.*cpu); });
+            relayout();
+        });
+        items_.back().tip = on ? L"on, for this section only: x264 / x265 on the processor, much slower, with smaller files"
+                               : L"off: the graphics card encodes, many times faster (this section only)";
+    }
+    EncoderCaps caps;
+    {
+        std::lock_guard<std::mutex> lk(capsMu_);
+        caps = caps_;
+    }
+    std::string enc = pickEncoder(codec, on ? Accel::Software : view_.gpu, rate, caps);
+    std::wstring ev = encoderLabel(enc) + (!caps.probed && capsRunning_ ? L" (looking for graphics encoders...)" : isHwEncoder(enc) ? L" (graphics card)" : L" (processor)");
+    int capW = tw(L"ENCODER", S_Mid) + S(10), ex = right - tw(ev);
+    if (ex - capW > x) {
+        text(ex - capW, y, L"ENCODER", S_Mid);
+        Item& ei = add(K_Text, RECT{ex, y, right, y + rowH()}, ev, S_Click);
+        ei.tip = L"choose the graphics encoder in Settings";
+        ei.click = [this] {
+            settingsScroll_ = 0;
+            setOverlay(Overlay::Settings);
+        };
+    }
+    return x;
 }
 
 void MainWindow::buildConvertOptions(int& y, const RECT& a) {
@@ -698,11 +742,6 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
     presetRow(y, a, std::move(row));
     // TARGET: everything about the output in one row, the same dropdown control throughout; it wraps
     // to the control column on narrow windows. The encoder is automatic (Settings can pin one).
-    EncoderCaps caps;
-    {
-        std::lock_guard<std::mutex> lk(capsMu_);
-        caps = caps_;
-    }
     bool audioTarget = cs.audio != AudioTarget::None;
     bool encodesVideo = !audioTarget && cs.vcodec != VCodec::Copy;
     int ti = targetIndex(cs);
@@ -1015,34 +1054,7 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
     if (!audioTarget) {
         x = toggle(x, y, L"subtitles", cs.keepSubs, [change] { change([](ConvertSpec& c) { c.keepSubs = !c.keepSubs; }); });
     }
-    if (encodesVideo && !isDnxhr(cs.vcodec)) {
-        // CPU ONLY: x264/x265 instead of the graphics encoder: slower, but the smallest file for a given
-        // quality (and two-pass at a target bitrate). It is the app-wide Encoding setting, shown here.
-        bool cpu = s.encoder == Accel::Software;
-        x = toggle(x, y, L"CPU only", cpu, [this, cpu] {
-            updateSetting([cpu](Settings& st) { st.encoder = cpu ? Accel::Auto : Accel::Software; });
-            flash(cpu ? L"Encoder: automatic (the fastest available, usually the graphics card)"
-                      : L"Encoder: CPU only (x264 / x265): slower, smaller files at the same quality",
-                  3000);
-            relayout();
-        });
-    }
-    if (encodesVideo) {
-        std::string enc = pickEncoder(cs.vcodec, s.encoder, cs.rate, caps);
-        std::wstring ev = encoderLabel(enc) + (s.encoder == Accel::Auto ? L" (fastest here)" : s.encoder == Accel::Software ? L" (CPU only)" : L" (set in Settings)");
-        if (!caps.probed && capsRunning_) ev = encoderLabel(enc) + L" (looking for graphics encoders...)";
-        int capW = tw(L"ENCODER", S_Mid) + S(10), ew = tw(ev);
-        int ex = a.right - ew;
-        if (ex - capW > x) {
-            text(ex - capW, y, L"ENCODER", S_Mid);
-            Item& ei = add(K_Text, RECT{ex, y, a.right, y + rh}, ev, S_Click);
-            ei.tip = L"choose the encoder in Settings";
-            ei.click = [this] {
-                settingsScroll_ = 0;
-                setOverlay(Overlay::Settings);
-            };
-        }
-    }
+    if (encodesVideo) cpuToggle(x, y, a.right, &Settings::convertCpu, cs.vcodec, cs.rate);
     y += rh;
 }
 
@@ -1172,6 +1184,20 @@ void MainWindow::buildRemuxOptions(int& y, const RECT& a) {
 
 // ---------- list rows ----------
 
+// "CUT to 01:23, lossless" on a row.
+static std::wstring cutLabel(const CutList& c, double length, bool lossless) {
+    return L"  \u00b7  CUT to " + fmtDuration(c.kept(length)) + (lossless ? L", lossless" : L", exact");
+}
+
+// An EXACT cut encodes the video that the output would have copied: the row says so.
+std::wstring MainWindow::cutBrief(const std::wstring& brief, const CutList& c, const Settings& s) {
+    const size_t at = brief.find(s.dlOut == DlOut::MP4 ? L"\u2192 MP4 " : L"\u2192 MOV ");
+    if (!c.active() || cutLossless(s, c) || dlOutIsAudio(s.dlOut) || at == std::wstring::npos) return brief;
+    const std::wstring to = brief.substr(at + 6);
+    if (startsWith(to, L"H.26")) return brief;
+    return brief.substr(0, at + 6) + (s.dlHevc ? L"H.265" : L"H.264") + (to == L"copy" ? L"" : L" + " + to);
+}
+
 int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool selected) {
     int rh = rowH();
     int is = S(40), gap = S(6);
@@ -1245,11 +1271,16 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
     std::function<void()> primary, open, folder;
     bool checkbox = false, checked = false;
     std::function<void()> onCheck;
-    std::function<void()> cutFn;  // Convert: the cut editor for this file
+    std::function<void()> cutFn;  // the cut editor for this file or link
     std::wstring cutTip;
-    auto segText = [](const std::wstring& a, const std::wstring& b) {
-        if (a.empty() && b.empty()) return std::wstring();
-        return L"  \u00b7  segment " + (a.empty() ? L"0" : a) + L" - " + (b.empty() ? L"end" : b);
+    auto cutText = [&](const DlItem& it, double duration) {  // the cut or the segment of a link, or its preview on the way
+        const auto p = previews_.empty() ? previews_.end() : previews_.find(groups_[r.idx].itemUrl(it));
+        if (p != previews_.end() && p->second.state == CutPreview::Loading)
+            return L"  \u00b7  getting the video for the cut editor" + (p->second.percent >= 0 ? L" " + std::to_wstring(p->second.percent) + L"%" : L"\u2026");
+        if (it.cuts.active())
+            return cutLabel(it.cuts, it.cutLength > 0 ? it.cutLength : duration, cutLossless(view_, it.cuts));
+        if (it.from.empty() && it.to.empty()) return std::wstring();
+        return L"  \u00b7  segment " + (it.from.empty() ? L"0" : it.from) + L" - " + (it.to.empty() ? L"end" : it.to);
     };
     if (r.type == ListRow::Task) {
         const TaskView& t = *r.task;
@@ -1343,7 +1374,7 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
             title = g.title;
             thumb = g.info.thumb;
             const Selection& sl = picked(g);
-            sub = fmtDuration(g.info.duration) + L"  \u00b7  " + (sl.ok ? sl.brief : L"! " + sl.error) + segText(g.items[0].from, g.items[0].to);
+            sub = fmtDuration(g.info.duration) + L"  \u00b7  " + (sl.ok ? cutBrief(sl.brief, g.items[0].cuts, view_) : L"! " + sl.error) + cutText(g.items[0], g.info.duration);
             double bytes = downloadBytes(sl, g);
             status = sl.ok && bytes > 0 ? L"~" + fmtBytes(bytes) : L"size unknown";
             primaryIcon = I_Download;
@@ -1364,11 +1395,18 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
                 relayout();
             };
             if (!checked) titleSt = 0;
-            sub = std::to_wstring(e.index) + L".  " + fmtDuration(e.duration) + segText(it.from, it.to);
+            sub = std::to_wstring(e.index) + L".  " + fmtDuration(e.duration) + cutText(it, e.duration);
             status = checked ? L"ready" : L"skipped";
             primaryIcon = I_Download;
             primaryTip = L"download this entry now";
             primary = act(&MainWindow::startRow);
+        }
+        if (cuttable(r)) {
+            const DlItem& it = g.items[std::max(r.entry, 0)];
+            auto p = previews_.find(g.itemUrl(it));
+            cutTip = p != previews_.end() && p->second.state == CutPreview::Loading ? L"stop getting the video for the cut editor"
+                     : it.cuts.active() ? L"edit the cut of this video" : L"cut this video before downloading it: play it, set In and Out (Ctrl+K)";
+            cutFn = [this, id] { cutRow(id); };
         }
         openTip = L"open the link";
         open = [this, url] { openUrl(url); };
@@ -1389,7 +1427,7 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
         } else {
             sub = briefMedia(f.info);
             if (tab_ == 1 && f.cuts.active())
-                sub += L"  \u00b7  CUT " + describeCuts(f.cuts, f.info.duration) + (f.cuts.lossless ? L", lossless" : L", exact");
+                sub += cutLabel(f.cuts, f.info.duration, f.cuts.lossless);
             status = ready ? L"ready" : tab_ == 1 ? L"cannot convert" : L"see tracks";
             if (!ready && tab_ == 1) {
                 const Plan& pl = plan(1, f);
@@ -1404,10 +1442,10 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
             primaryTip = tab_ == 1 ? L"convert this file (Space)" : L"remux this file (Space)";
             primary = act(&MainWindow::startRow);
         }
-        if (tab_ == 1 && !f.busy && f.info.ok && f.info.duration > 0) {
+        if (cuttable(r)) {
             cutTip = f.cuts.active() ? L"edit the cut of this file (In, Out, parts removed; then the next files)"
                                      : L"cut this file: play it, set In and Out, then go on to the next file";
-            cutFn = [this, id] { cutFile(id); };
+            cutFn = [this, id] { cutRow(id); };
         }
         std::wstring p = f.path;
         openTip = L"play the file";
@@ -1439,7 +1477,7 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
     ix = rowIcon(ix, iy, is, I_Folder, folderTip, folder) - gap;
     ix = rowIcon(ix, iy, is, I_Open, openTip, open) - gap;
     if (cutFn) ix = rowIcon(ix, iy, is, I_Cut, cutTip, cutFn) - gap;
-    else if (tab_ == 1) ix -= is + gap;  // the column stays even where there is nothing to cut
+    else if (tab_ != 2) ix -= is + gap;  // the column stays even where there is nothing to cut
     if (primaryIcon >= 0) rowIcon(ix, iy, is, primaryIcon, primaryTip, primary);
     ix -= is;  // the column stays even when there is nothing to start
     int textRight = ix - S(24);
@@ -1477,6 +1515,22 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
     items_[bgIdx].r.bottom = y + h - 1;
     hline(left, right, y + h - 1);
     return h;
+}
+
+void MainWindow::cutLine(int left, int right, int y, const RowId& id, const CutList& cuts, double length, bool lossless) {
+    int x = button(left, y, cuts.active() ? L"edit cut" : L"cut", [this, id] { cutRow(id); }, S_Bold);
+    items_.back().tip = L"open the cut editor: play it, set In and Out, then go on to the next one (Ctrl+K)";
+    if (!cuts.active()) {
+        text(x + S(6), y, L"play it, set In and Out or remove parts; Ctrl+K", S_Mid, right - x - S(6));
+        return;
+    }
+    x = button(x, y, L"remove cut", [this, id] {
+        setCuts(tab_, id, CutList(), 0);
+        savePending();
+        relayout();
+    });
+    text(x + S(6), y, describeCuts(cuts, length) + (lossless ? L"  \u00b7  LOSSLESS: on keyframes, nothing re-encoded by the cut" : L"  \u00b7  EXACT: on the frame, encoded with the options above"), S_Mid,
+         right - x - S(6));
 }
 
 // The selected row's details: what will happen (plan, tracks, segment) before it starts, what
@@ -1534,18 +1588,25 @@ int MainWindow::buildRowDetail(const ListRow& r, int left, int right, int y0) {
             }
             return y + S(8) - y0;
         }
-        // A segment of this video (or entry); empty boxes download the whole thing.
-        int cw = fonts_.charW * 11;
-        int x = text(left, y, L"SEGMENT  from", S_Mid) + S(10);
-        RECT ea{x, y + S(5), x + cw, y + rh - S(5)};
-        if (inView(ea)) placeEdit(E_SEGA, ea);
-        x += cw + S(14);
-        x = text(x, y, L"to", S_Mid) + S(10);
-        RECT eb{x, y + S(5), x + cw, y + rh - S(5)};
-        if (inView(eb)) placeEdit(E_SEGB, eb);
-        x += cw + S(14);
-        text(x, y, L"m:ss or seconds; empty = the whole video", S_Mid, right - x);
+        const DlItem& it = g.items[std::max(r.entry, 0)];
+        const bool cut = it.cuts.active();
+        cutLine(left, right, y, r.id, it.cuts, it.cutLength, cutLossless(view_, it.cuts));
         y += rh;
+        if (!cut) {
+            // Or a segment typed as times: only that part is downloaded (quicker for a long video). Empty boxes
+            // download the whole thing.
+            int cw = fonts_.charW * 11;
+            int x = text(left, y, L"or download only from", S_Mid) + S(10);
+            RECT ea{x, y + S(5), x + cw, y + rh - S(5)};
+            if (inView(ea)) placeEdit(E_SEGA, ea);
+            x += cw + S(14);
+            x = text(x, y, L"to", S_Mid) + S(10);
+            RECT eb{x, y + S(5), x + cw, y + rh - S(5)};
+            if (inView(eb)) placeEdit(E_SEGB, eb);
+            x += cw + S(14);
+            text(x, y, L"m:ss or seconds; empty = the whole video", S_Mid, right - x);
+            y += rh;
+        }
         std::wstring url = g.playlist ? widen(g.items[r.entry].e.url) : g.url;
         add(K_Text, RECT{left, y, right, y + dh}, url, S_Mid | S_Mono);
         y += dh;
@@ -1566,21 +1627,7 @@ int MainWindow::buildRowDetail(const ListRow& r, int left, int right, int y0) {
         const Plan& p = plan(1, f);
         const bool cut = f.cuts.active();
         if (f.info.duration > 0) {  // the cut editor
-            RowId rid = r.id;
-            int xx = button(left, y, cut ? L"edit cut" : L"cut", [this, rid] { cutFile(rid); }, S_Bold);
-            items_.back().tip = L"open the cut editor: play the file, set In and Out, then go on to the next file";
-            if (cut) {
-                xx = button(xx, y, L"remove cut", [this, key] {
-                    if (FileRow* ff = file(1, key)) ff->cuts = CutList();
-                    plans_[1].erase(key);
-                    savePending();
-                    relayout();
-                });
-                text(xx + S(6), y, describeCuts(f.cuts, f.info.duration) + (f.cuts.lossless ? L"  \u00b7  LOSSLESS: on keyframes, every stream copied" : L"  \u00b7  EXACT: re-encoded with the options above"),
-                     S_Mid, right - xx - S(6));
-            } else {
-                text(xx + S(6), y, L"play it, set In and Out or remove parts (losslessly on keyframes, or frame-exact); Ctrl+K", S_Mid, right - xx - S(6));
-            }
+            cutLine(left, right, y, r.id, f.cuts, f.info.duration, f.cuts.lossless);
             y += rh;
         }
         Advice adv = cut || !p.ok ? Advice() : adviseConvert(f.info, s.convert);  // a failed plan says why itself
@@ -1957,21 +2004,21 @@ void MainWindow::buildSettings(RECT a) {
     }
     section(L"ENCODING");
     {
-        int x = row(L"Encoder");
+        int x = row(L"Graphics encoder");
         std::string fastest = pickEncoder(VCodec::H264, Accel::Auto, RateMode::Quality, caps);
-        std::wstring v = s.encoder == Accel::Auto ? L"automatic: fastest available (" + encoderLabel(fastest) + L")"
-                         : s.encoder == Accel::Software ? L"software (x264 / x265)" : accelName(s.encoder);
+        std::wstring v = s.gpu == Accel::Auto ? L"automatic: fastest available (" + encoderLabel(fastest) + L")" : accelName(s.gpu);
         choice(x, y, L"", v, [this, caps, upd] {
-            const char* hw[] = {"", "", "h264_nvenc", "h264_qsv", "h264_amf"};
-            std::vector<std::wstring> o = {L"automatic: fastest available", L"software (x264 / x265)", L"NVENC (NVIDIA)", L"Quick Sync (Intel)", L"AMF (AMD)"};
-            for (int i = 2; i < 5; i++)
+            const Accel accel[] = {Accel::Auto, Accel::NVENC, Accel::QSV, Accel::AMF};
+            const char* hw[] = {"", "h264_nvenc", "h264_qsv", "h264_amf"};
+            std::vector<std::wstring> o = {L"automatic: fastest available", L"NVENC (NVIDIA)", L"Quick Sync (Intel)", L"AMF (AMD)"};
+            for (int i = 1; i < 4; i++)
                 if (caps.probed && !caps.has(hw[i]) && !caps.has(std::string(hw[i]).replace(0, 4, "hevc"))) o[i] += L"  (not found here)";
-            int r = popup(o, (int)settingsCopy().encoder);
-            if (r >= 0) upd([r](Settings& st) { st.encoder = (Accel)r; });
+            int r = popup(o, (int)(std::find(accel, accel + 4, settingsCopy().gpu) - accel));
+            if (r >= 0) upd([a2 = accel[r]](Settings& st) { st.gpu = a2; });
         });
         y += rh;
-        note(L"For every conversion and MP4/MOV download. Automatic: graphics card first, then software.");
-        x = row(L"Graphics encoders");
+        note(L"Download and Convert each have their own CPU only switch; this is what they use while it is off.");
+        x = row(L"Found on this PC");
         std::wstring e;
         if (caps.probed) {
             auto has = [&](const char* a2, const char* b2) { return caps.has(a2) || caps.has(b2); };
@@ -2034,7 +2081,7 @@ void MainWindow::buildSettings(RECT a) {
         toggle(x, y, L"keep it next to the converted file (MP4, MOV, MP3, WAV)", s.keepAudioSource, [upd] { upd([](Settings& st) { st.keepAudioSource = !st.keepAudioSource; }); });
         y += rh;
     }
-    section(L"APPEARANCE");
+    section(L"WINDOWS");
     {
         int x = row(L"Theme");
         seg(x, y, {L"follow Windows", L"dark", L"light"}, s.theme, [this](int i) {
@@ -2043,6 +2090,13 @@ void MainWindow::buildSettings(RECT a) {
             relayout(true);
         });
         y += rh;
+        x = row(L"Right-click menu");
+        toggle(x, y, L"\"Convert with Encode All\" on media files in Explorer", s.explorerMenu, [this, upd, on = !s.explorerMenu] {
+            upd([on](Settings& st) { st.explorerMenu = on; });
+            spawn([on] { setExplorerMenu(on, exePath()); });
+        });
+        y += rh;
+        note(L"Select one or more files, right-click (Windows 11: Show more options), and they open in Convert.");
     }
     section(L"UPDATES");
     {

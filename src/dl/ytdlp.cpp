@@ -192,6 +192,8 @@ const wchar_t* dlOutName(DlOut o) {
     return L"";
 }
 
+const wchar_t* dlQualityName(int crf) { return crf <= 12 ? L"extreme" : crf <= 14 ? L"high" : L"normal"; }
+
 bool dlOutIsAudio(DlOut o) { return o == DlOut::AudioMP3 || o == DlOut::AudioWAV || o == DlOut::AudioOriginal; }
 
 static int vcodecRank(const std::string& raw) {
@@ -396,12 +398,12 @@ Selection selectFormats(const YtInfo& info, const DlPrefs& prefs) {
         if (!aCopy) audioBytes = mov ? dur * s.a.asr * ch * 4 : dur * 125 * (ch == 1 ? 160 : ch == 2 ? 320 : std::min(512, ch * 80));
         s.outputBytes = videoBytes + audioBytes;
         s.needsConvert = !vCopy || !aCopy || mov || s.container != Container::MP4;
-        std::wstring crf = codec + L" CRF " + std::to_wstring(prefs.crf);
+        std::wstring crf = codec + L" " + dlQualityName(prefs.crf);
         std::wstring aTo = std::wstring(mov ? L"PCM" : L"AAC 320k") + (to ? L" " + channelsLabel(to) : mov ? L" exact" : L"");
         std::wstring what = (vCopy ? codec + L" copied" : crf) + (ac.empty() ? L"" : aCopy ? L" + " + W(ac) + L" copied" : L" + " + aTo);
         s.summary = streams + (mov ? L" -> MOV (" : L" -> MP4 (") + what + L")";
         std::wstring aShort = std::wstring(mov ? L"PCM" : L"AAC") + (to ? L" " + channelsLabel(to) : L"");
-        std::wstring target = (vCopy ? std::wstring() : crf) + (ac.empty() || aCopy ? L"" : (vCopy ? L"" : L" + ") + aShort);
+        std::wstring target = (vCopy ? std::wstring() : codec) + (ac.empty() || aCopy ? L"" : (vCopy ? L"" : L" + ") + aShort);
         s.brief += (mov ? L" \u2192 MOV " : L" \u2192 MP4 ") + (target.empty() ? std::wstring(L"copy") : target);
         if (!vCopy || !aCopy)
             s.notes.push_back(L"Converted after download: " + std::wstring(vCopy ? L"" : L"video " + W(vc) + L" -> " + crf) + (!vCopy && !aCopy ? L", " : L"") +
@@ -436,14 +438,45 @@ std::vector<std::wstring> buildInfoArgs(const std::wstring& url, bool flat, cons
     return a;
 }
 
+// yt-dlp reads -o and the --print-to-file name as templates: a % in a title or folder is written twice.
+static std::wstring literal(const std::wstring& s) { return replaceAll(s, L"%", L"%%"); }
+
+// What every download starts with: progress lines for parseProgressLine.
+static std::vector<std::wstring> progressArgs() {
+    return {L"--ignore-config", L"--color", L"never", L"--newline", L"--progress", L"--no-playlist", L"--progress-template",
+            L"download:EAP|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|"
+            L"%(progress.speed)s|%(progress.eta)s|%(info.format_id)s",
+            L"--progress-template", L"postprocess:EAPP|%(progress.status)s|%(progress.postprocessor)s"};
+}
+
+// Where it goes, the tools, the retries and the connections.
+static void outputArgs(std::vector<std::wstring>& a, const DlOptions& o) {
+    a.insert(a.end(), {L"-P", o.outDir, L"-o", literal(o.outStem) + L".%(ext)s"});
+    if (!o.pathFile.empty()) a.insert(a.end(), {L"--print-to-file", L"after_move:%(filepath)s", literal(o.pathFile)});
+    if (!o.ffmpegDir.empty()) a.insert(a.end(), {L"--ffmpeg-location", o.ffmpegDir});
+    if (!o.deno.empty()) a.insert(a.end(), {L"--js-runtimes", L"deno:" + o.deno});
+    a.insert(a.end(), {L"-N", std::to_wstring(std::clamp(o.fragments, 1, 32)), L"--retries", L"15", L"--fragment-retries", L"15", L"--retry-sleep",
+                       L"fragment:exp=1:20", L"--file-access-retries", L"5", L"--continue", L"--part", L"--no-mtime", L"--no-overwrites"});
+}
+
+static void sourceArgs(std::vector<std::wstring>& a, const DlOptions& o) {
+    authArgs(a, o);
+    if (!o.infoJsonPath.empty()) a.insert(a.end(), {L"--load-info-json", o.infoJsonPath});
+    else a.insert(a.end(), {L"--", o.url});
+}
+
+std::vector<std::wstring> buildPreviewArgs(const DlOptions& o, double duration) {
+    const int height = duration <= 0 ? 360 : duration <= 300 ? 720 : duration <= 1800 ? 480 : duration <= 7200 ? 360 : 240;
+    std::vector<std::wstring> a = progressArgs();
+    // The largest picture up to that height (the smallest above it when there is none), else the sound alone.
+    a.insert(a.end(), {L"-f", L"bv*+ba/b/ba", L"-S", L"res:" + std::to_wstring(height) + L",fps:30,vcodec:h264,acodec:aac", L"--merge-output-format", L"mkv"});
+    outputArgs(a, o);
+    sourceArgs(a, o);
+    return a;
+}
+
 std::vector<std::wstring> buildDownloadArgs(const DlOptions& o) {
-    // yt-dlp reads -o and the --print-to-file name as templates: a % in a title or folder is written twice.
-    auto literal = [](const std::wstring& s) { return replaceAll(s, L"%", L"%%"); };
-    std::vector<std::wstring> a = {L"--ignore-config", L"--color", L"never", L"--newline", L"--progress", L"--no-playlist"};
-    a.insert(a.end(), {L"--progress-template",
-                       L"download:EAP|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|"
-                       L"%(progress.speed)s|%(progress.eta)s|%(info.format_id)s",
-                       L"--progress-template", L"postprocess:EAPP|%(progress.status)s|%(progress.postprocessor)s"});
+    std::vector<std::wstring> a = progressArgs();
     a.insert(a.end(), {L"-f", widen(o.sel.formatSpec())});
     if (o.audioExtract) {
         a.push_back(L"-x");  // audio format "best" = stream copy into its native container
@@ -453,12 +486,7 @@ std::vector<std::wstring> buildDownloadArgs(const DlOptions& o) {
         std::wstring ext = o.sel.ext.substr(1);
         if (ext == L"mp4" || ext == L"mkv" || ext == L"webm" || ext == L"mov") a.insert(a.end(), {L"--remux-video", ext});
     }
-    a.insert(a.end(), {L"-P", o.outDir, L"-o", literal(o.outStem) + L".%(ext)s"});
-    if (!o.pathFile.empty()) a.insert(a.end(), {L"--print-to-file", L"after_move:%(filepath)s", literal(o.pathFile)});
-    if (!o.ffmpegDir.empty()) a.insert(a.end(), {L"--ffmpeg-location", o.ffmpegDir});
-    if (!o.deno.empty()) a.insert(a.end(), {L"--js-runtimes", L"deno:" + o.deno});
-    a.insert(a.end(), {L"-N", std::to_wstring(std::clamp(o.fragments, 1, 32)), L"--retries", L"15", L"--fragment-retries", L"15", L"--retry-sleep",
-                       L"fragment:exp=1:20", L"--file-access-retries", L"5", L"--continue", L"--part", L"--no-mtime", L"--no-overwrites"});
+    outputArgs(a, o);
     if (o.metadata) a.push_back(L"--embed-metadata");
     if (o.chapters && !o.audioExtract) a.push_back(L"--embed-chapters");
     if (o.thumbnail) a.push_back(L"--embed-thumbnail");
@@ -467,9 +495,7 @@ std::vector<std::wstring> buildDownloadArgs(const DlOptions& o) {
         std::wstring from = o.sectionStart.empty() ? L"0" : o.sectionStart, to = o.sectionEnd.empty() ? L"inf" : o.sectionEnd;
         a.insert(a.end(), {L"--download-sections", L"*" + from + L"-" + to});
     }
-    authArgs(a, o);
-    if (!o.infoJsonPath.empty()) a.insert(a.end(), {L"--load-info-json", o.infoJsonPath});
-    else a.insert(a.end(), {L"--", o.url});
+    sourceArgs(a, o);
     return a;
 }
 

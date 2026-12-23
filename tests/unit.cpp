@@ -10,6 +10,8 @@
 #include "../src/app/appupdate.h"
 #include "../src/app/deps.h"
 #include "../src/app/runners.h"
+#include "../src/app/settings.h"
+#include "../src/app/shellmenu.h"
 #include "../src/core/json.h"
 #include "../src/core/net.h"
 #include "../src/core/util.h"
@@ -263,7 +265,7 @@ static void testFormats() {
         aac.channels = 0;
         aac.hevc = true;
         h = selectFormats(in, aac);
-        CHECK(h.needsConvert && h.summary.find(L"H.265 CRF 16") != std::wstring::npos);  // H.264 source re-encoded for an H.265 target
+        CHECK(h.needsConvert && h.summary.find(L"H.265 normal") != std::wstring::npos);  // H.264 source re-encoded for an H.265 target
         aac.hevc = false;
         aac.out = DlOut::MOV;
         h = selectFormats(in, aac);
@@ -328,6 +330,10 @@ static void testYtArgs() {
     o.sel.audioId.clear();
     a = buildDownloadArgs(o);
     CHECK(hasArg(a, L"-x") && !hasArg(a, L"--audio-format"));
+    // The cut editor's small copy: a lower height for a longer video, never the full-quality format IDs.
+    a = buildPreviewArgs(o, 120);
+    CHECK(anyContains(a, L"res:720") && hasPair(a, L"--merge-output-format", L"mkv") && !hasArg(a, L"--download-sections"));
+    CHECK(anyContains(buildPreviewArgs(o, 1000), L"res:480") && anyContains(buildPreviewArgs(o, 20000), L"res:240"));
     DlProgress p;
     CHECK(parseProgressLine("EAP|downloading|1048576|4194304|NA|524288.5|6|137", p));
     CHECK(p.isDownload && p.done == 1048576 && p.total == 4194304 && p.formatId == "137" && p.eta == 6);
@@ -825,6 +831,19 @@ static void testQuality() {
     caps.works["hevc_nvenc+tuned"] = true;
     p = planConvert(pro, s, caps);
     CHECK(hasPair(p.args, L"-spatial-aq:0", L"1") && hasPair(p.args, L"-multipass:0", L"fullres") && hasPair(p.args, L"-rc-lookahead:0", L"32"));
+    // Downloads: "normal" takes the fast preset without the second analysis, at the matching level of a graphics
+    // encoder; "high" keeps the slow one. On the CPU the CRF is the one asked for.
+    ConvertSpec dl;
+    dl.vcodec = VCodec::H265;
+    downloadVideo(dl, 16, caps);
+    CHECK(dl.speed == "fast" && dl.quality == 20 && dl.rate == RateMode::Quality);
+    p = planConvert(pro, dl, caps);
+    CHECK(hasPair(p.args, L"-preset:0", L"p4") && hasPair(p.args, L"-cq:0", L"21") && hasPair(p.args, L"-spatial-aq:0", L"1") && !hasArg(p.args, L"-multipass:0"));
+    downloadVideo(dl, 14, caps);
+    CHECK(dl.speed == "slow" && dl.quality == 14);
+    dl.accel = Accel::Software;
+    downloadVideo(dl, 16, caps);
+    CHECK(dl.speed == "fast" && dl.quality == 16);
     s.rate = RateMode::Bitrate;
     p = planConvert(pro, s, caps);
     CHECK(hasPair(p.args, L"-temporal-aq:0", L"1") && hasPair(p.args, L"-tune:0", L"hq") && !p.twoPass);
@@ -1112,6 +1131,11 @@ static void testQueue() {
         CHECK(until([&] { return runs == 4 && count(q, TaskState::Failed) == 1 && q.running() == 0; }));
         q.clearFinished(TaskKind::Download);
         CHECK(q.snapshot().size() == 1);
+        // Auto-clear: only the tasks named, even one whose thread has just ended.
+        uint64_t two = q.add({task(TaskKind::Download, L"d"), task(TaskKind::Download, L"e")});
+        CHECK(until([&] { return count(q, TaskState::Done) == 2; }));
+        q.clearFinished(std::vector<uint64_t>{two, q.snapshot()[0].id});  // the failed one stays
+        CHECK(q.snapshot().size() == 2 && count(q, TaskState::Failed) == 1 && count(q, TaskState::Done) == 1);
         q.removeAll(TaskKind::Download);
         CHECK(q.snapshot().empty());
         // Waiting and paused tasks count as busy: an app update must not come between them.
@@ -1187,6 +1211,48 @@ static void testMisc() {
     CHECK(!isYouTubeUrl(L"https://vimeo.com/1") && !isYouTubeUrl(L"https://youtube.com.evil.example/x") && !isYouTubeUrl(L"youtube.com"));
 }
 
+// Each section's CPU only switch is its own, and 1.0.14's app-wide one stays with Convert.
+static void testSettings() {
+    json::Value v = json::Value::object();
+    Settings s;
+    s.fromJson(v);
+    CHECK(!s.dlCpu && !s.convertCpu && s.gpu == Accel::Auto && s.autoClear);
+    v.set("encoder", (int)Accel::Software);
+    s.fromJson(v);
+    CHECK(s.convertCpu && !s.dlCpu && s.convertEncoder() == Accel::Software && s.dlEncoder() == Accel::Auto);
+    v.set("encoder", (int)Accel::QSV);
+    s.fromJson(v);
+    CHECK(!s.convertCpu && s.convertEncoder() == Accel::QSV && s.dlEncoder() == Accel::QSV);
+    s.dlCpu = true;
+    s.autoClear = false;
+    s.explorerMenu = false;
+    Settings t;
+    t.fromJson(s.toJson());
+    CHECK(t.dlEncoder() == Accel::Software && t.convertEncoder() == Accel::QSV && !t.autoClear && !t.explorerMenu);
+}
+
+// Explorer's menu, under a key of the tests' own.
+static void testExplorerMenu() {
+    const std::wstring root = L"Software\\EncodeAllTest", exe = L"C:\\Apps\\Encode All\\EncodeAll.exe", key = root + L"\\.mp4\\shell\\EncodeAll.Convert";
+    auto read = [&](const std::wstring& k, const wchar_t* name) {
+        wchar_t b[1024];
+        DWORD n = sizeof b;
+        return RegGetValueW(HKEY_CURRENT_USER, k.c_str(), name, RRF_RT_REG_SZ, nullptr, b, &n) == ERROR_SUCCESS ? std::wstring(b) : std::wstring();
+    };
+    RegDeleteTreeW(HKEY_CURRENT_USER, root.c_str());
+    RegSetKeyValueW(HKEY_CURRENT_USER, (root + L"\\.mkv\\shell\\Other").c_str(), nullptr, REG_SZ, L"x", 4);  // another program's
+    CHECK(setExplorerMenu(true, exe, root) && setExplorerMenu(true, exe, root));
+    CHECK(read(key + L"\\command", nullptr) == L"\"" + exe + L"\" \"%1\"" && read(key, L"MultiSelectModel") == L"Player");
+    CHECK(read(root + L"\\.ts\\shell\\EncodeAll.Convert", nullptr).empty());  // TypeScript sources
+    CHECK(setExplorerMenu(false, L"D:\\Other\\EncodeAll.exe", root) && !read(key, nullptr).empty());  // another copy's entry stays
+    CHECK(setExplorerMenu(false, exe, root) && read(key, nullptr).empty());
+    HKEY h = nullptr;
+    CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, (root + L"\\.mp4").c_str(), 0, KEY_READ, &h) != ERROR_SUCCESS);  // nothing left behind
+    CHECK(read(root + L"\\.mkv\\shell\\Other", nullptr) == L"x");
+    RegDeleteTreeW(HKEY_CURRENT_USER, root.c_str());
+    RegDeleteKeyW(HKEY_CURRENT_USER, root.c_str());
+}
+
 // History: entries come back newest first, and clearing forgets them all (in the tests' own data folder).
 static void testHistory() {
     CHECK(clearHistory() && loadHistory().empty());
@@ -1216,6 +1282,8 @@ int wmain() {
     testQueue();
     testCuts();
     testMisc();
+    testSettings();
+    testExplorerMenu();
     testHistory();
     printf("%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

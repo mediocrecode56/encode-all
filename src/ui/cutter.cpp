@@ -500,7 +500,9 @@ struct Editor {
     double ovT(int x) const { return std::clamp((double)(x - ovR.left) * duration / std::max(1L, ovR.right - ovR.left), 0.0, duration); }
     int ovX(double t) const { return ovR.left + (int)std::lround(t / std::max(1e-6, duration) * (ovR.right - ovR.left)); }
     bool lossless() const { return cuts.lossless; }
-    bool needKeys() const { return lossless() && video; }  // lossless cuts with video land on keyframes
+    const CutClip& cur() const { return (*clips)[clip]; }
+    bool preview() const { return cur().preview; }
+    bool needKeys() const { return lossless() && video && !preview(); }  // lossless cuts with video land on keyframes
     bool lastClip() const { return clip + 1 >= (int)clips->size(); }
     Button& btn(int id) { return buttons[id]; }  // buttons are pushed in BtnId order
     double inPt() const { return cuts.inPoint(duration); }
@@ -543,10 +545,11 @@ struct Editor {
         clip = i;
         CutClip& c = (*clips)[i];
         const StreamInfo* v = c.info.video();
-        name = fileName(c.path);
+        name = c.title.empty() ? fileName(c.path) : c.title;
         duration = c.info.duration > 0 ? c.info.duration : v ? v->duration : 0;
         cuts = c.cuts;
         if (!cuts.active()) cuts.lossless = lastLossless;
+        if (c.modes != CutClip::Both) cuts.lossless = c.modes == CutClip::LosslessOnly;
         cuts.normalize(duration);
         video = v != nullptr;
         fps = v && v->fps > 0 && v->fps < 1000 ? v->fps : 25;
@@ -631,7 +634,7 @@ struct Editor {
             c = CutList();
             c.lossless = ll;
         }
-        lastLossless = c.lossless;
+        if (cur().modes == CutClip::Both) lastLossless = c.lossless;
         (*clips)[clip].cuts = c;
     }
     bool canLeave() {
@@ -966,7 +969,7 @@ struct Editor {
         edit([&] { cuts.erase(best); });
     }
     void setMode(bool ll) {
-        if (ll == cuts.lossless) return;
+        if (ll == cuts.lossless || cur().modes != CutClip::Both) return;
         edit([&] {
             cuts.lossless = ll;
             snapToKeys();
@@ -1043,8 +1046,8 @@ struct Editor {
             switch (b.id) {
                 case B_Prev: b.enabled = clip > 0; break;
                 case B_Next: b.enabled = !lastClip(); break;
-                case B_Lossless: b.on = cuts.lossless; break;
-                case B_Exact: b.on = !cuts.lossless; break;
+                case B_Lossless: b.on = cuts.lossless; b.enabled = cur().modes != CutClip::ExactOnly; break;
+                case B_Exact: b.on = !cuts.lossless; b.enabled = cur().modes != CutClip::LosslessOnly; break;
                 case B_Play:
                     b.icon = playing ? I_Pause : I_Play;
                     b.enabled = video || aidx >= 0;
@@ -1092,14 +1095,20 @@ struct Editor {
     }
 
     std::wstring modeText() const {
+        if (preview()) {
+            const std::wstring copy = L"  ·  this is a small copy to cut on; the download has full quality";
+            if (cur().modes == CutClip::ExactOnly) return L"EXACT  the sound is cut to the sample" + copy;
+            return cuts.lossless ? L"LOSSLESS  nothing is re-encoded by the cut; each point moves to the nearest keyframe, up to a few seconds away" + copy
+                                 : L"EXACT  cuts land on the frame you pick; the video is encoded (LOSSY)" + copy;
+        }
         if (cuts.lossless) {
-            std::wstring s = video ? L"LOSSLESS  cuts land on keyframes (the ticks under the parts); every stream is copied bit-for-bit, nothing is re-encoded"
-                                   : L"LOSSLESS  every stream is copied bit-for-bit, cut on its own packets (a few milliseconds apart)";
+            std::wstring s = video ? L"LOSSLESS  nothing is re-encoded; cuts land on keyframes (the ticks under the parts)"
+                                   : L"LOSSLESS  nothing is re-encoded; cuts land within a few milliseconds";
             if (video && !keysReady) s += L"  ·  reading the keyframes...";
             else if (video && keys.empty()) s += L"  ·  no keyframes could be read: use EXACT";
             return s;
         }
-        return L"EXACT  cuts land on any frame; the video and audio are encoded with the Convert options (LOSSY unless they are lossless)";
+        return L"EXACT  cuts land on any frame; the file is encoded with the Convert options";
     }
 
     // ---- painting ----
@@ -1192,7 +1201,7 @@ struct Editor {
             }
         }
         // Keyframes (one tick per pixel column at most).
-        if (video && keysReady) {
+        if (video && keysReady && !preview()) {
             int last = INT_MIN;
             COLORREF c = cuts.lossless ? theme->mid : theme->line;
             for (auto it = std::lower_bound(keys.begin(), keys.end(), v0); it != keys.end() && *it <= v1; ++it) {
@@ -1282,7 +1291,7 @@ struct Editor {
             if (cuts.active()) where += L"   IN " + clockText(inPt(), 3) + L"   OUT " + clockText(outPt(), 3);
             int pi = std::clamp(cuts.partAt(playhead), 0, cuts.parts() - 1);
             if (cuts.active() && cuts.removed[pi]) where += L"   ·  removed here";
-            if (video && atKey(playhead)) where += L"   ·  keyframe";
+            if (video && !preview() && atKey(playhead)) where += L"   ·  keyframe";
             if (frameLoading && frame && !playing) where += L"   ·  rendering...";
             std::wstring right = !message.empty() ? message : cuts.active() ? describeCuts(cuts, duration) : L"nothing removed";
             HFONT rf = message.empty() ? fonts->normal : fonts->bold;
@@ -1294,9 +1303,8 @@ struct Editor {
         for (size_t i = 0; i < buttons.size(); i++) button(p, buttons[i], (int)i);
         p.text(modeR, p.fit(modeText(), modeR.right - modeR.left, fonts->normal), theme->mid, fonts->normal);
         p.text(hintR,
-               p.fit(L"Space plays (removed parts are skipped)  ·  I / O set In and Out at the playhead, Shift+I / Shift+O go there  ·  Left/Right a frame, Shift 1 s, "
-                     L"Ctrl a keyframe  ·  PageUp/PageDown change clip  ·  wheel zooms, Z fits  ·  S splits, click a part to remove it, right-click a cut deletes it  ·  "
-                     L"edits are kept as you go",
+               p.fit(L"Space play  ·  I / O set In / Out (Shift goes there)  ·  arrows: frame, Shift 1 s, Ctrl keyframe  ·  S split, click a part to remove it, right-click a cut to "
+                     L"delete it  ·  wheel zoom, Z fit  ·  PgUp / PgDn clip",
                      hintR.right - hintR.left, fonts->normal),
                theme->mid, fonts->normal);
         p.frame(rc, theme->mid);
@@ -1638,7 +1646,7 @@ void runCutEditor(HWND owner, std::vector<CutClip>& clips, int start, Deps& deps
     e.dpi = dpi;
     e.deps = &deps;
     e.clips = &clips;
-    e.lastLossless = clips[start].cuts.active() ? clips[start].cuts.lossless : true;
+    e.lastLossless = clips[start].cuts.lossless;  // a file with no cut yet carries the mode to start with
 
     // Layout: a fixed 16:9 picture box (every clip fits in it, so the window keeps its size from clip to clip)
     // over a compact timeline.
@@ -1747,13 +1755,13 @@ void runCutEditor(HWND owner, std::vector<CutClip>& clips, int start, Deps& deps
     e.stopPlay();
     if (e.w) e.w->finish();
     e.w.reset();
+    EnableWindow(owner, TRUE);  // before the editor goes: Windows then activates the owner, not another program
     DestroyWindow(hw);
     e.hwnd = nullptr;
     if (e.frame) DeleteObject(e.frame);
     if (e.back) DeleteObject(e.back);
     for (auto& t : e.thumbs)
         if (t.second) DeleteObject(t.second);
-    EnableWindow(owner, TRUE);
     SetForegroundWindow(owner);
 }
 

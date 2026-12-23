@@ -140,10 +140,15 @@ const wchar_t* channelsChoiceName(int want);  // "source", "mono", "stereo"
 struct CutList;
 // `cuts` (EXACT mode, see cut.h): the removed parts are dropped frame-exactly; the audio is encoded.
 Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& caps, const CutList* cuts = nullptr);
-// NVENC's efficiency options for one output stream (`idx`): full-resolution two-pass analysis, 32-frame
-// lookahead, spatial and temporal adaptive quantisation, three B-frames used as references. Only where
-// the encoder probe accepted them (EncoderCaps "<encoder>+tuned").
-std::vector<std::wstring> nvencTunedArgs(const std::wstring& idx);
+// The speed and quality of an MP4/MOV download, once its codec and encoder are set: CRF 12 extreme, 14 high,
+// 16 normal. Normal is the everyday choice, so it takes the fast preset; on a graphics encoder it also takes
+// the level that matches x264/x265 at CRF 16 (measured with VMAF), at about half the size of asking for 16.
+void downloadVideo(ConvertSpec& s, int crf, const EncoderCaps& caps);
+// NVENC's efficiency options for one output stream (`idx`): 32-frame lookahead, spatial and temporal adaptive
+// quantisation, three B-frames used as references and, with `multipass`, a full-resolution analysis pass (it
+// halves the speed; left out of the fast presets). Only where the encoder probe accepted them (EncoderCaps
+// "<encoder>+tuned").
+std::vector<std::wstring> nvencTunedArgs(const std::wstring& idx, bool multipass = true);
 // Bump when detectEncoders tests something new: a cached probe from an older build is redone.
 constexpr const char* kCapsVersion = "caps2";
 

@@ -16,6 +16,8 @@ json::Value makeDownloadSpec(const Settings& s, const std::wstring& url, const s
 std::wstring downloadStem(const std::wstring& title, const std::wstring& sectionStart, const std::wstring& sectionEnd);
 std::wstring tmpDir();
 void cleanTmp();
+// A saved link analysis (its -j line) can still be downloaded from: its format URLs expire after a few hours.
+bool infoIsFresh(const std::wstring& infoFile);
 
 // FFmpeg -progress parser: returns true when the line updated `outSec` or `speed`.
 bool parseFfProgress(const std::string& line, double& outSec, double& speed, bool& end);

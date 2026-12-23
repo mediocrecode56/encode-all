@@ -9,6 +9,7 @@
 
 #include "../app/appupdate.h"
 #include "../app/settings.h"
+#include "../app/shellmenu.h"
 #include "../core/util.h"
 #include "../version.h"
 #include "window.h"
@@ -50,36 +51,42 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         if (a == L"--startup-check") {  // the start-up guard alone, without a window (update test)
             return AppUpdater::startupGuard(false) ? 3 : 0;
         }
+        if (a == L"--remove-explorer-menu") return setExplorerMenu(false, exePath()) ? 0 : 1;  // the uninstaller
         if (a == L"--relaunched") {
             relaunched = true;
             continue;
         }
+        // Another window may take it, with its own current folder.
+        if (wchar_t full[32768]; a.size() < 32768 && (fileExists(a) || dirExists(a)) && GetFullPathNameW(a.c_str(), 32768, full, nullptr)) a = full;
         args.push_back(a);
     }
     LocalFree(argv);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    // One window: a second launch hands its files/links to the first one.
+    // One window: a second launch hands its files/links to the first one. Explorer starts one process per
+    // selected file, so the first may not have its window yet, or an old one may still be closing: keep
+    // looking for a while, for a window to hand over to or for the turn to be the first.
     HANDLE mutex = nullptr;
-    for (int attempt = 0; attempt < (relaunched ? 40 : 1); attempt++) {
+    for (int attempt = 0; attempt < 200; attempt++) {
         mutex = CreateMutexW(nullptr, TRUE, L"Local\\EncodeAll.SingleInstance");
         if (GetLastError() != ERROR_ALREADY_EXISTS) break;
-        CloseHandle(mutex);
+        if (mutex) CloseHandle(mutex);
         mutex = nullptr;
-        if (relaunched) Sleep(250);  // the old process is closing
-    }
-    if (!mutex) {
-        HWND other = FindWindowW(L"EncodeAllMain", nullptr);
+        HWND other = relaunched ? nullptr : FindWindowW(L"EncodeAllMain", nullptr);  // after an update the old window is closing
         if (other) {
             std::wstring joined;
             for (auto& a : args) joined += a + L'\n';
             COPYDATASTRUCT cd{0xEA01, (DWORD)(joined.size() * sizeof(wchar_t)), (void*)joined.c_str()};
-            SendMessageW(other, WM_COPYDATA, 0, (LPARAM)&cd);
-            if (IsIconic(other)) ShowWindow(other, SW_RESTORE);
-            SetForegroundWindow(other);
+            DWORD_PTR taken = 0;
+            if (SendMessageTimeoutW(other, WM_COPYDATA, 0, (LPARAM)&cd, SMTO_ABORTIFHUNG, 10000, &taken) && taken) {
+                if (IsIconic(other)) ShowWindow(other, SW_RESTORE);
+                SetForegroundWindow(GetLastActivePopup(other));  // a dialog of its own (the cut editor) stays in front
+                return 0;
+            }
         }
-        return 0;
+        Sleep(100);
     }
+    if (!mutex) return 0;
     if (AppUpdater::startupGuard()) return 0;
     OleInitialize(nullptr);  // COM for the file dialogs, OLE for drag and drop
     ui::MainWindow win;

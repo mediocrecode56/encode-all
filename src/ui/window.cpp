@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "../app/runners.h"
+#include "../app/shellmenu.h"
 #include "../dl/analyze.h"
 #include "../core/process.h"
 #include "../core/util.h"
@@ -27,18 +28,6 @@ namespace ea::ui {
 namespace {
 
 const wchar_t* kClass = L"EncodeAllMain";
-
-// What a dropped folder contributes: media files only (a single file is always taken and probed).
-bool mediaExtension(const std::wstring& path) {
-    static const wchar_t* ext[] = {L".mp4", L".m4v", L".mov", L".mkv", L".webm", L".avi", L".wmv", L".asf", L".flv", L".ts", L".m2ts", L".mts", L".mpg",
-                                   L".mpeg", L".vob", L".3gp", L".ogv", L".mxf", L".dv", L".y4m", L".m4a", L".mp3", L".flac", L".wav", L".aac", L".ac3",
-                                   L".eac3", L".dts", L".opus", L".ogg", L".oga", L".wma", L".aiff", L".aif", L".alac", L".ape", L".wv", L".mka", L".thd",
-                                   L".caf", L".w64", L".rf64"};
-    std::wstring e = lower(extension(path));
-    for (auto x : ext)
-        if (e == x) return true;
-    return false;
-}
 
 // OLE drop target: files go to Convert/Remux, links to Download.
 class DropTarget : public IDropTarget {
@@ -283,6 +272,7 @@ void MainWindow::onCreate() {
     detectEncodersIfNeeded();
     logLine(L"Started Encode All " EA_VERSION_W L"; restoring pending items");
     restorePending();
+    if (settings_.explorerMenu) spawn([] { setExplorerMenu(true, exePath()); });  // points it here if the app moved
     // Every start checks (one small request): an update found now is applied at once while nothing runs.
     if (settings_.autoUpdateApp) {
         updateBusy_ = true;
@@ -301,6 +291,12 @@ void MainWindow::onCreate() {
 
 // Items not started yet survive a normal restart (pending.json): links are read again, playlists keep
 // their entries and checks, files are probed again and keep their track choices.
+static void saveCuts(json::Value& v, const DlItem& it) {
+    if (!it.cuts.active()) return;
+    v.set("cuts", it.cuts.toJson());
+    v.set("cutLength", it.cutLength);
+}
+
 void MainWindow::savePending() {
     json::Value rows = json::Value::array();
     for (const auto& g : groups_) {
@@ -321,6 +317,7 @@ void MainWindow::savePending() {
                 v.set("checked", it.checked);
                 v.set("start", it.from);
                 v.set("end", it.to);
+                saveCuts(v, it);
                 entries.push(std::move(v));
             }
             o.set("entries", std::move(entries));
@@ -329,6 +326,7 @@ void MainWindow::savePending() {
         } else if (!g.items.empty()) {
             o.set("start", g.items[0].from);
             o.set("end", g.items[0].to);
+            saveCuts(o, g.items[0]);
         }
         rows.push(std::move(o));
     }
@@ -371,7 +369,7 @@ void MainWindow::restorePending() {
             g.note = o["partial"].boolean() ? L"Reading stopped when the app closed; add the link again for the rest." : o["note"].wstr();
             for (auto& v : o["entries"].a)
                 g.items.push_back({{(int)v["index"].integer(), v["id"].str(), v["url"].str(), v["title"].str(), v["thumb"].str(), v["duration"].num()},
-                                   v["checked"].boolean(), v["start"].wstr(), v["end"].wstr()});
+                                   v["checked"].boolean(), v["start"].wstr(), v["end"].wstr(), CutList::fromJson(v["cuts"]), v["cutLength"].num()});
             groups_.push_back(std::move(g));
         } else if (std::wstring url = o["url"].wstr(); !url.empty()) {
             DlGroup& g = addLink(url);
@@ -379,6 +377,8 @@ void MainWindow::restorePending() {
             g.items.resize(1);
             g.items[0].from = o["start"].wstr();
             g.items[0].to = o["end"].wstr();
+            g.items[0].cuts = CutList::fromJson(o["cuts"]);
+            g.items[0].cutLength = o["cutLength"].num();
         }
     }
 }
@@ -403,6 +403,8 @@ void MainWindow::onDestroy() {
     thumbs_.stop();
     for (auto& w : workers_)
         if (w.t.joinable()) w.t.join();
+    for (auto& p : previews_)
+        if (!p.second.path.empty()) DeleteFileW(p.second.path.c_str());
     if (updateThread_.joinable()) updateThread_.join();
     if (backDc_) DeleteDC(backDc_);
     if (backBmp_) DeleteObject(backBmp_);
@@ -975,6 +977,7 @@ void MainWindow::refreshQueue() {
     lastRefresh_ = GetTickCount64();
     queuePosted_ = false;  // before the copy: a change made after it posts again
     refreshTasks();
+    clearFinishedPlaylists();
     relayout();
     applyUpdateIfIdle();
 }
@@ -999,6 +1002,8 @@ bool MainWindow::editFocused() const {
 // saved on the way out).
 void MainWindow::applyUpdateIfIdle() {
     if (updateApplying_ || !updater_.state().staged || queue_.busy() || deps_.maintaining()) return;
+    // Never under an open dialog (the cut editor holds work not in the list yet), nor with files on their way in.
+    if (!IsWindowEnabled(hwnd_) || !openNext_.empty()) return;
     updateApplying_ = true;
     logLine(L"restarting into the downloaded update");
     if (AppUpdater::relaunch()) DestroyWindow(hwnd_);
@@ -1048,14 +1053,11 @@ bool MainWindow::preTranslate(MSG& m) {
         return true;
     }
     if (overlay_ != Overlay::None) return false;
-    if (ctrl && k == 'K' && tab_ == 1) {  // the cut editor, from the selected file (or the first one)
+    if (ctrl && k == 'K' && tab_ != 2) {  // the cut editor, from the selected row (or the first one)
         RowId first;
-        for (auto& r : collectRows(1))
-            if (r.type == ListRow::Pending && conv_[r.idx].info.ok && conv_[r.idx].info.duration > 0) {
-                if (first.empty() || r.id == sel_[1]) first = r.id;
-                if (r.id == sel_[1]) break;
-            }
-        if (!first.empty()) cutFile(first);
+        for (auto& r : collectRows(tab_))
+            if (cuttable(r) && (first.empty() || r.id == sel_[tab_])) first = r.id;
+        if (!first.empty()) cutRow(first);
         return true;
     }
     // The list: arrows select, Space starts, pauses or resumes, Delete removes (or cancels a running task).
@@ -1284,6 +1286,10 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
             } else if (w == T_SAVE) {
                 KillTimer(hwnd_, T_SAVE);
                 saveSettingsNow();
+            } else if (w == T_OPEN) {
+                KillTimer(hwnd_, T_OPEN);
+                openArgs(std::exchange(openNext_, {}));
+                applyUpdateIfIdle();
             }
             return 0;
         case WM_APP_QUEUE: {
@@ -1305,13 +1311,17 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
         case WM_APP_CAPS: plans_[1].clear(); detectEncodersIfNeeded(); relayout(); return 0;
         case WM_APP_EDITMENU: editMenu((HWND)w, l); return 0;
         case WM_APP_PASTE: return pasteLinks() ? 1 : 0;
+        case WM_APP_OPEN: cutRow(std::exchange(cutNext_, {})); return 0;
         case WM_COPYDATA: {
             auto cd = (COPYDATASTRUCT*)l;
+            if (updateApplying_) return FALSE;  // closing: the sender finds the new window
             if (cd->dwData == 0xEA01 && cd->lpData) {
                 std::wstring s((const wchar_t*)cd->lpData, cd->cbData / sizeof(wchar_t));
                 std::vector<std::wstring> args;
                 for (auto& part : splitLines(replaceAll(s, std::wstring(1, L'\0'), L"\n"))) args.push_back(part);
-                openArgs(args);
+                // Explorer's menu starts one process per selected file: gather them, then list them in one step.
+                openNext_.insert(openNext_.end(), args.begin(), args.end());
+                SetTimer(hwnd_, T_OPEN, 200, nullptr);
             }
             return TRUE;
         }
@@ -1420,6 +1430,7 @@ void MainWindow::removeRow(const ListRow& r) {
         } else {
             removeGroup(g->key);
         }
+        dropPreviews();
     }
     if (sel_[tab_] == r.id) sel_[tab_] = RowId{};
     relayout(true);
@@ -1541,9 +1552,9 @@ std::wstring MainWindow::pickFolder(const std::wstring& initial) {
 }
 
 void MainWindow::pickFiles(int tab) {
-    auto files = openFiles(L"Media files", L"*.mp4;*.mkv;*.mov;*.avi;*.webm;*.m4v;*.mts;*.m2ts;*.ts;*.mxf;*.wmv;*.flv;*.mpg;*.mpeg;*.vob;*.3gp;*.ogv;"
-                                           L"*.mp3;*.m4a;*.aac;*.flac;*.wav;*.opus;*.ogg;*.wma;*.aiff;*.aif;*.ac3;*.eac3;*.dts;*.mka;*.alac;*.ape;*.wv",
-                           true);
+    std::wstring spec;
+    for (auto e : mediaExtensions()) spec += (spec.empty() ? L"*" : L";*") + std::wstring(e);
+    auto files = openFiles(L"Media files", spec.c_str(), true);
     if (!files.empty()) addFiles(files, tab);
 }
 
@@ -1690,7 +1701,7 @@ DlGroup& MainWindow::addLink(const std::wstring& url) {
     return groups_.back();
 }
 
-void MainWindow::readLink(uint64_t key, const std::wstring& url, const std::shared_ptr<std::atomic<bool>>& cancel) {
+void MainWindow::readLink(uint64_t key, const std::wstring& url, const CancelFlag& cancel) {
     auto stopped = [&] { return stop_ || *cancel; };
     WorkResult r;
     r.type = WorkResult::Link;
@@ -1752,11 +1763,42 @@ void MainWindow::applyResults() {
         rs.swap(results_);
     }
     if (rs.empty()) return;  // an earlier message already took these
+    bool light = true;  // only progress came in
     for (auto& r : rs) {
         if (r.slot) {
             r.slot->active--;
             pump(*r.slot);
         }
+        if (r.type == WorkResult::Progress || r.type == WorkResult::Preview) {
+            auto p = previews_.find(r.url);
+            if (p == previews_.end() || p->second.cancel != r.cancel) {  // stopped, or its link is gone
+                if (!r.path.empty()) DeleteFileW(r.path.c_str());
+                continue;
+            }
+            CutPreview& v = p->second;
+            if (r.type == WorkResult::Progress) {
+                v.percent = r.percent;
+                continue;
+            }
+            v.state = r.error.empty() ? CutPreview::Ready : CutPreview::Failed;
+            v.error = r.error;
+            v.path = r.path;
+            v.info = std::move(r.media);
+            DlGroup* g = group(cutNext_.key);
+            DlItem* it = g ? g->item(cutNext_.sub) : nullptr;
+            if (!it || g->itemUrl(*it) != r.url) continue;
+            if (v.state == CutPreview::Failed) {
+                cutNext_ = {};
+                flash(L"Cannot open this video in the cut editor: " + v.error, 8000);
+            } else if (tab_ == 0 && overlay_ == Overlay::None && IsWindowEnabled(hwnd_) && !IsIconic(hwnd_)) {
+                PostMessageW(hwnd_, WM_APP_OPEN, 0, 0);  // after this layout
+            } else {
+                cutNext_ = {};
+                flash(L"Ready to cut: " + (it->e.title.empty() ? g->title : widen(it->e.title)), 8000);
+            }
+            continue;
+        }
+        light = false;
         if (r.type == WorkResult::File) {
             for (int tab : {1, 2})
                 if (FileRow* f = file(tab, r.key)) {
@@ -1778,7 +1820,7 @@ void MainWindow::applyResults() {
             }
             // New entries follow the checks: checked while every entry so far is.
             bool on = g->checkedCount() == (int)g->items.size();
-            for (auto& e : r.entries) g->items.push_back({std::move(e), on, L"", L""});
+            for (auto& e : r.entries) g->items.push_back({std::move(e), on, L"", L"", {}, 0});
             if (GetFocus() != edits_[E_RANGE]) syncRange(g->key);  // never under the caret of a range being typed
         } else if (g->loading) {  // the end of a playlist whose entries are in: whatever went wrong later is a note
             g->loading = false;
@@ -1795,7 +1837,7 @@ void MainWindow::applyResults() {
             g->items.resize(1);
         }
     }
-    relayout(true);
+    relayout(!light);
 }
 
 // ---------- starting ----------
@@ -1808,7 +1850,8 @@ bool MainWindow::confirmPlaylist(const DlGroup& g) {
         if (it.checked && shown++ < 3) sample += L"\n" + widen(it.e.title).substr(0, 90);
     auto what = count < (int)g.items.size() ? L"Playlist selection: " : g.loading ? L"Every entry read so far: " : L"Entire playlist: ";
     std::wstring more = g.loading ? L"\nThe playlist is still being read; later entries stay in the list." : L"";
-    return runConfirm(hwnd_, L"Download playlist?", what + std::to_wstring(count) + L" videos\n" + g.title.substr(0, 90) + L"\n" + sample + more,
+    if (settingsCopy().autoClear && count < (int)g.items.size()) more += L"\nThe unchecked entries leave the list (auto-clear).";
+    return runConfirm(hwnd_, L"Download playlist?", what + std::to_wstring(count) + (count == 1 ? L" video\n" : L" videos\n") + g.title.substr(0, 90) + L"\n" + sample + more,
                       L"download", L"cancel", theme_, fonts_, dpi_);
 }
 
@@ -1819,7 +1862,8 @@ void MainWindow::takeItems(uint64_t key, size_t count, int only, const Settings&
     for (size_t i = 0; i < g->items.size(); i++) {
         DlItem& it = g->items[i];
         if (only >= 0 ? it.e.index != only : i >= count || !it.checked) {
-            rest.push_back(std::move(it));
+            // Auto-clear: starting a playlist takes the entries left unchecked out of the list too.
+            if (only >= 0 || i >= count || !s.autoClear) rest.push_back(std::move(it));
             continue;
         }
         json::Value spec = makeDownloadSpec(s, g->playlist ? widen(it.e.url) : g->url, g->infoFile, it.from, it.to);
@@ -1827,11 +1871,45 @@ void MainWindow::takeItems(uint64_t key, size_t count, int only, const Settings&
         spec.set("order", (long long)g->order);
         if (g->playlist) spec.set("orderSub", it.e.index);
         spec.set("thumb", g->playlist ? it.e.thumb : g->info.thumb);
+        if (it.cuts.active()) spec.set("cuts", it.cuts.toJson());
         out.push_back({TaskKind::Download, g->playlist ? widen(it.e.title) : g->title, std::move(spec)});
     }
     g->items = std::move(rest);
     if (g->items.empty() && !g->loading) removeGroup(key);
-    else syncRange(key);  // a playlist keeps its unchecked entries
+    else syncRange(key);
+    dropPreviews();
+}
+
+// Auto-clear: once nothing of a playlist waits, runs or is paused, its finished videos leave the list (the
+// files and the history stay). Failed ones stay to be tried again.
+void MainWindow::clearFinishedPlaylists() {
+    if (!settingsCopy().autoClear) return;
+    struct Ended {
+        std::vector<uint64_t> ids;
+        int done = 0;
+    };
+    std::map<int64_t, Ended> ended;
+    std::set<int64_t> open;
+    for (auto& g : groups_)
+        if (g.playlist) open.insert(g.order);  // entries not started yet
+    for (auto& t : tasks_) {
+        if (t.kind != TaskKind::Download || t.sub <= 0) continue;
+        if (t.state == TaskState::Done || t.state == TaskState::Canceled) {
+            ended[t.order].ids.push_back(t.id);
+            ended[t.order].done += t.state == TaskState::Done;
+        } else if (t.state != TaskState::Failed) open.insert(t.order);
+    }
+    std::vector<uint64_t> ids;
+    int done = 0;
+    for (auto& [order, e] : ended) {
+        if (open.count(order) || !e.done) continue;  // one that was only canceled stays
+        ids.insert(ids.end(), e.ids.begin(), e.ids.end());
+        done += e.done;
+    }
+    if (ids.empty()) return;
+    queue_.clearFinished(ids);
+    refreshTasks();
+    flash(L"Playlist finished: " + std::to_wstring(done) + (done == 1 ? L" video" : L" videos") + L" cleared from the list (see History)", 8000);
 }
 
 const Plan& MainWindow::plan(int tab, const FileRow& f) {
@@ -1843,7 +1921,7 @@ const Plan& MainWindow::plan(int tab, const FileRow& f) {
             it->second = planLosslessCut(f.info, f.cuts);  // every stream copied: the Convert options do not apply
         } else {
             ConvertSpec spec = view_.convert;
-            spec.accel = view_.encoder;
+            spec.accel = view_.convertEncoder();
             std::lock_guard<std::mutex> lk(capsMu_);
             it->second = planConvert(f.info, spec, caps_, f.cuts.active() ? &f.cuts : nullptr);
         }
@@ -1888,39 +1966,207 @@ void MainWindow::previewFile(const RowId& id) {
     runPreview(hwnd_, title, v.width, v.height, render, theme_, fonts_, dpi_);
 }
 
-// The cut editor, opened on one Convert file: it steps through every file that can be cut, in list order,
-// and their cuts (and so their plans) change as the user goes.
-void MainWindow::cutFile(const RowId& id) {
-    if (tab_ != 1) return;
+std::wstring DlGroup::itemUrl(const DlItem& it) const { return playlist ? widen(it.e.url) : url; }
+
+bool MainWindow::cuttable(const ListRow& r) {
+    if (r.type != ListRow::Pending || tab_ == 2) return false;
+    if (tab_ == 0) return groups_[r.idx].ready();
+    const FileRow& f = conv_[r.idx];
+    return !f.busy && f.info.ok && f.info.duration > 0;
+}
+
+void MainWindow::setCuts(int tab, const RowId& id, const CutList& cuts, double length) {
+    if (tab == 1) {
+        if (FileRow* f = file(1, id.key)) f->cuts = cuts;
+        plans_[1].erase(id.key);
+    } else if (DlGroup* g = group(id.key)) {
+        if (DlItem* it = g->item(id.sub)) {
+            it->cuts = cuts;
+            it->cutLength = length;
+            if (cuts.active()) it->from.clear(), it->to.clear();  // the cut replaces a segment
+        }
+        select(0, sel_[0]);  // the segment boxes
+    }
+}
+
+// Opened on one row, the editor steps through every row that can be cut, in list order, and their cuts (and
+// so their plans) change as the user goes. On Download those are the links whose small copy is here.
+void MainWindow::cutRow(const RowId& id) {
+    if (id.empty() || tab_ == 2) return;
     if (!deps_.ready(Dep::FFmpeg)) {
         flash(L"FFmpeg is still being installed", 3000);
         return;
     }
+    const Settings s = settingsCopy();
+    const int tab = tab_;  // files from Explorer can change it while the editor is open
     std::vector<CutClip> clips;
     int start = -1;
-    for (auto& r : collectRows(1)) {
-        if (r.type != ListRow::Pending) continue;
-        const FileRow& f = conv_[r.idx];
-        if (f.busy || !f.info.ok || f.info.duration <= 0) continue;
-        if (f.key == id.key) start = (int)clips.size();
-        clips.push_back({f.key, f.path, f.info, f.cuts});
+    for (auto& r : collectRows(tab_)) {
+        if (!cuttable(r)) continue;
+        CutClip c;
+        c.key = r.id.key;
+        c.sub = r.id.sub;
+        if (tab_ == 1) {
+            const FileRow& f = conv_[r.idx];
+            c.path = f.path;
+            c.info = f.info;
+            c.cuts = f.cuts;
+        } else {
+            const DlGroup& g = groups_[r.idx];
+            const DlItem& it = g.items[std::max(r.entry, 0)];
+            auto p = previews_.find(g.itemUrl(it));
+            if (p == previews_.end() || p->second.state != CutPreview::Ready || !fileExists(p->second.path)) {
+                if (r.id == id) return cutPreview(id);
+                continue;
+            }
+            c.path = p->second.path;
+            c.info = p->second.info;
+            c.cuts = it.cuts;
+            // An output that encodes the video anyway starts on EXACT: a frame-exact cut costs nothing more there.
+            if (!c.cuts.active()) c.cuts.lossless = !g.playlist && !picked(g).needsConvert;
+            c.title = g.playlist ? widen(it.e.title) : g.title;
+            c.preview = true;
+            c.modes = !dlOutIsAudio(s.dlOut) && s.dlOut != DlOut::Original ? CutClip::Both : s.dlOut == DlOut::Original || s.dlOut == DlOut::AudioOriginal ? CutClip::LosslessOnly : CutClip::ExactOnly;
+        }
+        if (r.id == id) start = (int)clips.size();
+        clips.push_back(std::move(c));
     }
     if (start < 0) return;
-    std::vector<CutList> before;
-    for (auto& c : clips) before.push_back(c.cuts);
+    std::vector<std::string> before;
+    for (auto& c : clips) before.push_back(json::dump(c.cuts.toJson()));
     runCutEditor(hwnd_, clips, start, deps_, theme_, fonts_, dpi_);
-    // The list may have changed while the editor was open: find each row again.
+    // The list may have changed while the editor was open: each row is looked up again.
     bool any = false;
     for (size_t i = 0; i < clips.size(); i++) {
-        if (json::dump(clips[i].cuts.toJson()) == json::dump(before[i].toJson())) continue;
-        if (FileRow* f = file(1, clips[i].key)) {
-            f->cuts = clips[i].cuts;
-            plans_[1].erase(f->key);
-            any = true;
-        }
+        if (json::dump(clips[i].cuts.toJson()) == before[i]) continue;
+        setCuts(tab, RowId{0, clips[i].key, clips[i].sub}, clips[i].cuts, clips[i].info.duration);
+        any = true;
     }
     if (any) savePending();
     relayout();
+    PostMessageW(hwnd_, WM_APP_UPDATE, 0, 0);  // an update that came in meanwhile waited for the editor
+}
+
+void MainWindow::cutPreview(const RowId& id) {
+    DlGroup* g = group(id.key);
+    DlItem* it = g ? g->item(id.sub) : nullptr;
+    if (!it) return;
+    const std::wstring url = g->itemUrl(*it);
+    auto [p, fresh] = previews_.try_emplace(url);
+    if (!fresh && p->second.state == CutPreview::Loading) {  // a second click stops it
+        *p->second.cancel = true;
+        previews_.erase(p);
+        cutNext_ = {};
+        return relayout();
+    }
+    p->second = CutPreview();
+    cutNext_ = id;
+    enqueue(previewLane_, [this, url, info = g->playlist ? std::wstring() : g->infoFile, duration = g->playlist ? it->e.duration : g->info.duration,
+                           cancel = p->second.cancel] { readPreview(url, info, duration, cancel); });
+    relayout();
+}
+
+void MainWindow::readPreview(const std::wstring& url, const std::wstring& infoFile, double duration, const CancelFlag& cancel) {
+    auto stopped = [&] { return stop_ || *cancel; };
+    WorkResult r;
+    r.type = WorkResult::Preview;
+    r.url = url;
+    r.cancel = cancel;
+    r.slot = &previewLane_;
+    for (Dep d : {Dep::YtDlp, Dep::Deno, Dep::FFmpeg}) {
+        if (stopped()) return post(std::move(r));
+        if (deps_.waitReady(d, stop_)) continue;
+        if (stop_) return;
+        r.error = std::wstring(depName(d)) + L" is not installed: " + deps_.view(d).error;
+        return post(std::move(r));
+    }
+    for (Dep d : {Dep::YtDlp, Dep::Deno, Dep::FFmpeg}) deps_.acquire(d);
+    const Settings s = settingsCopy();
+    static std::atomic<int> number{0};
+    DlOptions o;
+    o.url = url;
+    if (infoIsFresh(infoFile)) o.infoJsonPath = infoFile;
+    o.outDir = tmpDir();
+    o.outStem = L"cut-" + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(++number);
+    o.pathFile = joinPath(o.outDir, o.outStem + L".txt");
+    o.ffmpegDir = deps_.ffmpegDir();
+    o.deno = deps_.deno();
+    o.cookiesBrowser = s.cookiesBrowser;
+    o.cookiesFile = s.cookiesFile;
+    o.fragments = s.fragments;
+    ProcOpts po;
+    po.env = {{L"PYTHONIOENCODING", L"utf-8"}, {L"PYTHONUTF8", L"1"}};
+    po.pathPrepend = {deps_.ffmpegDir(), dirName(deps_.deno())};
+    std::mutex mu;
+    std::string errors, first;  // the first format is the picture, nearly all of the bytes
+    ULONGLONG told = 0;
+    Process p;
+    bool ok = p.start(deps_.ytdlp(), buildPreviewArgs(o, duration), po, [&](const std::string& line, bool) {
+        DlProgress d;
+        std::lock_guard<std::mutex> lk(mu);
+        if (!parseProgressLine(line, d)) {
+            if (errors.size() < 65536) errors += line + "\n";
+            return;
+        }
+        if (!d.isDownload || d.total <= 0) return;
+        if (first.empty()) first = d.formatId;
+        if (d.formatId != first || GetTickCount64() - told < 250) return;
+        told = GetTickCount64();
+        WorkResult w;
+        w.type = WorkResult::Progress;
+        w.url = url;
+        w.cancel = cancel;
+        w.percent = (int)std::clamp(d.done * 100 / d.total, 0.0, 100.0);
+        post(std::move(w));
+    }, &r.error);
+    if (ok) {
+        while (!p.waitFor(100))
+            if (stopped()) p.kill();
+        int code = p.wait();
+        std::string text;
+        std::wstring hint;
+        if (!stopped() && code != 0) {
+            std::lock_guard<std::mutex> lk(mu);
+            classifyError(errors, r.error, hint);
+            if (r.error.empty()) r.error = L"yt-dlp could not download it";
+        } else if (!stopped() && readFile(o.pathFile, text)) {
+            for (auto& l : split(text, '\n'))
+                if (!trim(l).empty()) r.path = widen(trim(l));
+            if (!probeFile(deps_.ffprobe(), r.path, r.media, &stop_)) r.error = r.media.error;
+            else if (r.media.duration <= 0) r.error = L"its length is unknown";
+        } else if (!stopped()) {
+            r.error = L"yt-dlp left no file";
+        }
+    }
+    for (Dep d : {Dep::FFmpeg, Dep::Deno, Dep::YtDlp}) deps_.release(d);
+    if (stopped() || !r.error.empty()) {  // whatever it left
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW(joinPath(o.outDir, o.outStem + L".*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do DeleteFileW(joinPath(o.outDir, fd.cFileName).c_str());
+            while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        r.path.clear();
+    }
+    DeleteFileW(o.pathFile.c_str());
+    if (!stop_) post(std::move(r));
+}
+
+void MainWindow::dropPreviews() {
+    if (previews_.empty()) return;
+    std::set<std::wstring> listed;
+    for (auto& g : groups_)
+        for (auto& it : g.items) listed.insert(g.itemUrl(it));
+    for (auto p = previews_.begin(); p != previews_.end();) {
+        if (listed.count(p->first)) {
+            ++p;
+            continue;
+        }
+        *p->second.cancel = true;
+        if (!p->second.path.empty()) DeleteFileW(p->second.path.c_str());
+        p = previews_.erase(p);
+    }
 }
 
 bool MainWindow::fileReady(int tab, const FileRow& f) { return !f.busy && f.info.ok && plan(tab, f).ok; }
@@ -2021,6 +2267,7 @@ void MainWindow::clearList(int tab) {
         for (auto& g : groups_) *g.cancel = true;
         groups_.clear();
         picks_.clear();
+        dropPreviews();
     } else {
         files(tab).clear();
         plans_[tab].clear();

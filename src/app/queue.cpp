@@ -318,12 +318,19 @@ void Queue::remove(uint64_t id) {
     });
 }
 
+// A task that ended a moment ago may still wait for the scheduler to join its thread: it goes then.
+bool Queue::clearOne(Task& t) {
+    if (t.state != TaskState::Done && t.state != TaskState::Canceled) return false;
+    if (t.th.joinable()) t.removeWanted = true;
+    return !t.th.joinable();
+}
+
 void Queue::clearFinished(TaskKind kind) {
-    change([&] {
-        tasks_.remove_if([kind](const std::unique_ptr<Task>& t) {
-            return t->kind == kind && !t->th.joinable() && (t->state == TaskState::Done || t->state == TaskState::Canceled);
-        });
-    });
+    change([&] { tasks_.remove_if([&](const std::unique_ptr<Task>& t) { return t->kind == kind && clearOne(*t); }); });
+}
+
+void Queue::clearFinished(const std::vector<uint64_t>& ids) {
+    change([&] { tasks_.remove_if([&](const std::unique_ptr<Task>& t) { return std::find(ids.begin(), ids.end(), t->id) != ids.end() && clearOne(*t); }); });
 }
 
 void Queue::pauseAll(TaskKind kind) {

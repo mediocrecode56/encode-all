@@ -137,8 +137,10 @@ void Thumbs::worker() {
         {
             std::lock_guard<std::mutex> lk(mu_);
             pending_.erase(url);
-            if (w != w_ || h != h_) {
+            if (w != w_ || h != h_) {  // the window moved to another scale meanwhile: load it again at the new size
                 if (b) DeleteObject(b);
+                pending_[url] = true;
+                todo_.push_front(url);
                 continue;
             }
             cache_[url] = b;  // a failed load is cached as nullptr: no retry storm

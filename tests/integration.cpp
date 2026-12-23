@@ -797,7 +797,7 @@ static void runMatrix(Queue& q) {
     printf("[matrix: fastest encoder]\n");
     {
         // Auto takes the graphics encoder when there is one: sizes and codecs must hold there too.
-        gSettings.encoder = Accel::Auto;
+        gSettings.convertCpu = false;
         auto any = [](const char* vc, int w, int h, std::vector<std::string> ac) {
             Want x = vw(L".mp4", vc, w, h, 0, "", std::move(ac));
             x.anyClass = true;
@@ -813,7 +813,7 @@ static void runMatrix(Queue& q) {
         s.rate = RateMode::Bitrate;
         s.mbps = 3;
         convertCase(q, "fastest: interlaced -> H.264 3 Mb/s, deinterlaced", inter, s, any("h264", 720, 576, {"ac3"}));
-        gSettings.encoder = Accel::Software;
+        gSettings.convertCpu = true;
     }
 
     printf("[matrix: remux]\n");
@@ -948,7 +948,7 @@ int wmain(int argc, wchar_t** argv) {
     Queue q;
     gSettings.maxEncodes = 2;
     gSettings.maxRemux = 2;
-    gSettings.encoder = Accel::Software;  // deterministic encodes; the hardware loop and live downloads switch it
+    gSettings.convertCpu = true;  // deterministic encodes; the hardware loop switches it
     gSettings.dlDir = joinPath(gWork, L"dl");
     q.setRunner(TaskKind::Download, runDownload);
     q.setRunner(TaskKind::Convert, runConvert);
@@ -1005,13 +1005,14 @@ int wmain(int argc, wchar_t** argv) {
             if (!caps.has(hw)) continue;
             cs = ConvertSpec();
             cs.vcodec = VCodec::H265;
-            gSettings.encoder = std::string(hw) == "hevc_nvenc" ? Accel::NVENC : std::string(hw) == "hevc_qsv" ? Accel::QSV : Accel::AMF;
+            gSettings.convertCpu = false;
+            gSettings.gpu = std::string(hw) == "hevc_nvenc" ? Accel::NVENC : std::string(hw) == "hevc_qsv" ? Accel::QSV : Accel::AMF;
             std::string what = std::string("A -> H.265 with ") + hw;
             CHECK(runTask(q, TaskKind::Convert, convertSpec(a, cs), t) && logHas(q, t.id, L"(" + widen(hw) + L")"), what.c_str());
             cs.pixFmt = "yuv444p10le";  // deeper than the source: only the output's own format is checked
             CHECK(runTask(q, TaskKind::Convert, convertSpec(a, cs), t), (what + ", 10-bit 4:4:4 asked").c_str());
         }
-        gSettings.encoder = Accel::Auto;
+        gSettings.gpu = Accel::Auto;
         cs = ConvertSpec();
         cs.vcodec = VCodec::H264;
         {
@@ -1019,7 +1020,7 @@ int wmain(int argc, wchar_t** argv) {
             std::string what = "A -> H.264 with the encoder setting on auto uses the fastest encoder (" + fastest + ")";
             CHECK(runTask(q, TaskKind::Convert, convertSpec(a, cs), t) && logHas(q, t.id, L"(" + widen(fastest) + L")"), what.c_str());
         }
-        gSettings.encoder = Accel::Software;
+        gSettings.convertCpu = true;
 
         printf("[audio]\n");
         ConvertSpec au;
@@ -1095,7 +1096,6 @@ int wmain(int argc, wchar_t** argv) {
 
     if (want(L"net")) {
         printf("[download]\n");
-        gSettings.encoder = Accel::Auto;  // downloads convert with the default: the fastest encoder here
         std::wstring url = L"https://www.youtube.com/watch?v=jNQXAC9IVRw";  // "Me at the zoo", 19 s
         auto spec = makeDownloadSpec(gSettings, url, L"", L"", L"");
         CHECK(runTask(q, TaskKind::Download, spec, t, 900), "YouTube video -> MP4 download finished");
@@ -1160,7 +1160,7 @@ int wmain(int argc, wchar_t** argv) {
         CHECK(runTask(q, TaskKind::Download, makeDownloadSpec(gSettings, url, L"", L"", L""), t, 600), "MOV lossless download finished");
         CHECK(extension(t.output) == L".mov" && t.cls == QualityClass::Copy, "H.264/AAC source goes into MOV bit-for-bit");
         CHECK(hashOnly(streamHash(t.output, L"0:v:0")) == hashOnly(streamHash(got, L"0:v:0")), "MOV video packets identical to the MP4 download");
-        // A VP9/AV1 source (Big Buck Bunny, CC-BY, Blender Foundation): MP4 converts to H.264 CRF 16 + AAC.
+        // A VP9/AV1 source (Big Buck Bunny, CC-BY, Blender Foundation): MP4 converts to H.264 + AAC.
         gSettings.dlOut = DlOut::MP4;
         std::wstring bbb = L"https://www.youtube.com/watch?v=aqz-KE-bpKQ";
         CHECK(runTask(q, TaskKind::Download, makeDownloadSpec(gSettings, bbb, L"", L"0:20", L"0:24"), t, 1200), "4K VP9/AV1 segment -> MP4 finished");
@@ -1169,12 +1169,59 @@ int wmain(int argc, wchar_t** argv) {
         CHECK(m.video() && m.video()->codec == "h264" && m.audio() && m.audio()->codec == "aac" && extension(t.output) == L".mp4", "MP4 output is H.264 + AAC");
         CHECK(m.video() && m.video()->height >= 1080, "resolution kept (no downscale)");
         CHECK(t.cls == QualityClass::Lossy, "re-encode labelled LOSSY");
+        // CPU only on Download is its own switch: Convert's (on here) did not send the encode above to the CPU.
+        CHECK(!isHwEncoder(pickEncoder(VCodec::H264, Accel::Auto, RateMode::Quality, caps)) || (logHas(q, t.id, L"graphics card") && !logHas(q, t.id, L"libx26")), "Convert's CPU only does not reach downloads");
         CHECK(!fileExists(joinPath(dirName(t.output), stem(t.output) + L".src.webm")) && !fileExists(joinPath(dirName(t.output), stem(t.output) + L".src.mkv")),
               "intermediate .src download removed");
         CHECK(runTask(q, TaskKind::Download, makeDownloadSpec(gSettings, url, L"", L"0:05", L"0:12"), t, 600), "segment 0:05-0:12 download finished");
         probeFile(gDeps.ffprobe(), t.output, m);
         printf("    segment duration %.2f s\n", m.duration);
         CHECK(m.duration > 5 && m.duration < 11, "segment length roughly 7 s (cut at keyframes, no re-encode)");
+        // Cuts from the cut editor: the whole video is downloaded, then cut.
+        {
+            auto cutTask = [&](DlOut out, bool lossless, std::vector<Range> keep) {
+                gSettings.dlOut = out;
+                json::Value v = makeDownloadSpec(gSettings, url, L"", L"", L"");
+                v.set("cuts", CutList::fromKeep(keep, 19, lossless).toJson());
+                bool ok = runTask(q, TaskKind::Download, v, t, 900);
+                m = MediaInfo();
+                probeFile(gDeps.ffprobe(), t.output, m);
+                printf("    %s\n    %s, %.3f s\n", narrow(t.output).c_str(), narrow(t.result).c_str(), m.duration);
+                return ok && stem(t.output).find(L" (cut)") != std::wstring::npos;
+            };
+            CHECK(cutTask(DlOut::MP4, true, {{5, 12}}) && t.cls == QualityClass::Copy && m.video() && m.audio(), "cut download, lossless: nothing re-encoded");
+            CHECK(m.duration > 2 && m.duration < 15, "cut download, lossless: about the kept part");
+            CHECK(cutTask(DlOut::MP4, false, {{2, 4}, {10, 13}}) && t.cls == QualityClass::Lossy && fabs(m.duration - 5) < 0.2, "cut download, exact: two parts, 5 s");
+            CHECK(cutTask(DlOut::Original, false, {{5, 12}}) && t.cls == QualityClass::Copy, "cut download, Original is always lossless");
+            CHECK(cutTask(DlOut::AudioMP3, true, {{3, 7}}) && fabs(m.duration - 4) < 0.15 && !m.video(), "cut download, MP3 is cut to the sample");
+            gSettings.dlHevc = true;
+            CHECK(cutTask(DlOut::MP4, true, {{5, 12}}) && t.cls == QualityClass::Lossy && m.video() && m.video()->codec == "hevc" && m.duration > 2 && m.duration < 15,
+                  "cut download, lossless cut then the H.265 encode");
+            gSettings.dlHevc = false;
+            gSettings.dlOut = DlOut::MP4;
+            bool left = false;
+            for (auto pat : {L"*.src*", L"*.cut.*", L"*.tmp*"}) {
+                WIN32_FIND_DATAW fd;
+                HANDLE h = FindFirstFileW(joinPath(gSettings.dlDir, pat).c_str(), &fd);
+                if (h == INVALID_HANDLE_VALUE) continue;
+                printf("    left over: %s\n", narrow(fd.cFileName).c_str());
+                left = true;
+                FindClose(h);
+            }
+            CHECK(!left, "cut downloads leave no working files");
+            // The small copy the editor plays.
+            DlOptions po;
+            po.url = url;
+            po.outDir = gWork;
+            po.outStem = L"preview";
+            po.pathFile = joinPath(gWork, L"preview.txt");
+            po.ffmpegDir = gDeps.ffmpegDir();
+            po.deno = gDeps.deno();
+            Capture c = runCapture(gDeps.ytdlp(), buildPreviewArgs(po, 7000), {}, 300000);
+            std::string where;
+            readFile(po.pathFile, where);
+            CHECK(c.code == 0 && probeFile(gDeps.ffprobe(), widen(trim(where)), m) && m.video() && m.video()->height <= 360 && m.duration > 18, "the cut editor's small copy");
+        }
         std::vector<YtEntry> plEntries;
         int batches = 0;
         AnalyzeResult pr = analyzeLink(gDeps.ytdlp(), buildInfoArgs(L"https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI", true, gDeps.deno(), nullptr), {},
@@ -1203,7 +1250,7 @@ int wmain(int argc, wchar_t** argv) {
 
     if (want(L"basic")) {
         printf("[restart]\n");
-        gSettings.encoder = Accel::Software;  // slow enough to stop mid-encode
+        gSettings.convertCpu = true;  // slow enough to stop mid-encode
         {
             std::wstring big = joinPath(gWork, L"big.mkv");
             ConvertSpec slow;

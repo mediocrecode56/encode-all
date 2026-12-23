@@ -11,29 +11,35 @@ ENCODE ALL                                                                      
 VIDEO       [MP4|MOV|Original]  [H.264|H.265]  QUALITY [extreme|high|normal]
 AUDIO ONLY  [MP3 320|WAV|Original]
 SOUND       CHANNELS [source (5.1) v]
-LINKS  1 ready (~812 MiB)  .  1 running   [clear all]  [pause all]  [download all 1 (v)]
-[thumb]  A video title                                  ~812 MiB    (v) (open) (folder) (x)
-         03:12  .  2160p60 AV1 + Opus 5.1 -> MP4 H.264 CRF 16 + AAC
+LINKS  [x] auto-clear playlists   1 ready (~812 MiB)  .  1 running   [clear all]  [pause all]  [download all 1 (v)]
+[thumb]  A video title                          ~812 MiB    (cut) (v) (open) (folder) (x)
+         03:12  .  2160p60 AV1 + Opus 5.1 -> MP4 H.264 + AAC
 [thumb]  Another title                          48%  12 MB/s  00:41  (||) (open) (folder) (x)
          downloading  ________________
 ```
 
 ## Download
-- Videos, playlists (entries appear as they are read, up to 10,000; thumbnails, durations, checkboxes, ranges like `1-5,8`, start one entry or all checked, even while the rest is still loading) and segments (start/end per item).
+- Videos, playlists (entries appear as they are read, up to 10,000; thumbnails, durations, checkboxes, ranges like `1-5,8`, start one entry or all checked, even while the rest is still loading).
+- **auto-clear playlists** (on by default): starting a playlist takes its unchecked entries out of the list, and once all of it is downloaded its videos leave too. Failed ones stay to be retried; files and History are never touched.
 - The best source streams are always chosen and fetched bit-for-bit: highest resolution, then frame rate, then HDR, then codec (prefer H.264/AAC sources at equal quality if you like).
 - **VIDEO**
-  - **MP4**: then H.264 or H.265 + AAC 320 kb/s. QUALITY extreme / high / normal = CRF 12 / 14 / 16, preset slow, on the fastest encoder here (see Convert). Streams already in that codec (and AAC audio) are copied untouched.
+  - **MP4**: then H.264 or H.265 + AAC 320 kb/s. QUALITY: **normal** (CRF 16 or the matching level of the graphics card, fast preset) is hard to tell from the source and encodes quickly; **high** and **extreme** (CRF 14 / 12, slow preset) take several times longer for the last bit. Encoded on the graphics card unless this section's **CPU only** is on (much slower, smaller files). Streams already in that codec (and AAC audio) are copied untouched.
   - **MOV**: the same video choices, with exact audio (copied, or PCM when MOV cannot hold it). Good for editing.
   - **Original**: the best quality exactly as it comes (VP9, AV1, Opus...), bit-for-bit.
 - **AUDIO ONLY** (no video is downloaded): **MP3 320** (labelled lossy; MP3 cannot be bit-exact), **WAV** (exact decode), **Original** (the audio stream bit-for-bit).
 - **SOUND**: CHANNELS shows what the link carries (mono, stereo, 5.1) and keeps it (**source**), or makes the audio **stereo** or **mono** for MP4, MOV, MP3 and WAV. Original outputs stay as they come.
-- Segments are cut at keyframes with stream copy, so they can start a little early rather than being re-encoded.
+- **Cut**: the scissors on a link or a playlist entry (or `Ctrl+K`) fetch a small copy of the video and open the same cut editor as Convert (see below). The full-quality video is then downloaded and cut:
+  - **LOSSLESS** moves each cut to the nearest keyframe of the download (up to a few seconds away) and re-encodes nothing by itself. Original and its audio always cut this way.
+  - **EXACT** cuts on the frame you picked and encodes the video. MP3 and WAV are always cut to the sample.
+  - Other links whose small copy is already here are a page away in the editor. The small copies are deleted when their link goes or the app closes.
+- Or type times (from/to in a link's details) to download only that part, quicker for a long video. It is cut at keyframes with stream copy, so it can start a little early rather than being re-encoded.
 - Fast and resilient: 8 parallel fragments, retries, resumable `.part` files, automatic yt-dlp update and retry when a site changes, sign-in cookies from your browser for private or age-restricted videos.
 
 ## Convert
 - Any input FFmpeg reads. Targets: H.264, H.265 (MP4 or MOV), DNxHR LB, SQ, HQ, HQX, 444 (MOV), copy video, FLAC, MP3, WAV.
-- Encoder: automatically the fastest that works on your PC: NVENC, then Quick Sync, then AMF (each tested with a real encode), then software x264/x265. **CPU only** (on the Convert options, the same as Settings > Encoding) always uses x264/x265: slower, but the smallest file for a given quality. Lossless stays on x264/x265.
-- Quality per bit: an average or maximum bitrate with x264/x265 is encoded in two passes, so the bits go to the scenes that need them and the size lands on target. NVENC uses full-resolution multipass, 32-frame lookahead, spatial and temporal adaptive quantisation and B-frame references where the GPU accepts them (tested at startup). H.265 from an 8-bit source encodes at 10-bit (Main 10): smaller at the same quality and no banding. No sharpening or other filters are ever added.
+- Encoder: automatically the fastest that works on your PC: NVENC, then Quick Sync, then AMF (each tested with a real encode), then software x264/x265. **CPU only** always uses x264/x265: slower, but the smallest file for a given quality. Convert and Download each have their own switch (Remux never encodes video); Settings > Encoding only picks which graphics encoder is used while it is off. Lossless stays on x264/x265.
+- Quality per bit: an average or maximum bitrate with x264/x265 is encoded in two passes, so the bits go to the scenes that need them and the size lands on target. NVENC uses full-resolution multipass (except at the fast speeds, where it halves the speed), 32-frame lookahead, spatial and temporal adaptive quantisation and B-frame references where the GPU accepts them (tested at startup). H.265 from an 8-bit source encodes at 10-bit (Main 10): smaller at the same quality and no banding. No sharpening or other filters are ever added.
+- **From Explorer**: select one or more media files, right-click and choose "Convert with Encode All" (on Windows 11 under "Show more options"); they open here. Settings > Windows turns the entry off; uninstalling removes it. `.ts` files have no entry (they are usually TypeScript): drop them in instead. Portable copies add it only when asked.
 - Separate CRF and Mbps controls: quality or lossless, average bitrate target, or maximum video bitrate cap. The footer estimates the pending outputs. MP4 and MOV always use Faststart.
 - Choose a portrait, landscape, source-aspect or custom canvas. Fit keeps the whole image, Fill crops to cover, Stretch changes proportions, and Centered crops or pads without zoom. Preview renders a random frame with the selected filters; it does not simulate compression or HDR playback.
 - AAC, exact PCM or copied audio. MP4 never carries PCM (most players refuse it or play it slow and low): audio MP4 cannot copy becomes AAC, and PCM needs a MOV target. AAC is written at 48 or 44.1 kHz (players decode AAC up to 48 kHz), resampled with the SoX resampler; rounding to 16-bit is dithered. WAV, FLAC and MP3 hold one track; use a video target or Remux for multi-track input.
@@ -83,7 +89,7 @@ existing files are never overwritten.
 ## Keys
 `Ctrl+1/2/3` sections, `Enter` add the typed links, `Ctrl+Enter` download / convert / remux all, `Ctrl+O` add files, `Ctrl+V` paste links,
 `Ctrl+L` log, `Ctrl+,` settings, `Up/Down/Home/End` select a row, `Enter` (or double click) start, retry or play the selected row,
-`Space` start/pause/resume, `F5` retry, `Del` remove (cancel when running), `Esc` close panel.
+`Space` start/pause/resume, `Ctrl+K` cut, `F5` retry, `Del` remove (cancel when running), `Esc` close panel.
 
 ## Build
 Windows with MinGW-w64 GCC 13+, CMake and Ninja: `.\build.ps1 -Test`. `.\build.ps1 -Release` also needs Inno Setup 6.

@@ -47,6 +47,9 @@ Name: "{autodesktop}\Encode All"; Filename: "{app}\EncodeAll.exe"; Tasks: deskto
 [Run]
 Filename: "{app}\EncodeAll.exe"; Description: "Start Encode All"; Flags: nowait postinstall skipifsilent
 
+[UninstallRun]
+Filename: "{app}\EncodeAll.exe"; Parameters: "--remove-explorer-menu"; Flags: runhidden; RunOnceId: "ExplorerMenu"
+
 [UninstallDelete]
 Type: files; Name: "{app}\EncodeAll.exe.old"
 Type: files; Name: "{app}\EncodeAll.exe.bad"

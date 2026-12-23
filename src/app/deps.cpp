@@ -248,7 +248,7 @@ bool Deps::smoke(Dep d, const std::wstring& dir, std::wstring& version, std::wst
     Capture c;
     switch (d) {
         case Dep::YtDlp:
-            c = runCapture(exe, {L"--ignore-config", L"--version"}, {}, 15000, &stop_);
+            c = runCapture(exe, {L"--ignore-config", L"--version"}, {}, 60000, &stop_);
             if (c.code == 0) version = firstLine(c.out);
             break;
         case Dep::FFmpeg: {
@@ -272,7 +272,7 @@ bool Deps::smoke(Dep d, const std::wstring& dir, std::wstring& version, std::wst
             break;
         }
         case Dep::Deno:
-            c = runCapture(exe, {L"eval", L"if (3 * 7 !== 21) Deno.exit(1); console.log(Deno.version.deno)"}, {}, 15000, &stop_);
+            c = runCapture(exe, {L"eval", L"if (3 * 7 !== 21) Deno.exit(1); console.log(Deno.version.deno)"}, {}, 60000, &stop_);
             if (c.code == 0) {
                 version = firstLine(c.out);
             }
@@ -699,13 +699,13 @@ void Deps::repair(bool rebuild, const std::vector<std::wstring>& errors, const S
             }
         }
     }
-    if (settings.encoder != Accel::Auto && settings.encoder != Accel::Software && ready(Dep::FFmpeg) && !stop_) {
+    if (settings.gpu != Accel::Auto && ready(Dep::FFmpeg) && !stop_) {
         acquire(Dep::FFmpeg);
         EncoderCaps caps = detectEncoders(ffmpeg(), &stop_);
         release(Dep::FFmpeg);
-        const char* suffix = settings.encoder == Accel::NVENC ? "nvenc" : settings.encoder == Accel::QSV ? "qsv" : "amf";
+        const char* suffix = settings.gpu == Accel::NVENC ? "nvenc" : settings.gpu == Accel::QSV ? "qsv" : "amf";
         if (!caps.has(std::string("h264_") + suffix) && !caps.has(std::string("hevc_") + suffix))
-            report.push_back(L"The pinned hardware encoder failed. Choose Automatic or Software in Settings, or update your graphics driver.");
+            report.push_back(L"The chosen graphics encoder failed. Choose Automatic in Settings, or update your graphics driver.");
     }
     for (const auto& line : errors) {
         const std::wstring t = lower(line);
@@ -718,7 +718,7 @@ void Deps::repair(bool rebuild, const std::vector<std::wstring>& errors, const S
         else if (has(L"timed out") || has(L"certificate") || has(L"network"))
             advice = L"Network: check connectivity and proxy/certificate settings before retrying.";
         else if (has(L"nvenc") || has(L"qsv") || has(L"amf"))
-            advice = L"Convert: if the graphics encoder keeps failing, update its driver or choose Software under Encoding.";
+            advice = L"Convert: if the graphics encoder keeps failing, update its driver or turn on CPU only in that section.";
         else if (has(L"channel layout") || has(L"cannot be copied") || has(L"not supported in container"))
             advice = L"Convert/Remux: inspect the failing track in the plan; try MOV with original audio or exact PCM.";
         else if (has(L"extract") || has(L"signature") || has(L"javascript"))

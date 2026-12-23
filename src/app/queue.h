@@ -119,6 +119,7 @@ public:
     void remove(uint64_t id);  // a running one is canceled first
     // Every task of a kind, in one step however long the list is.
     void clearFinished(TaskKind kind);
+    void clearFinished(const std::vector<uint64_t>& ids);  // those of them that are finished or canceled
     void pauseAll(TaskKind kind);
     void resumeAll(TaskKind kind);
     int retryFailed(TaskKind kind);  // how many
@@ -151,6 +152,7 @@ private:
     void resumeOne(Task& t);
     bool retryOne(Task& t);
     bool removeOne(Task& t);  // true: it can be erased now
+    bool clearOne(Task& t);  // drops a finished or canceled task
 
     Deps* deps_ = nullptr;
     std::function<Settings()> settings_;
