@@ -60,11 +60,15 @@ bool Process::start(const std::wstring& exe, const std::vector<std::wstring>& ar
     onLine_ = std::move(onLine);
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
     HANDLE outR, outW, errR, errW;
-    if (!CreatePipe(&outR, &outW, &sa, 1 << 16)) return false;
+    auto noPipes = [&] {
+        if (err) *err = L"Could not start " + fileName(exe) + L": Windows gave no pipes for its output";
+        return false;
+    };
+    if (!CreatePipe(&outR, &outW, &sa, 1 << 16)) return noPipes();
     if (!CreatePipe(&errR, &errW, &sa, 1 << 16)) {
         CloseHandle(outR);
         CloseHandle(outW);
-        return false;
+        return noPipes();
     }
     SetHandleInformation(outR, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(errR, HANDLE_FLAG_INHERIT, 0);

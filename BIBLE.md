@@ -11,7 +11,8 @@ Native Windows downloader, converter and remuxer around yt-dlp, FFmpeg and FFpro
 - Performance: no timers while idle, repaint only changed rectangles, FFmpeg at below-normal priority, all work off the UI thread. Runners read specs only through `RunCtx::spec()`/`specSet()`.
 - UI: monochrome, no colours, no animation. Sizes are `S()` design units (`kUiScale`); fonts and icons are sized separately, never shrunk with the scale. Text widths are measured (`tw`). Every menu, dropdown and confirmation is the app's own (`src/ui/menu.cpp`), never native menus or `MessageBox`; only file pickers stay native. `relayout()` never nests (`building_`). Row actions look up their row by `RowId` (`withRow`). The playlist RANGE speaks playlist numbers (`YtEntry::index`).
 - Links are read streamed (`analyzeLink`: `-j --flat-playlist --lazy-playlist`, entries posted in batches, capped at `kPlaylistMax`), never as one `-J` document: a big playlist must show entries at once and never block the UI or the analysis slots.
-- Tests never share the app's data (`setDataDir(build\test-data)`); never put a `portable` file in `build\`.
+- Tests never share the app's data: `setDataDir(build\test-data...)` is the first line of each test `main` (the default folder is the owner's real one); never put a `portable` file in `build\`.
+- UI items are found by key (`group`, `file`, `DlGroup::item`), again after anything modal; plans and format choices come from the caches (`plan`, `picked`), erased when the item changes. Links and files are read through a `Lane`, not a thread each.
 - Updates never touch running tasks: tool swaps wait for idle, app updates are checked at every start and applied (restart in place) once nothing runs, waits or is paused. The project-root `EncodeAll.exe` is always the latest build (`build.ps1` renames a running one aside and checks the copied version). Tool swaps are atomic with leases.
 
 ## Dependencies (downloaded at first run, never bundled)
@@ -21,7 +22,7 @@ Native Windows downloader, converter and remuxer around yt-dlp, FFmpeg and FFpro
 
 ## Build and test
 - `.\build.ps1` (WinLibs, CMake, Ninja from TOOLS; static) builds `build\EncodeAll.exe` and the tests and copies the exe to the root (always the latest; close it if running and rebuild). `-Release` stages `build\stage` and `dist\`.
-- `build\unit_tests.exe` on every change (<1 s). `build\integration_tests.exe [--no-net]` (~5 min with network): real media, the matrix, live downloads. Odd-size fixtures use `testsrc`, not `testsrc2`.
+- `build\unit_tests.exe` on every change (<1 s). `build\integration_tests.exe [--no-net]` (~5 min with network): real media, the matrix, live downloads; faster as four processes at once, `--part basic|cut|matrix|net`. Odd-size fixtures use `testsrc`, not `testsrc2`.
 - `tests\update-test.ps1`: fake 9.9.9 update served locally; pipe GUI-exe calls to `Out-Null`.
 - GUI checks in WinTest: `launch encodeall` (fixture `build\stage`; guest has network and NVENC/QSV). Open dropdowns are separate `EncodeAllMenu` windows: screenshot with `--window`. Open a file with `exec` of the guest's `EncodeAll.exe <file>`.
 

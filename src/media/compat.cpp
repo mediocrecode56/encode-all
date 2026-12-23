@@ -103,7 +103,7 @@ Fit fitStream(Container c, const StreamInfo& s) {
             if (s.isAudio()) return k == "mp3" ? Fit::Copy : Fit::Convert;
             return Fit::No;
         case Container::FLAC:
-            if (s.isAudio()) return k == "flac" ? Fit::Copy : (s.lossyAudio() ? Fit::Convert : Fit::Convert);
+            if (s.isAudio()) return k == "flac" ? Fit::Copy : Fit::Convert;
             return Fit::No;
         case Container::WAV:
             if (s.isAudio()) return pcm ? Fit::Copy : Fit::Convert;
@@ -123,14 +123,12 @@ std::string normalizeYtCodec(const std::string& raw) {
     if (startsWith(c, "av01") || c == "av1") return "av1";
     if (startsWith(c, "vp09") || startsWith(c, "vp9")) return "vp9";
     if (startsWith(c, "vp8")) return "vp8";
-    if (startsWith(c, "mp4a") || c == "aac") return "aac";
-    if (c == "opus") return "opus";
-    if (c == "vorbis") return "vorbis";
-    if (c == "mp3" || c == "mp4a.40.34" || c == "mp4a.6b") return "mp3";
-    if (startsWith(c, "ac-3") || c == "ac3") return "ac3";
-    if (startsWith(c, "ec-3") || c == "eac3") return "eac3";
-    if (c == "flac" || c == "alac") return c;
-    return c;
+    // MPEG-4 object types that are not AAC come before the "mp4a" family.
+    if (c == "mp3" || c == "mp4a.40.34" || c == "mp4a.69" || c == "mp4a.6b") return "mp3";
+    if (startsWith(c, "ac-3") || c == "mp4a.a5") return "ac3";
+    if (startsWith(c, "ec-3") || c == "mp4a.a6") return "eac3";
+    if (startsWith(c, "mp4a")) return "aac";
+    return c;  // "opus", "vorbis", "flac", "alac", ... already are FFmpeg's names
 }
 
 bool ytCodecFitsMp4(const std::string& vcodec, const std::string& acodec) {

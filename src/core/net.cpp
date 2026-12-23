@@ -207,9 +207,6 @@ std::string findHash(const std::string& listing, const std::string& name) {
         if (slash != std::string::npos) rest = rest.substr(slash + 1);
         if (rest == name) return h;
     }
-    // A bare hash file (deno's .sha256sum may hold only the hash or "hash  file").
-    std::string t = trim(listing);
-    if (t.size() >= 64 && name.empty()) return lower(t.substr(0, 64));
     return {};
 }
 

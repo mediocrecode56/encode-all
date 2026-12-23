@@ -1,8 +1,10 @@
 // Fast logic tests (no processes, no network). Run: build\unit_tests.exe
 #include <windows.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <string>
 
 #include "../src/app/appupdate.h"
@@ -71,7 +73,12 @@ static void testUtil() {
     CHECK(parseTime(L"90", t) && t == 90);
     CHECK(!parseTime(L"1:2:3:4", t));
     CHECK(!parseTime(L"abc", t));
+    CHECK(!parseTime(L".", t) && !parseTime(L"1:.", t) && !parseTime(L"1:", t));  // a field without a digit
+    CHECK(parseTime(L".5", t) && t == 0.5);
+    CHECK(parseTime(L"1:.5", t) && t == 60.5);
     std::vector<int> r;
+    CHECK(parseRanges(L"1 - 3", 10, r) && r.size() == 3 && r.back() == 3);
+    CHECK(parseRanges(L"8-;2", 10, r) && r.size() == 4);
     CHECK(parseRanges(L"1-3,5, 8-", 10, r) && r.size() == 7 && r[0] == 1 && r[3] == 5 && r.back() == 10);
     CHECK(parseRanges(L"12", 5, r) == false);
     CHECK(quoteArg(L"a b") == L"\"a b\"");
@@ -124,6 +131,36 @@ static void testProbe() {
     CHECK(describeStream(*v).find(L"HDR10") != std::wstring::npos);
 }
 
+static void testPixFmts() {
+    struct {
+        const char* name;
+        int depth;
+        const char* chroma;
+        bool rgb, alpha;
+    } t[] = {
+        {"yuv420p", 8, "420", false, false},       {"yuvj422p", 8, "422", false, false},     {"yuv410p", 8, "410", false, false},
+        {"yuv440p10le", 10, "440", false, false},  {"yuv411p", 8, "411", false, false},      {"yuv422p10le", 10, "422", false, false},
+        {"yuv444p16be", 16, "444", false, false},  {"yuva444p10le", 10, "444", false, true}, {"yuva420p", 8, "420", false, true},
+        {"yuva444p12le", 12, "444", false, true},  {"nv12", 8, "420", false, false},         {"nv16", 8, "422", false, false},
+        {"nv24", 8, "444", false, false},          {"nv20le", 10, "422", false, false},      {"p010le", 10, "420", false, false},
+        {"p012le", 12, "420", false, false},       {"p016le", 16, "420", false, false},      {"p210le", 10, "422", false, false},
+        {"p416le", 16, "444", false, false},       {"y210le", 10, "422", false, false},      {"y212le", 12, "422", false, false},
+        {"v210", 10, "422", false, false},         {"yuyv422", 8, "422", false, false},      {"uyvy422", 8, "422", false, false},
+        {"xv30le", 10, "444", false, false},       {"xv36le", 12, "444", false, false},      {"gray", 8, "400", false, false},
+        {"gray10le", 10, "400", false, false},     {"gray16be", 16, "400", false, false},    {"ya8", 8, "400", false, true},
+        {"ya16le", 16, "400", false, true},        {"gbrp", 8, "444", true, false},          {"gbrp10le", 10, "444", true, false},
+        {"gbrap12le", 12, "444", true, true},      {"gbrpf32le", 32, "444", true, false},    {"rgb24", 8, "444", true, false},
+        {"rgba", 8, "444", true, true},            {"bgr0", 8, "444", true, false},          {"argb", 8, "444", true, true},
+        {"rgb48le", 16, "444", true, false},       {"rgba64be", 16, "444", true, true},      {"x2rgb10le", 10, "444", true, false},
+        {"pal8", 8, "444", true, false},           {"", 0, "", false, false},
+    };
+    for (auto& f : t) {
+        bool ok = pixFmtDepth(f.name) == f.depth && pixFmtChroma(f.name) == f.chroma && pixFmtRgb(f.name) == f.rgb && pixFmtAlpha(f.name) == f.alpha;
+        if (!ok) printf("  %s: depth %d, chroma %s\n", f.name, pixFmtDepth(f.name), pixFmtChroma(f.name).c_str());
+        CHECK(ok);
+    }
+}
+
 static void testCompat() {
     StreamInfo s;
     s.type = "audio";
@@ -153,6 +190,9 @@ static void testCompat() {
     CHECK(ytCodecFitsMp4("avc1.640028", "mp4a.40.2"));
     CHECK(!ytCodecFitsMp4("vp9", "vorbis"));
     CHECK(normalizeYtCodec("vp09.02.51.10.01.09.16.09.00") == "vp9");
+    CHECK(normalizeYtCodec("mp4a.40.2") == "aac" && normalizeYtCodec("mp4a.40.5") == "aac" && normalizeYtCodec("mp4a.40.34") == "mp3");
+    CHECK(normalizeYtCodec("mp4a.6B") == "mp3" && normalizeYtCodec("mp4a.a5") == "ac3" && normalizeYtCodec("mp4a.a6") == "eac3");
+    CHECK(normalizeYtCodec("ec-3") == "eac3" && normalizeYtCodec("ac-3") == "ac3" && normalizeYtCodec("opus") == "opus");
     MediaInfo m;
     parseProbeJson(kProbe, m);
     ContainerAdvice a = adviseContainer(Container::MP4, m);
@@ -279,6 +319,11 @@ static void testYtArgs() {
     CHECK(!hasArg(a, L"--recode-video"));
     CHECK(!hasArg(a, L"--audio-format"));
     CHECK(!hasArg(a, L"--postprocessor-args"));
+    // A percent sign in the title or folder is text, not a yt-dlp field.
+    o.outDir = L"C:\\100%";
+    o.outStem = L"50% off %(id)s";
+    a = buildDownloadArgs(o);
+    CHECK(anyContains(a, L"50%% off %%(id)s."));
     o.audioExtract = true;
     o.sel.audioId.clear();
     a = buildDownloadArgs(o);
@@ -428,14 +473,14 @@ static void testPlans() {
     RemuxSpec r;
     r.container = Container::MKV;
     p = planRemux(m, r);
-    CHECK(p.ok && p.cls == QualityClass::Copy && p.outStreams == 6);
+    CHECK(p.ok && p.cls == QualityClass::Copy && p.expect.size() == 6);
     r.container = Container::MOV;
     p = planRemux(m, r);
     CHECK(p.ok && p.cls == QualityClass::Lossless && hasPair(p.args, L"-c:1", L"pcm_s24le"));  // TrueHD -> PCM is exact
     r.container = Container::MP4;
     p = planRemux(m, r);
     CHECK(p.ok && p.cls == QualityClass::Lossy && hasPair(p.args, L"-c:1", L"aac"));  // MP4 holds no PCM: AAC, labelled
-    CHECK(p.outStreams == 4);
+    CHECK(p.expect.size() == 4);
     {
         bool pcmOffered = false;
         for (TrackAction t : allowedActions(Container::MP4, m.streams[1])) pcmOffered = pcmOffered || t == TrackAction::ToPCM;
@@ -463,7 +508,7 @@ static void testPlans() {
     r.aacKbps = 256;
     p = planRemux(m, r);
     CHECK(p.ok && p.cls == QualityClass::Lossy && hasPair(p.args, L"-c:1", L"aac") && hasPair(p.args, L"-c:2", L"copy"));
-    CHECK(p.expect.size() == (size_t)p.outStreams && p.expect[1].codec == "aac" && p.expect[2].codec == "aac");
+    CHECK(p.expect.size() >= 3 && p.expect[1].codec == "aac" && p.expect[2].codec == "aac");
     CHECK(anyContains(p.lines, L"AAC"));
     // A per-track choice still wins over the mode.
     r.actions[1] = TrackAction::ToPCM;
@@ -911,10 +956,10 @@ static void testEdges() {
     ConvertSpec b;
     applyPreset(b, Preset::Balanced);
     p = planConvert(full, b, caps);
-    CHECK(p.expect.size() == (size_t)p.outStreams);
+    CHECK(p.ok && p.expect.size() == (size_t)std::count(p.args.begin(), p.args.end(), L"-map"));
     RemuxSpec r;
     p = planRemux(full, r);
-    CHECK(p.expect.size() == (size_t)p.outStreams);
+    CHECK(p.ok && p.expect.size() == (size_t)std::count(p.args.begin(), p.args.end(), L"-map"));
     // The verifier: right streams pass, a wrong codec or size fails.
     MediaInfo out = fakeMedia(320, 240, "yuv420p", 0, "aac", 2, 48000);
     std::vector<OutExpect> ex(2);
@@ -961,6 +1006,156 @@ static void testEdges() {
     CHECK(b2.find(L"H.264 240p25") == 0 && b2.find(L"00:10") != std::wstring::npos);
 }
 
+// Conversions that change the pixels or samples in ways the format names hide.
+static void testLosses() {
+    EncoderCaps caps;
+    ConvertSpec s;
+    s.vcodec = VCodec::H264;
+    s.rate = RateMode::Lossless;
+    s.acodec = ACodec::Copy;
+    s.container = Container::MKV;
+    Plan p = planConvert(fakeMedia(1920, 1080, "yuv420p", 0, "aac", 2, 48000), s, caps);
+    CHECK(p.ok && p.cls == QualityClass::Lossless);
+    // An alpha channel, RGB pixels and full chroma are all gone after the encode: LOSSY, and said.
+    p = planConvert(fakeMedia(1920, 1080, "yuva444p10le", 0, "aac", 2, 48000), s, caps);
+    CHECK(p.ok && p.cls == QualityClass::Lossy && anyContains(p.warnings, L"alpha"));
+    p = planConvert(fakeMedia(1920, 1080, "gbrp", 0, "aac", 2, 48000), s, caps);
+    CHECK(p.ok && p.cls == QualityClass::Lossy && anyContains(p.warnings, L"RGB"));
+    // NVENC takes deep 4:4:4 as 16-bit frames and writes 10-bit: that is what the output is checked against.
+    EncoderCaps nv;
+    nv.works["hevc_nvenc"] = true;
+    ConvertSpec h;
+    h.accel = Accel::NVENC;
+    h.vcodec = VCodec::H265;
+    p = planConvert(fakeMedia(1920, 1080, "yuv444p10le", 0, "aac", 2, 48000), h, nv);
+    CHECK(p.ok && hasPair(p.args, L"-c:0", L"hevc_nvenc") && p.expect[0].depth == 10 && p.expect[0].chroma == "444" && !anyContains(p.warnings, L"Bit depth"));
+    p = planConvert(fakeMedia(1920, 1080, "yuv444p12le", 0, "aac", 2, 48000), h, nv);
+    CHECK(p.ok && p.expect[0].depth == 10 && anyContains(p.warnings, L"from 12 to 10"));
+    // A new rate and 16-bit dither: resampled first, dithered last, never one without the other.
+    ConvertSpec w;
+    w.audio = AudioTarget::WAV;
+    w.bitDepth = 16;
+    w.sampleRate = 44100;
+    p = planConvert(fakeMedia(1920, 1080, "yuv420p", 0, "pcm_s24le", 2, 96000, "s32"), w, caps);
+    bool ordered = false;
+    for (auto& a : p.args) {
+        size_t rate = a.find(L"44100"), dither = a.find(L"dither_method");
+        ordered = ordered || (rate != a.npos && dither != a.npos && a.find(L"aresample=") < dither && rate < dither);
+    }
+    CHECK(p.ok && ordered && p.cls == QualityClass::Lossy && p.expect[0].sampleRate == 44100);
+    // Filters and loudness are not something Remux does.
+    MediaInfo m = fakeMedia(1920, 1080, "yuv420p", 0, "aac", 2, 48000);
+    ConvertSpec same;
+    same.container = Container::MP4;
+    same.vcodec = VCodec::H264;
+    same.acodec = ACodec::AAC;
+    CHECK(adviseConvert(m, same).mode != Advice::Convert);
+    same.rotate = 1;
+    CHECK(adviseConvert(m, same).mode == Advice::Convert);
+    same.rotate = 0;
+    same.loudness = 1;
+    CHECK(adviseConvert(m, same).mode == Advice::Convert);
+    // No duration: the size is the best guess.
+    m.duration = 0;
+    m.size = 5000000;
+    CHECK(planRemux(m, RemuxSpec()).estBytes == 5000000);
+}
+
+static void testQueue() {
+    makeDirs(dataDir());
+    DeleteFileW(joinPath(dataDir(), L"queue.json").c_str());
+    Deps deps;
+    Settings s;
+    s.maxDownloads = 2;
+    s.maxEncodes = 0;  // conversions stay waiting
+    std::atomic<int> runs{0};
+    auto task = [](TaskKind k, const wchar_t* title, const char* mode = "ok") {
+        json::Value spec = json::Value::object();
+        spec.set("mode", mode);
+        return NewTask{k, title, spec};
+    };
+    auto setUp = [&](Queue& q) {
+        q.setRunner(TaskKind::Download, [&](RunCtx& c) {
+            runs++;
+            RunResult r;
+            std::string mode = c.spec()["mode"].str();
+            if (mode == "hold")
+                while (!c.canceled()) Sleep(5);
+            r.ok = mode == "ok";
+            if (mode == "fail") r.error = L"no";
+            return r;
+        });
+        q.init(&deps, [&] { return s; }, [] { return EncoderCaps(); }, nullptr);
+    };
+    auto count = [](Queue& q, TaskState st) {
+        int n = 0;
+        for (auto& t : q.snapshot()) n += t.state == st;
+        return n;
+    };
+    auto until = [](const std::function<bool()>& f) {
+        for (int i = 0; i < 400; i++) {
+            if (f()) return true;
+            Sleep(5);
+        }
+        return false;
+    };
+    {
+        Queue q;
+        setUp(q);
+        CHECK(q.add({}) == 0 && !q.busy());
+        uint64_t first = q.add({task(TaskKind::Download, L"a"), task(TaskKind::Download, L"b", "fail"), task(TaskKind::Download, L"c")});
+        CHECK(first != 0 && q.snapshot().size() == 3 && q.snapshot()[0].id == first);
+        CHECK(until([&] { return count(q, TaskState::Done) == 2 && count(q, TaskState::Failed) == 1 && q.running() == 0; }));
+        CHECK(!q.busy() && runs == 3);
+        // Only failed tasks of that kind start again.
+        CHECK(q.retryFailed(TaskKind::Convert) == 0 && q.retryFailed(TaskKind::Download) == 1);
+        CHECK(until([&] { return runs == 4 && count(q, TaskState::Failed) == 1 && q.running() == 0; }));
+        q.clearFinished(TaskKind::Download);
+        CHECK(q.snapshot().size() == 1);
+        q.removeAll(TaskKind::Download);
+        CHECK(q.snapshot().empty());
+        // Waiting and paused tasks count as busy: an app update must not come between them.
+        uint64_t w = q.add(TaskKind::Convert, L"w", json::Value::object());
+        CHECK(q.busy() && q.running() == 0);
+        q.pauseAll(TaskKind::Download);
+        CHECK(count(q, TaskState::Paused) == 0);
+        q.pauseAll(TaskKind::Convert);
+        CHECK(count(q, TaskState::Paused) == 1 && q.busy());
+        q.resumeAll(TaskKind::Convert);
+        CHECK(count(q, TaskState::Waiting) == 1);
+        q.cancel(w);
+        CHECK(count(q, TaskState::Canceled) == 1 && !q.busy());
+        q.retry(w);
+        // Two run, two wait; a running one removed leaves at once, and ends.
+        q.add({task(TaskKind::Download, L"1", "hold"), task(TaskKind::Download, L"2", "hold"), task(TaskKind::Download, L"3", "hold"),
+               task(TaskKind::Download, L"4", "hold")});
+        CHECK(until([&] { return count(q, TaskState::Running) == 2; }));
+        CHECK(q.running() == 2 && count(q, TaskState::Waiting) == 3);
+        q.remove(q.snapshot()[1].id);
+        CHECK(q.snapshot().size() == 4);
+        CHECK(until([&] { return count(q, TaskState::Running) == 2; }));  // the next one took its place
+        q.shutdown();
+    }
+    {
+        // After a restart the running ones wait again, in order; the removed one stays gone.
+        s.maxDownloads = 0;
+        Queue q;
+        setUp(q);
+        auto v = q.snapshot();
+        CHECK(v.size() == 4 && count(q, TaskState::Waiting) == 4);
+        CHECK(v.size() == 4 && v[0].title == L"w" && v[1].title == L"2" && v[3].title == L"4");
+        q.removeAll(TaskKind::Download);
+        q.removeAll(TaskKind::Convert);
+        q.shutdown();
+    }
+    {
+        Queue q;
+        setUp(q);
+        CHECK(q.snapshot().empty());
+        q.shutdown();
+    }
+}
+
 static void testMisc() {
     CHECK(findHash("abc\n" + std::string(64, 'a') + "  yt-dlp.exe\n" + std::string(64, 'b') + " *yt-dlp_x86.exe\n", "yt-dlp.exe") == std::string(64, 'a'));
     CHECK(extractHash("Algorithm : SHA256\r\nHash      : CBA84B26E0DF5AE7F74FC66B86A95B866872A86292EBD84FA1E959927EDD93BF\r\nPath : x", "") ==
@@ -994,10 +1189,6 @@ static void testMisc() {
 
 // History: entries come back newest first, and clearing forgets them all (in the tests' own data folder).
 static void testHistory() {
-    wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    setDataDir(joinPath(joinPath(dirName(exe), L"test-data"), L"unit"));
-    makeDirs(dataDir());
     CHECK(clearHistory() && loadHistory().empty());
     appendHistory({L"2026-12-09 10:00:00", L"one", L"https://a.example/1", L"C:\\x\\one.mp4"});
     appendHistory({L"2026-12-09 10:01:00", L"two", L"https://a.example/2", L"C:\\x\\two.mp4"});
@@ -1008,9 +1199,12 @@ static void testHistory() {
 
 int wmain() {
     SetConsoleOutputCP(CP_UTF8);
+    // Before any test: the default folder is the real app's (its queue, log and history).
+    setDataDir(joinPath(joinPath(dirName(exePath()), L"test-data"), L"unit"));
     testJson();
     testUtil();
     testProbe();
+    testPixFmts();
     testCompat();
     testFormats();
     testYtArgs();
@@ -1018,6 +1212,8 @@ int wmain() {
     testPlans();
     testEdges();
     testQuality();
+    testLosses();
+    testQueue();
     testCuts();
     testMisc();
     testHistory();

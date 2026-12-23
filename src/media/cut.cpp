@@ -388,16 +388,12 @@ Plan planLosslessCut(const MediaInfo& m, const CutList& c) {
         if (t.mode == CutTrack::Video && st->codec == "hevc" && f.mov) p.args.insert(p.args.end(), {L"-tag:" + I(o), L"hvc1"});
         meta(*st);
         OutExpect e;
+        e.type = st->type;
+        e.codec = st->codec;
         if (st->isAudio()) {
-            e.type = "audio";
-            e.codec = st->codec;
             e.channels = st->channels;
             e.sampleRate = st->sampleRate;
-        } else {
-            e.type = st->type;
-            e.codec = st->codec;
         }
-        if (t.mode != CutTrack::Pcm) p.copiedSourceStreams.push_back(st->index);
         p.expect.push_back(e);
         o++;
     }
@@ -412,8 +408,8 @@ Plan planLosslessCut(const MediaInfo& m, const CutList& c) {
     }
     p.args.insert(p.args.end(), {L"-c", L"copy", L"-map_metadata", I(src), L"-map_chapters", L"-1"});
     if (f.mov) p.args.insert(p.args.end(), {L"-movflags", L"+faststart"});
+    if (std::string(f.muxer) == "wav") p.args.insert(p.args.end(), {L"-rf64", L"auto"});  // past 4 GiB
     p.args.insert(p.args.end(), {L"-max_muxing_queue_size", L"4096", L"-f", W(f.muxer)});
-    p.outStreams = o;
     p.estBytes = m.duration > 0 ? (double)m.size * kept / m.duration : 0;
     p.estText = p.estBytes > 0 ? L"~" + fmtBytes(p.estBytes) : L"unknown";
     p.ok = true;

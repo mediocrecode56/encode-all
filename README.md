@@ -1,11 +1,11 @@
 # Encode All
 
-A small, fast, native Windows app (C++ and Win32, 1.5 MB, no runtime) to download, convert and
+A small, fast, native Windows app (C++ and Win32, 2.3 MB, no runtime) to download, convert and
 remux video and audio with yt-dlp, FFmpeg and FFprobe. Paste a link or drop a file; it picks the
 best source quality and tells you exactly what will happen before anything runs.
 
 ```
-ENCODE ALL v1.0.11                                                                     _  []  X
+ENCODE ALL                                                                                _  []  X
 [DOWNLOAD 2]  CONVERT   REMUX                                           (history) (log) (settings)
 [ (link)  Paste links, or type one and press Enter                                 add links ]
 VIDEO       [MP4|MOV|Original]  [H.264|H.265]  QUALITY [extreme|high|normal]

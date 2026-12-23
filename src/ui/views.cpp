@@ -22,8 +22,9 @@ namespace {
 double downloadBytes(const Selection& s, const DlGroup& g) {
     double duration = g.info.duration, start = 0, end = duration;
     if (duration <= 0) return s.outputBytes;
-    if (!g.segA.empty() && !g.segA[0].empty() && !parseTime(g.segA[0], start)) return 0;
-    if (!g.segB.empty() && !g.segB[0].empty() && !parseTime(g.segB[0], end)) return 0;
+    const DlItem& it = g.items[0];
+    if (!it.from.empty() && !parseTime(it.from, start)) return 0;
+    if (!it.to.empty() && !parseTime(it.to, end)) return 0;
     return s.outputBytes * std::clamp((std::min(end, duration) - start) / duration, 0., 1.);
 }
 
@@ -127,12 +128,12 @@ const wchar_t* classTag(QualityClass c) { return c == QualityClass::Copy ? L"COP
 // stays right after entries are started or removed.
 std::wstring rangesText(const DlGroup& g) {
     std::wstring r;
-    int n = (int)std::min(g.entries.size(), g.checked.size());
-    for (int i = 0; i < n; i++) {
-        if (!g.checked[i]) continue;
-        int j = i;
-        while (j + 1 < n && g.checked[j + 1] && g.entries[j + 1].index == g.entries[j].index + 1) j++;
-        r += (r.empty() ? L"" : L",") + std::to_wstring(g.entries[i].index) + (j > i ? L"-" + std::to_wstring(g.entries[j].index) : L"");
+    const auto& it = g.items;
+    for (size_t i = 0; i < it.size(); i++) {
+        if (!it[i].checked) continue;
+        size_t j = i;
+        while (j + 1 < it.size() && it[j + 1].checked && it[j + 1].e.index == it[j].e.index + 1) j++;
+        r += (r.empty() ? L"" : L",") + std::to_wstring(it[i].e.index) + (j > i ? L"-" + std::to_wstring(it[j].e.index) : L"");
         i = j;
     }
     return r;
@@ -141,12 +142,12 @@ std::wstring rangesText(const DlGroup& g) {
 // The range box's text back to checks; false (nothing changed) while it does not parse.
 bool applyRanges(DlGroup& g, const std::wstring& text) {
     int maxIndex = 0;
-    for (auto& e : g.entries) maxIndex = std::max(maxIndex, e.index);
+    for (auto& it : g.items) maxIndex = std::max(maxIndex, it.e.index);
     std::vector<int> idx;
     if (!g.playlist || !parseRanges(text, maxIndex, idx)) return false;
     std::vector<char> want(maxIndex + 1, 0);
     for (int i : idx) want[i] = 1;
-    for (size_t e = 0; e < g.entries.size() && e < g.checked.size(); e++) g.checked[e] = g.entries[e].index > 0 && want[g.entries[e].index];
+    for (auto& it : g.items) it.checked = want[it.e.index] != 0;
     return true;
 }
 
@@ -156,18 +157,17 @@ std::wstring MainWindow::sourceLayouts(int tab) {
         if (std::find(found.begin(), found.end(), l) == found.end()) found.push_back(l);
     };
     const RowId& sel = sel_[tab];
-    DlPrefs prefs = dlPrefs(view_);
     // The selected item first; when it says nothing (none selected, a task, still reading), every pending item.
     for (int pass = 0; pass < 2 && found.empty(); pass++) {
         auto wanted = [&](uint64_t key) { return pass == 1 || (!sel.task && sel.key == key); };
         if (tab == 0) {
             for (auto& g : groups_) {
-                if (!wanted(g.key) || g.busy || !g.error.empty() || g.playlist) continue;
-                Selection sl = selectFormats(g.info, prefs);
+                if (!wanted(g.key) || !g.ready() || g.playlist) continue;
+                const Selection& sl = picked(g);
                 if (sl.ok && sl.a.channels > 0) put(channelsLabel(sl.a.channels));
             }
         } else {
-            for (auto& f : tab == 2 ? remux_ : conv_) {
+            for (auto& f : files(tab)) {
                 if (!wanted(f.key) || !f.info.ok) continue;
                 for (auto& st : f.info.streams)
                     if (st.isAudio() && st.channels > 0) put(channelsLabel(st.channels, st.layout));
@@ -178,6 +178,22 @@ std::wstring MainWindow::sourceLayouts(int tab) {
     std::wstring r;
     for (auto& l : found) r += (r.empty() ? L"" : L", ") + l;
     return r;
+}
+
+const Selection& MainWindow::picked(const DlGroup& g) {
+    auto [it, inserted] = picks_.try_emplace(g.key);
+    if (inserted) it->second = selectFormats(g.info, dlPrefs(view_));
+    return it->second;
+}
+
+int MainWindow::saveToField(int x, int y, int maxW, std::wstring Settings::*dir) {
+    const std::wstring now = view_.*dir;
+    return choice(x, y, L"", now.empty() ? L"next to the source" : now, [this, dir, now] {
+        int r = popup({L"next to the source", L"choose folder..."}, now.empty() ? 0 : 1);
+        std::wstring d = r == 1 ? pickFolder(now) : L"";
+        if (r == 0 || !d.empty()) updateSetting([&](Settings& st) { st.*dir = d; });
+        relayout();
+    }, nullptr, maxW);
 }
 
 void MainWindow::channelsField(int& x, int& y, int left, int right, int cur, const std::wstring& sources, bool enabled, std::function<void(int)> set) {
@@ -233,7 +249,7 @@ void MainWindow::buildHeader(RECT& a) {
         Item& it = add(K_Button, RECT{rx, y + S(3), rx + w, y + rh - S(3)}, label, S_Bold | S_Click);
         it.click = [this] {
             if (queue_.running() > 0) {
-                flash(L"Finish or pause running tasks first; the update also applies on the next start.", 5000);
+                flash(L"Tasks are in progress: the update applies by itself once they end.", 5000);
                 return;
             }
             if (AppUpdater::relaunch()) DestroyWindow(hwnd_);
@@ -281,9 +297,8 @@ void MainWindow::buildHeader(RECT& a) {
 // ("convert all", "remux all") at the top right starts every item that is ready. A click on a row shows its details under it.
 
 void MainWindow::syncRange(uint64_t key) {
-    if (key != rangeKey_) return;
-    for (auto& g : groups_)
-        if (g.key == key) SetWindowTextW(edits_[E_RANGE], rangesText(g).c_str());
+    DlGroup* g = key == rangeKey_ ? group(key) : nullptr;
+    if (g) SetWindowTextW(edits_[E_RANGE], rangesText(*g).c_str());
 }
 
 std::vector<ListRow> MainWindow::collectRows(int tab) {
@@ -305,14 +320,14 @@ std::vector<ListRow> MainWindow::collectRows(int tab) {
             r.idx = gi;
             r.order = g.order;
             r.id.key = g.key;
-            if (g.playlist && !g.busy && g.error.empty()) {
+            if (g.playlist && g.ready()) {
                 r.type = ListRow::Head;
                 r.sub = r.id.sub = -1;
                 rows.push_back(r);
                 r.type = ListRow::Pending;
-                for (int e = 0; e < (int)g.entries.size(); e++) {
+                for (int e = 0; e < (int)g.items.size(); e++) {
                     r.entry = e;
-                    r.sub = r.id.sub = std::max(1, g.entries[e].index);
+                    r.sub = r.id.sub = g.items[e].e.index;
                     rows.push_back(r);
                 }
             } else {
@@ -320,7 +335,7 @@ std::vector<ListRow> MainWindow::collectRows(int tab) {
             }
         }
     } else {
-        auto& list = tab == 2 ? remux_ : conv_;
+        auto& list = files(tab);
         for (int i = 0; i < (int)list.size(); i++) {
             ListRow r;
             r.idx = i;
@@ -347,12 +362,14 @@ void MainWindow::buildSection(RECT a) {
     int rh = rowH();
     int y = a.top;
     view_ = settingsCopy();
-    if (tab_ == 1) {
-        std::string key = json::dump(view_.convert.toJson()) + ":" + std::to_string((int)view_.encoder);
-        if (key != convertPlanKey_) {
-            convertPlanKey_ = std::move(key);
-            convertPlans_.clear();
-        }
+    // Plans and format choices last until the options they were made with change.
+    std::string options = tab_ == 0   ? std::to_string((int)view_.dlOut) + ":" + std::to_string(view_.dlCrf) + ":" + std::to_string(view_.dlHevc) + ":" + std::to_string(view_.dlChannels)
+                          : tab_ == 1 ? json::dump(view_.convert.toJson()) + ":" + std::to_string((int)view_.encoder)
+                                      : json::dump(view_.remuxSpec({}).toJson());
+    if (options != plansFor_[tab_]) {
+        plansFor_[tab_] = std::move(options);
+        plans_[tab_].clear();
+        if (tab_ == 0) picks_.clear();
     }
     // The bar: links on Download, files on Convert and Remux.
     int bh = rh + S(18);
@@ -396,7 +413,6 @@ void MainWindow::buildSection(RECT a) {
     int estimated = 0, unknown = 0;
     bool approximate = false, capped = false;
     RowId previewRow;
-    DlPrefs prefs = dlPrefs(view_);
     for (auto& r : rows) {
         if (r.type == ListRow::Task) {
             switch (r.task->state) {
@@ -412,16 +428,16 @@ void MainWindow::buildSection(RECT a) {
             else if (!g.error.empty()) failed++;
             else if (!g.playlist) {
                 ready++;
-                Selection sl = selectFormats(g.info, prefs);
+                const Selection& sl = picked(g);
                 if (sl.ok) est += downloadBytes(sl, g);
-            } else if (g.checked[r.entry]) {
+            } else if (g.items[r.entry].checked) {
                 ready++;
             }
         } else if (r.type == ListRow::Pending) {
-            const FileRow& f = (tab_ == 2 ? remux_ : conv_)[r.idx];
+            const FileRow& f = files(tab_)[r.idx];
             if (f.busy) reading++;
             else if (tab_ == 1 && f.info.ok) {
-                const Plan& p = convertPlan(f);
+                const Plan& p = plan(1, f);
                 if (p.ok) {
                     ++ready;
                     if (p.estBytes > 0) {
@@ -432,7 +448,7 @@ void MainWindow::buildSection(RECT a) {
                     } else ++unknown;
                     if (p.preview.sourceIndex >= 0 && (previewRow.empty() || r.id == sel_[1])) previewRow = r.id;
                 } else ++failed;
-            } else if (fileReady(tab_, f, view_)) ready++;
+            } else if (fileReady(tab_, f)) ready++;
             else if (!f.error.empty()) failed++;
         }
     }
@@ -460,12 +476,12 @@ void MainWindow::buildSection(RECT a) {
         items_.back().tip = tip;
         rx -= S(10);
     };
-    int kind = tab_;
-    if (taskFailed) rb(L"retry failed", L"start every failed task here again", [this, kind] { retryFailed(kind); });
+    TaskKind kind = (TaskKind)tab_;
+    if (taskFailed) rb(L"retry failed", L"start every failed task here again", [this] { retryFailed(tab_); });
     if (paused) rb(L"resume all", L"resume every paused task here", [this, kind] { queue_.resumeAll(kind); });
     else if (run || wait) rb(L"pause all", L"pause every running and waiting task here", [this, kind] { queue_.pauseAll(kind); });
     if (done) rb(L"clear finished", L"remove finished and canceled tasks from the list (the files stay)", [this, kind] { queue_.clearFinished(kind); });
-    if (!rows.empty()) rb(L"clear all", L"remove everything from this list (asks first; files stay)", [this, kind] { clearList(kind); });
+    if (!rows.empty()) rb(L"clear all", L"remove everything from this list (asks first; files stay)", [this] { clearList(tab_); });
     text(x, y, sum, S_Mid, rx - x - S(12));
     y += rh + S(6);
 
@@ -498,14 +514,13 @@ void MainWindow::buildSection(RECT a) {
         bool found = false;
         uint64_t first = 0;
         for (auto& g : groups_)
-            if (g.playlist && !g.busy && g.error.empty()) {
+            if (g.playlist && g.ready()) {
                 found = found || g.key == rangeKey_;
                 if (!first) first = g.key;
             }
         if (!found && first) {
             rangeKey_ = first;
-            for (auto& g : groups_)
-                if (g.key == first) SetWindowTextW(edits_[E_RANGE], rangesText(g).c_str());
+            syncRange(first);
         }
     }
     int rowRight = a.right - S(10);  // room for the scroll mark
@@ -627,27 +642,31 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
         });
         relayout();
     };
-    // PRESET: the built-in presets and the saved ones in one dropdown; the saved preset in use has its
-    // own buttons beside it (save changes, rename, delete, at startup), and any options save as a new one.
-    int x = fieldLabel(a.left, y, L"PRESET");
-    std::vector<std::wstring> saved;
-    int savedOn = -1;
+    PresetRow row;
+    row.builtin = {L"lossless", L"max quality", L"balanced", L"compact"};
+    row.builtinOn = s.convertPreset == Preset::Custom ? -1 : (int)s.convertPreset;
     std::string now = json::dump(cs.toJson());
     for (auto& p : presets_) {
-        if (json::dump(p.spec.toJson()) == now && (savedOn < 0 || p.name == s.convertPresetName)) savedOn = (int)saved.size();
-        saved.push_back(p.name);
+        row.names.push_back(p.name);
+        row.same.push_back(json::dump(p.spec.toJson()) == now);
     }
-    std::wstring active = savedOn >= 0 ? saved[savedOn]
-                          : std::find(saved.begin(), saved.end(), s.convertPresetName) != saved.end() ? s.convertPresetName : L"";
-    bool edited = !active.empty() && savedOn < 0;
-    const std::vector<std::wstring> builtin = {L"lossless", L"max quality", L"balanced", L"compact"};
-    int builtinOn = s.convertPreset == Preset::Custom ? -1 : (int)s.convertPreset;
-    std::wstring box = savedOn >= 0 ? saved[savedOn] : edited ? active + L" (edited)" : builtinOn >= 0 ? builtin[builtinOn] : L"custom";
-    PresetRow row;
-    row.names = saved;
-    row.active = active;
-    row.edited = edited;
+    row.last = s.convertPresetName;
     row.startup = s.convertDefault;
+    row.useBuiltin = [this](int i) {
+        updateSetting([i](Settings& st) {
+            applyPreset(st.convert, (Preset)i);
+            st.convertPreset = (Preset)i;
+            st.convertPresetName.clear();
+        });
+    };
+    row.use = [this](const std::wstring& name) {
+        for (auto& p : presets_)
+            if (p.name == name) updateSetting([&](Settings& st) {
+                st.convert = p.spec;
+                st.convertPreset = Preset::Custom;
+                st.convertPresetName = name;
+            });
+    };
     row.save = [this](const std::wstring& name) {
         ConvertSpec cur = settingsCopy().convert;
         auto it = std::find_if(presets_.begin(), presets_.end(), [&](const CustomPreset& p) { return p.name == name; });
@@ -676,44 +695,7 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
         });
     };
     row.setStartup = [this](const std::wstring& name) { updateSetting([&](Settings& st) { st.convertDefault = name; }); };
-    x = choice(x, y, L"", box, [this, builtin, builtinOn, saved, savedOn, row] {
-        PresetPick pk = presetMenu(builtin, builtinOn, saved, savedOn);
-        switch (pk.act) {
-            case PresetPick::Builtin:
-                updateSetting([&](Settings& st) {
-                    applyPreset(st.convert, (Preset)pk.index);
-                    st.convertPreset = (Preset)pk.index;
-                    st.convertPresetName.clear();
-                });
-                break;
-            case PresetPick::Use: {
-                ConvertSpec sp = presets_[pk.index].spec;
-                std::wstring name = presets_[pk.index].name;
-                updateSetting([&](Settings& st) {
-                    st.convert = sp;
-                    st.convertPreset = Preset::Custom;
-                    st.convertPresetName = name;
-                });
-                break;
-            }
-            case PresetPick::Save:
-                customValue(L"my preset", anchor_, [this, row](const std::wstring& name) {
-                    if (name.empty()) return;
-                    if (std::find(row.names.begin(), row.names.end(), name) != row.names.end() &&
-                        !runConfirm(hwnd_, L"Replace the preset \u201c" + name + L"\u201d?", L"A saved preset has this name. Its options are replaced with the current ones.",
-                                    L"replace", L"cancel", theme_, fonts_, dpi_))
-                        return;
-                    row.save(name);
-                    flash(L"preset saved: " + name, 3000);
-                });
-                return;
-            default: return;
-        }
-        relayout();
-    }, nullptr, S(260));
-    presetActions(x, y, a, row);
-    if (customDone_) placeEdit(E_CUSTOM, editRects_[E_CUSTOM]);
-    y += rh;
+    presetRow(y, a, std::move(row));
     // TARGET: everything about the output in one row, the same dropdown control throughout; it wraps
     // to the control column on narrow windows. The encoder is automatic (Settings can pin one).
     EncoderCaps caps;
@@ -725,7 +707,7 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
     bool encodesVideo = !audioTarget && cs.vcodec != VCodec::Copy;
     int ti = targetIndex(cs);
     int left = a.left + labelW();
-    x = fieldLabel(a.left, y, L"TARGET");
+    int x = fieldLabel(a.left, y, L"TARGET");
     field(x, y, left, a.right, L"", kTargets[ti], [this, ti] {
         // Grouped: video, intermediate, copy, audio only.
         std::vector<std::wstring> o;
@@ -1029,15 +1011,7 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
     y += rh;
     // SAVE TO, with the stream options on the same row (as on Download), and the encoder at the right.
     x = fieldLabel(a.left, y, L"SAVE TO");
-    x = choice(x, y, L"", s.convertDir.empty() ? L"next to the source" : s.convertDir, [this] {
-        int r = popup({L"next to the source", L"choose folder..."}, settingsCopy().convertDir.empty() ? 0 : 1);
-        if (r == 0) updateSetting([](Settings& st) { st.convertDir.clear(); });
-        else if (r == 1) {
-            std::wstring d = pickFolder(settingsCopy().convertDir);
-            if (!d.empty()) updateSetting([&](Settings& st) { st.convertDir = d; });
-        }
-        relayout();
-    }, nullptr, (a.right - x) / 3);
+    x = saveToField(x, y, (a.right - x) / 3, &Settings::convertDir);
     if (!audioTarget) {
         x = toggle(x, y, L"subtitles", cs.keepSubs, [change] { change([](ConvertSpec& c) { c.keepSubs = !c.keepSubs; }); });
     }
@@ -1076,80 +1050,47 @@ void MainWindow::buildRemuxOptions(int& y, const RECT& a) {
     const Settings& s = view_;
     int rh = rowH();
     // PRESET: saved Remux options (container, audio, channels), with the same buttons as on Convert.
-    {
-        int px = fieldLabel(a.left, y, L"PRESET");
-        std::vector<std::wstring> saved;
-        int savedOn = -1;
-        std::string now = json::dump(s.remuxSpec({}).toJson());
-        for (auto& kv : s.remuxPresets.o) {
-            if (json::dump(kv.second) == now && (savedOn < 0 || widen(kv.first) == s.remuxPresetName)) savedOn = (int)saved.size();
-            saved.push_back(widen(kv.first));
-        }
-        std::wstring active = savedOn >= 0 ? saved[savedOn]
-                              : std::find(saved.begin(), saved.end(), s.remuxPresetName) != saved.end() ? s.remuxPresetName : L"";
-        bool edited = !active.empty() && savedOn < 0;
-        std::wstring box = savedOn >= 0 ? saved[savedOn] : edited ? active + L" (edited)" : L"custom";
-        PresetRow row;
-        row.names = saved;
-        row.active = active;
-        row.edited = edited;
-        row.startup = s.remuxDefault;
-        row.save = [this](const std::wstring& name) {
-            updateSetting([&](Settings& st) {
-                st.remuxPresets.set(narrow(name), st.remuxSpec({}).toJson());
-                st.remuxPresetName = name;
-            });
-            relayout();
-        };
-        row.rename = [this](const std::wstring& from, const std::wstring& to) {
-            updateSetting([&](Settings& st) {
-                for (auto& kv : st.remuxPresets.o)
-                    if (kv.first == narrow(from)) kv.first = narrow(to);
-                if (st.remuxDefault == from) st.remuxDefault = to;
-                if (st.remuxPresetName == from) st.remuxPresetName = to;
-            });
-            relayout();
-        };
-        row.remove = [this](const std::wstring& name) {
-            updateSetting([&](Settings& st) {
-                auto& o = st.remuxPresets.o;
-                o.erase(std::remove_if(o.begin(), o.end(), [&](const auto& kv) { return kv.first == narrow(name); }), o.end());
-                if (st.remuxDefault == name) st.remuxDefault.clear();
-                if (st.remuxPresetName == name) st.remuxPresetName.clear();
-            });
-        };
-        row.setStartup = [this](const std::wstring& name) { updateSetting([&](Settings& st) { st.remuxDefault = name; }); };
-        px = choice(px, y, L"", box, [this, saved, savedOn, row] {
-            PresetPick pk = presetMenu({}, -1, saved, savedOn);
-            switch (pk.act) {
-                case PresetPick::Use: {
-                    std::wstring name = saved[pk.index];
-                    updateSetting([&](Settings& st) {
-                        st.applyRemux(RemuxSpec::fromJson(st.remuxPresets[narrow(name)]));
-                        st.remuxPresetName = name;
-                    });
-                    for (auto& f : remux_) f.remux.actions.clear();  // track defaults follow the container and audio mode
-                    break;
-                }
-                case PresetPick::Save:
-                    customValue(L"my preset", anchor_, [this, row](const std::wstring& name) {
-                        if (name.empty()) return;
-                        if (std::find(row.names.begin(), row.names.end(), name) != row.names.end() &&
-                            !runConfirm(hwnd_, L"Replace the preset \u201c" + name + L"\u201d?", L"A saved preset has this name. Its options are replaced with the current ones.",
-                                        L"replace", L"cancel", theme_, fonts_, dpi_))
-                            return;
-                        row.save(name);
-                        flash(L"preset saved: " + name, 3000);
-                    });
-                    return;
-                default: return;
-            }
-            relayout();
-        }, nullptr, S(260));
-        presetActions(px, y, a, row);
-        if (customDone_) placeEdit(E_CUSTOM, editRects_[E_CUSTOM]);
-        y += rh;
+    PresetRow row;
+    std::string now = json::dump(s.remuxSpec({}).toJson());
+    for (auto& kv : s.remuxPresets.o) {
+        row.names.push_back(widen(kv.first));
+        row.same.push_back(json::dump(kv.second) == now);
     }
+    row.last = s.remuxPresetName;
+    row.startup = s.remuxDefault;
+    row.use = [this](const std::wstring& name) {
+        updateSetting([&](Settings& st) {
+            st.applyRemux(RemuxSpec::fromJson(st.remuxPresets[narrow(name)]));
+            st.remuxPresetName = name;
+        });
+        clearTrackChoices();  // the defaults follow the container and audio mode
+    };
+    row.save = [this](const std::wstring& name) {
+        updateSetting([&](Settings& st) {
+            st.remuxPresets.set(narrow(name), st.remuxSpec({}).toJson());
+            st.remuxPresetName = name;
+        });
+        relayout();
+    };
+    row.rename = [this](const std::wstring& from, const std::wstring& to) {
+        updateSetting([&](Settings& st) {
+            for (auto& kv : st.remuxPresets.o)
+                if (kv.first == narrow(from)) kv.first = narrow(to);
+            if (st.remuxDefault == from) st.remuxDefault = to;
+            if (st.remuxPresetName == from) st.remuxPresetName = to;
+        });
+        relayout();
+    };
+    row.remove = [this](const std::wstring& name) {
+        updateSetting([&](Settings& st) {
+            auto& o = st.remuxPresets.o;
+            o.erase(std::remove_if(o.begin(), o.end(), [&](const auto& kv) { return kv.first == narrow(name); }), o.end());
+            if (st.remuxDefault == name) st.remuxDefault.clear();
+            if (st.remuxPresetName == name) st.remuxPresetName.clear();
+        });
+    };
+    row.setStartup = [this](const std::wstring& name) { updateSetting([&](Settings& st) { st.remuxDefault = name; }); };
+    presetRow(y, a, std::move(row));
     // One row, as on Convert: container, then audio kept as it is or decoded to linear PCM
     // (exact by default; a fixed depth is optional).
     int x = fieldLabel(a.left, y, L"CONTAINER");
@@ -1160,7 +1101,7 @@ void MainWindow::buildRemuxOptions(int& y, const RECT& a) {
             if (dropPcm) st.remuxAudio = RemuxAudio::Original;  // MP4 players do not play PCM reliably
         });
         if (dropPcm) flash(L"MP4 does not carry PCM reliably: audio set to Original (AAC where MP4 cannot copy).");
-        for (auto& f : remux_) f.remux.actions.clear();  // defaults depend on the container
+        clearTrackChoices();  // the defaults depend on the container
         relayout();
     });
     x = text(x, y, L"AUDIO", S_Mid) + S(10);
@@ -1172,8 +1113,9 @@ void MainWindow::buildRemuxOptions(int& y, const RECT& a) {
         });
         if (toMov) {
             flash(L"Linear PCM goes in MOV: MP4 players do not play PCM reliably.");
-            for (auto& f : remux_) f.remux.actions.clear();
+            clearTrackChoices();
         }
+        plans_[2].clear();
         for (auto& f : remux_)  // audio tracks follow the new mode; other choices stay
             for (auto it = f.remux.actions.begin(); it != f.remux.actions.end();) {
                 bool audioTrack = false;
@@ -1224,15 +1166,7 @@ void MainWindow::buildRemuxOptions(int& y, const RECT& a) {
     rowNote(x, y, a.right, s.remuxChannels ? std::wstring(L"tracks that change become ") + becomes + L"; COPY on a track keeps it" : L"channels kept as they are");
     y += rh;
     x = fieldLabel(a.left, y, L"SAVE TO");
-    choice(x, y, L"", s.remuxDir.empty() ? L"next to the source" : s.remuxDir, [this] {
-        int r = popup({L"next to the source", L"choose folder..."}, settingsCopy().remuxDir.empty() ? 0 : 1);
-        if (r == 0) updateSetting([](Settings& st) { st.remuxDir.clear(); });
-        else if (r == 1) {
-            std::wstring d = pickFolder(settingsCopy().remuxDir);
-            if (!d.empty()) updateSetting([&](Settings& st) { st.remuxDir = d; });
-        }
-        relayout();
-    }, nullptr, (a.right - x) / 2);
+    saveToField(x, y, (a.right - x) / 2, &Settings::remuxDir);
     y += rh;
 }
 
@@ -1255,8 +1189,7 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
             relayout();
         };
         bg.dbl = act(&MainWindow::startRow);
-        int nSel = 0;
-        for (char c : g.checked) nSel += c;
+        int nSel = g.checkedCount();
         int iy = y + (h - is) / 2;
         int ix = right - S(4);
         ix = rowIcon(ix, iy, is, I_Close, L"remove the playlist (started entries stay)", act(&MainWindow::removeRow)) - gap;
@@ -1266,18 +1199,14 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
         int ty = y + (h - rh) / 2;
         int x = text(left + S(8), ty, L"PLAYLIST", S_Bold) + S(14);
         uint64_t key = g.key;
-        x = button(x, ty, L"all", [this, key] {
-            for (auto& gg : groups_)
-                if (gg.key == key) std::fill(gg.checked.begin(), gg.checked.end(), 1);
+        auto checkAll = [this, key](bool on) {
+            if (DlGroup* gg = group(key))
+                for (auto& it : gg->items) it.checked = on;
             syncRange(key);
             relayout();
-        });
-        x = button(x, ty, L"none", [this, key] {
-            for (auto& gg : groups_)
-                if (gg.key == key) std::fill(gg.checked.begin(), gg.checked.end(), 0);
-            syncRange(key);
-            relayout();
-        });
+        };
+        x = button(x, ty, L"all", [checkAll] { checkAll(true); });
+        x = button(x, ty, L"none", [checkAll] { checkAll(false); });
         x = text(x + S(4), ty, L"RANGE", S_Mid) + S(10);
         int cw = fonts_.charW * 13;
         RECT er{x, ty + S(5), x + cw, ty + rh - S(5)};
@@ -1288,22 +1217,20 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
             it.tip = L"type a range such as 1-5,8";
             it.click = [this, key] {
                 rangeKey_ = key;  // the one range box moves to this playlist and shows its own selection
-                for (auto& gg : groups_)
-                    if (gg.key == key) SetWindowTextW(edits_[E_RANGE], rangesText(gg).c_str());
+                syncRange(key);
                 relayout(true);
             };
         }
         x += cw + S(14);
         if (g.loading) {
             x = button(x, ty, L"stop reading", [this, key] {
-                for (auto& gg : groups_)
-                    if (gg.key == key) *gg.cancel = true;
+                if (DlGroup* gg = group(key)) *gg->cancel = true;
             });
             items_.back().tip = L"keep the entries read so far and stop reading the playlist";
             x += S(4);
         }
         std::wstring state = g.loading ? L"  \u00b7  reading\u2026" : g.note.empty() ? L"" : L"  \u00b7  " + g.note;
-        text(x, ty, std::to_wstring(nSel) + L"/" + std::to_wstring(g.entries.size()) + L"  " + g.title + state, S_Mid, ix - x - S(10));
+        text(x, ty, std::to_wstring(nSel) + L"/" + std::to_wstring(g.items.size()) + L"  " + g.title + state, S_Mid, ix - x - S(10));
         hline(left, right, y + h - 1);
         return h;
     }
@@ -1345,7 +1272,7 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
                 break;
             case TaskState::Waiting:
                 status = L"waiting";
-                sub = t.stage.empty() || t.stage == L"starting" ? L"starts when a slot is free (Settings: parallel tasks)" : t.stage;
+                sub = t.stage.empty() || t.stage == L"starting" ? L"starts when a slot is free; paused tasks keep theirs (Settings: parallel tasks)" : t.stage;
                 if (t.progress >= 0) prog = t.progress;
                 primaryIcon = I_Pause;
                 primaryTip = L"hold it (Space)";
@@ -1407,38 +1334,37 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
             statusSt = S_Bold | S_Mono;
             primaryIcon = I_Retry;
             primaryTip = L"read the link again";
-            int gi = r.idx;
-            primary = [this, gi, url] {
-                removeGroup(gi);
-                analyzeText(url);
+            primary = [this, key = g.key, url] {
+                removeGroup(key);
+                addLink(url);
+                relayout(true);
             };
         } else if (!g.playlist) {
             title = g.title;
             thumb = g.info.thumb;
-            Selection sl = selectFormats(g.info, dlPrefs(view_));
-            sub = fmtDuration(g.info.duration) + L"  \u00b7  " + (sl.ok ? sl.brief : L"! " + sl.error) + segText(g.segA[0], g.segB[0]);
+            const Selection& sl = picked(g);
+            sub = fmtDuration(g.info.duration) + L"  \u00b7  " + (sl.ok ? sl.brief : L"! " + sl.error) + segText(g.items[0].from, g.items[0].to);
             double bytes = downloadBytes(sl, g);
             status = sl.ok && bytes > 0 ? L"~" + fmtBytes(bytes) : L"size unknown";
             primaryIcon = I_Download;
             primaryTip = L"download (Space)";
             primary = act(&MainWindow::startRow);
         } else {
-            const YtEntry& e = g.entries[r.entry];
+            const DlItem& it = g.items[r.entry];
+            const YtEntry& e = it.e;
             url = widen(e.url);
             title = widen(e.title);
             thumb = e.thumb;
             checkbox = true;
-            checked = g.checked[r.entry] != 0;
-            uint64_t key = g.key;
-            int ei = r.entry;
-            onCheck = [this, key, ei] {
-                for (auto& gg : groups_)
-                    if (gg.key == key && ei < (int)gg.checked.size()) gg.checked[ei] = !gg.checked[ei];
-                syncRange(key);
+            checked = it.checked;
+            onCheck = [this, id] {
+                DlGroup* gg = group(id.key);
+                if (DlItem* i = gg ? gg->item(id.sub) : nullptr) i->checked = !i->checked;
+                syncRange(id.key);
                 relayout();
             };
             if (!checked) titleSt = 0;
-            sub = std::to_wstring(e.index) + L".  " + fmtDuration(e.duration) + segText(g.segA[r.entry], g.segB[r.entry]);
+            sub = std::to_wstring(e.index) + L".  " + fmtDuration(e.duration) + segText(it.from, it.to);
             status = checked ? L"ready" : L"skipped";
             primaryIcon = I_Download;
             primaryTip = L"download this entry now";
@@ -1449,10 +1375,10 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
         folderTip = L"open the download folder";
         folder = [this] { openFolder(settingsCopy().dlDir); };
     } else {
-        const FileRow& f = (tab_ == 2 ? remux_ : conv_)[r.idx];
+        const FileRow& f = files(tab_)[r.idx];
         title = fileName(f.path);
         chip = extTag(f.path);
-        bool ready = fileReady(tab_, f, view_);
+        bool ready = fileReady(tab_, f);
         if (f.busy) {
             sub = L"reading the file...";
         } else if (!f.error.empty()) {
@@ -1466,7 +1392,7 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
                 sub += L"  \u00b7  CUT " + describeCuts(f.cuts, f.info.duration) + (f.cuts.lossless ? L", lossless" : L", exact");
             status = ready ? L"ready" : tab_ == 1 ? L"cannot convert" : L"see tracks";
             if (!ready && tab_ == 1) {
-                const Plan& pl = convertPlan(f);
+                const Plan& pl = plan(1, f);
                 if (!pl.ok && !pl.error.empty()) {
                     sub += L"  ·  ! " + pl.error;
                     subSt = S_Bold;
@@ -1479,10 +1405,9 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
             primary = act(&MainWindow::startRow);
         }
         if (tab_ == 1 && !f.busy && f.info.ok && f.info.duration > 0) {
-            RowId rid = r.id;
             cutTip = f.cuts.active() ? L"edit the cut of this file (In, Out, parts removed; then the next files)"
                                      : L"cut this file: play it, set In and Out, then go on to the next file";
-            cutFn = [this, rid] { cutFile(rid); };
+            cutFn = [this, id] { cutFile(id); };
         }
         std::wstring p = f.path;
         openTip = L"play the file";
@@ -1532,7 +1457,7 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
     } else {
         HBITMAP local = nullptr;
         if (tab_ != 0 && vis.bottom > listView_.top && vis.top < listView_.bottom) {
-            const auto& path = r.type == ListRow::Task ? r.task->source : (tab_ == 2 ? remux_ : conv_)[r.idx].path;
+            const auto& path = r.type == ListRow::Task ? r.task->source : files(tab_)[r.idx].path;
             local = thumbs_.get("local:" + narrow(path));
         }
         if (local) add(K_Thumb, vis).bmp = local;
@@ -1621,7 +1546,7 @@ int MainWindow::buildRowDetail(const ListRow& r, int left, int right, int y0) {
         x += cw + S(14);
         text(x, y, L"m:ss or seconds; empty = the whole video", S_Mid, right - x);
         y += rh;
-        std::wstring url = g.playlist ? widen(g.entries[r.entry].url) : g.url;
+        std::wstring url = g.playlist ? widen(g.items[r.entry].e.url) : g.url;
         add(K_Text, RECT{left, y, right, y + dh}, url, S_Mid | S_Mono);
         y += dh;
         if (!g.playlist && !g.info.uploader.empty()) {
@@ -1630,8 +1555,7 @@ int MainWindow::buildRowDetail(const ListRow& r, int left, int right, int y0) {
         }
         return y + S(8) - y0;
     }
-    auto& list = tab_ == 2 ? remux_ : conv_;
-    FileRow& f = list[r.idx];
+    const FileRow& f = files(tab_)[r.idx];
     add(K_Text, RECT{left, y, right, y + dh}, f.path, S_Mid | S_Mono);
     y += dh + S(4);
     if (!f.info.ok) return y + S(4) - y0;
@@ -1639,7 +1563,7 @@ int MainWindow::buildRowDetail(const ListRow& r, int left, int right, int y0) {
     RECT area{left, y, right, y};
     uint64_t key = f.key;
     if (tab_ == 1) {
-        const Plan& p = convertPlan(f);
+        const Plan& p = plan(1, f);
         const bool cut = f.cuts.active();
         if (f.info.duration > 0) {  // the cut editor
             RowId rid = r.id;
@@ -1647,9 +1571,8 @@ int MainWindow::buildRowDetail(const ListRow& r, int left, int right, int y0) {
             items_.back().tip = L"open the cut editor: play the file, set In and Out, then go on to the next file";
             if (cut) {
                 xx = button(xx, y, L"remove cut", [this, key] {
-                    for (auto& ff : conv_)
-                        if (ff.key == key) ff.cuts = CutList();
-                    convertPlans_.erase(key);
+                    if (FileRow* ff = file(1, key)) ff->cuts = CutList();
+                    plans_[1].erase(key);
                     savePending();
                     relayout();
                 });
@@ -1664,18 +1587,14 @@ int MainWindow::buildRowDetail(const ListRow& r, int left, int right, int y0) {
         if (adv.mode != Advice::Convert && !adv.text.empty()) {
             int xx = text(left, y, adv.text, S_Bold, right - left - S(170));
             button(xx + S(14), y, L"send to remux", [this, key] {
-                for (size_t i = 0; i < conv_.size(); i++) {
-                    if (conv_[i].key != key) continue;
-                    FileRow f2 = conv_[i];
-                    f2.cuts = CutList();  // remux keeps the whole file
-                    convertPlans_.erase(key);
-                    conv_.erase(conv_.begin() + i);
-                    f2.key = nextKey_++;
-                    remux_.push_back(f2);
-                    sel_[2] = RowId{0, f2.key, 0};
-                    setTab(2);
-                    return;
-                }
+                FileRow* ff = file(1, key);
+                if (!ff) return;
+                FileRow moved = std::move(*ff);
+                removeFile(1, key);
+                moved.cuts = CutList();  // remux keeps the whole file
+                sel_[2] = RowId{0, key, 0};
+                remux_.push_back(std::move(moved));
+                setTab(2);
             });
             y += rh;
         } else if (!adv.text.empty()) {
@@ -1702,7 +1621,7 @@ int MainWindow::buildRowDetail(const ListRow& r, int left, int right, int y0) {
         Container best = adv.best;
         button(xx + S(14), y, std::wstring(L"use ") + containerName(best), [this, best] {
             updateSetting([best](Settings& st) { st.remuxContainer = best; });
-            for (auto& ff : remux_) ff.remux.actions.clear();
+            clearTrackChoices();
             relayout();
         });
         y += rh;
@@ -1748,16 +1667,17 @@ int MainWindow::buildRowDetail(const ListRow& r, int left, int right, int y0) {
                 o.push_back(n);
             }
             int r2 = popup(o, cur);
-            if (r2 >= 0)
-                for (auto& ff : remux_)
-                    if (ff.key == key) ff.remux.actions[sid] = allowed[r2];
+            FileRow* ff = r2 >= 0 ? file(2, key) : nullptr;
+            if (ff) {
+                ff->remux.actions[sid] = allowed[r2];
+                plans_[2].erase(key);
+            }
             relayout();
         };
         y += rh;
     }
-    Plan p = planRemux(f.info, rs);
     y += S(6);
-    buildPlan(area, p, y);
+    buildPlan(area, plan(2, f), y);
     return y + S(10) - y0;
 }
 
@@ -1809,9 +1729,9 @@ void MainWindow::buildLog(RECT a) {
         rx -= S(8);
     };
     rb(L"open log file", [this] { ShellExecuteW(hwnd_, nullptr, joinPath(dataDir(), L"encodeall.log").c_str(), nullptr, nullptr, SW_SHOWNORMAL); });
-    rb(L"copy", [this, lines] {
+    rb(L"copy", [this, app] {
         std::wstring all;
-        for (auto& l : lines) all += l + L"\r\n";
+        for (auto& l : app ? recentLog(2000) : queue_.taskLog(selTask_)) all += l + L"\r\n";
         copyText(all);
         flash(L"log copied", 2000);
     }, lines.empty() ? S_Disabled : 0);
@@ -1875,6 +1795,7 @@ void MainWindow::buildHistory(RECT a) {
             return;
         if (!clearHistory()) flash(L"Could not clear the history file");
         history_ = loadHistory(500);
+        historyFile_.assign(history_.size(), 0);
         historyScroll_ = 0;
         relayout(true);
     }, history_.empty() ? S_Disabled : 0);
@@ -1919,7 +1840,8 @@ void MainWindow::buildHistory(RECT a) {
                 SetFocus(edits_[E_URLS]);
             }
         };
-        bool there = fileExists(h.path);
+        if (!historyFile_[i]) historyFile_[i] = fileExists(h.path) ? 1 : 2;  // once per visit: the file may be on a slow drive
+        bool there = historyFile_[i] == 1;
         add(K_Text, RECT{a.left + S(8), y, colTitle - S(8), y + rh}, h.when.substr(0, 16), S_Mono | S_Mid);
         add(K_Text, RECT{colTitle, y, colFile - S(16), y + rh}, h.title, there ? 0 : S_Mid);
         add(K_Text, RECT{colFile, y, rowRight - S(8), y + rh}, there ? h.path : L"moved or deleted:  " + h.path, S_Mid);
@@ -2142,7 +2064,7 @@ void MainWindow::buildSettings(RECT a) {
         text(x + S(4), y, checking ? L"checking..." : us.error.empty() ? us.status : us.error, us.error.empty() ? S_Mid : S_Bold, maxR - x);
         y += rh;
         x = row(L"Automatic updates");
-        toggle(x, y, L"update Encode All (applies on the next start)", s.autoUpdateApp, [upd] { upd([](Settings& st) { st.autoUpdateApp = !st.autoUpdateApp; }); });
+        toggle(x, y, L"update Encode All (applies once nothing is running)", s.autoUpdateApp, [upd] { upd([](Settings& st) { st.autoUpdateApp = !st.autoUpdateApp; }); });
         y += rh;
         toggle(row(L""), y, L"update yt-dlp, FFmpeg and Deno (never while they are working)", s.autoUpdateDeps, [upd] { upd([](Settings& st) { st.autoUpdateDeps = !st.autoUpdateDeps; }); });
         y += rh;

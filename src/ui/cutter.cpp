@@ -47,16 +47,6 @@ std::wstring clockText(double t, int decimals) {
     return r;
 }
 
-HBITMAP toBitmap(const char* bgra, size_t size, int w, int h) {
-    if (w <= 0 || h <= 0 || size != (size_t)w * h * 4) return nullptr;
-    BITMAPINFO info{};
-    info.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
-    void* bits = nullptr;
-    HBITMAP b = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (b) std::memcpy(bits, bgra, size);
-    return b;
-}
-
 // Keyframes read in this editor session, by file: coming back to a clip is instant, and the next clip's are
 // read ahead while you work on this one.
 struct KeyCache {
@@ -98,6 +88,7 @@ struct Workers {
     // keyframes
     std::vector<double> keys;
     std::wstring keysErr;
+    bool keysDone = false;
     std::vector<std::thread> threads;
 
     std::pair<HBITMAP, std::wstring> grab(double at, int w, int h, bool accurate) {
@@ -116,7 +107,7 @@ struct Workers {
         if (c.code != 0 || c.out.size() != (size_t)w * h * 4)
             return {nullptr, c.timedOut ? L"The frame took too long to decode." : !c.startError.empty() ? c.startError
                                          : !c.err.empty() ? widen(trim(c.err).substr(0, 200)) : L"No frame could be decoded."};
-        HBITMAP b = toBitmap(c.out.data(), c.out.size(), w, h);
+        HBITMAP b = bitmapFromBgra(c.out.data(), w, h);
         return {b, b ? L"" : L"Could not allocate the picture."};
     }
 
@@ -208,14 +199,14 @@ struct Workers {
             std::lock_guard<std::mutex> lk2(mu);
             keys = cache->keys[path];
             keysErr = cache->errs[path];
+            keysDone = true;
         }
         PostMessageW(hwnd, kKeysMsg, 0, 0);
         for (auto& j : ahead)
             if (!readKeys(j)) return;
     }
 
-    void begin(bool video) {
-        if (!video) return;
+    void begin() {
         threads.emplace_back([this] { frameLoop(); });
         threads.emplace_back([this] { thumbLoop(); });
         threads.emplace_back([this] { keyLoop(); });
@@ -243,6 +234,8 @@ struct Workers {
 // into pipes; the sound plays through waveOut and starts the clock, and each frame is handed to the window
 // when it is due (late frames are skipped, so the picture keeps up with the sound).
 struct Player {
+    const WPARAM id;  // carried by kPlayEndMsg: a message from a player already stopped must not stop the next
+    explicit Player(WPARAM i) : id(i) {}
     static constexpr int kRate = 48000, kBufs = 10, kBufBytes = 2400 * 4;  // 50 ms each
     HWND hwnd = nullptr;
     Deps* deps = nullptr;
@@ -356,7 +349,7 @@ struct Player {
             double e = elapsed();
             bool show = e - due < 1.5 / fps || e - lastShown > 0.12;  // a late frame is skipped, unless none was shown lately
             if (show && !stop) {
-                HBITMAP b = toBitmap(acc.data() + off, frameBytes, w, h);
+                HBITMAP b = bitmapFromBgra(acc.data() + off, w, h);
                 {
                     std::lock_guard<std::mutex> lk(mu);
                     if (pending) DeleteObject(pending);
@@ -419,7 +412,7 @@ struct Player {
         }
         deps->release(Dep::FFmpeg);
         timeEndPeriod(1);
-        if (!stop) PostMessageW(hwnd, kPlayEndMsg, 0, 0);
+        if (!stop) PostMessageW(hwnd, kPlayEndMsg, id, 0);
     }
 
     void begin() { ctl = std::thread([this] { run(); }); }
@@ -466,6 +459,7 @@ struct Editor {
     KeyCache cache;
     std::unique_ptr<Workers> w;
     std::unique_ptr<Player> player;
+    WPARAM lastPlayer = 0;
     std::vector<CutClip>* clips = nullptr;
     int clip = 0;
     bool lastLossless = true;  // a clip with no cut yet starts in the mode used last
@@ -482,7 +476,7 @@ struct Editor {
     double playhead = 0, v0 = 0, v1 = 1;
     bool playing = false, resumeAfterDrag = false;
     // layout
-    int pad = 0, stripH = 0, thumbW = 0;
+    int stripH = 0, thumbW = 0;
     RECT titleR{}, counterR{}, nameR{}, boxR{}, picR{}, infoR{}, rulerR{}, stripR{}, barR{}, kfR{}, ovR{}, btnRow{}, modeR{}, hintR{};
     std::vector<Button> buttons;
     // state
@@ -616,7 +610,7 @@ struct Editor {
                 }
             }
             keysReady = cached;
-            w->begin(true);
+            w->begin();
             requestFrame();
             if (cached) {
                 snapToKeys();
@@ -669,7 +663,7 @@ struct Editor {
     void startPlay() {
         if (playing || duration <= 0 || (!video && aidx < 0)) return;
         if (playhead >= maxT() - step / 2) playhead = cuts.active() ? inPt() : 0;  // at the end: from the In (or the start)
-        player = std::make_unique<Player>();
+        player = std::make_unique<Player>(++lastPlayer);
         Player& p = *player;
         p.hwnd = hwnd;
         p.deps = deps;
@@ -759,9 +753,10 @@ struct Editor {
     void onPlayTick() {
         if (player) follow(std::min(player->now(), duration));
     }
-    void onPlayEnd() {
+    void onPlayEnd(WPARAM id) {
+        if (!player || player->id != id) return;
         std::wstring err;
-        if (player) {
+        {
             std::lock_guard<std::mutex> lk(player->mu);
             err = player->err;
         }
@@ -1517,6 +1512,7 @@ struct Editor {
         if (!w) return;
         {
             std::lock_guard<std::mutex> lk(w->mu);
+            if (!w->keysDone) return;  // a late message from the clip before
             keys = w->keys;
             keysErr = w->keysErr;
         }
@@ -1614,7 +1610,7 @@ LRESULT CALLBACK cutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (e) e->onPlayTick();
             return 0;
         case kPlayEndMsg:
-            if (e) e->onPlayEnd();
+            if (e) e->onPlayEnd(wp);
             return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
@@ -1653,7 +1649,6 @@ void runCutEditor(HWND owner, std::vector<CutClip>& clips, int start, Deps& deps
     int W = std::min<int>(workW - e.S(24), std::max<int>(e.S(1150), workW * 72 / 100));
     W = std::min<int>(W, e.S(2400));
     int pad = e.S(18);
-    e.pad = pad;
     e.stripH = e.S(54);
     int titleH = fonts.lineH, infoH = fonts.lineH, rulerH = e.S(20), barH = e.S(34), kfH = e.S(9), ovH = e.S(12), btnH = fonts.lineH,
         lineH = fonts.textH + e.S(4);

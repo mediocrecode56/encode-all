@@ -42,24 +42,21 @@ EncoderCaps detectEncoders(const std::wstring& ffmpeg, const std::atomic<bool>* 
             const std::string& e = present[i];
             auto h = runCapture(ffmpeg, {L"-hide_banner", L"-h", L"encoder=" + widen(e)}, {}, 15000, cancel);
             help[i] = h.out;
-            if (!contains(e, "_nvenc") && !contains(e, "_qsv") && !contains(e, "_amf")) {
+            if (!isHwEncoder(e)) {
                 ok[i] = 1;
                 return;
             }
-            std::wstring pix = contains(e, "_qsv") || contains(e, "_amf") ? L"nv12" : L"yuv420p";
-            auto r = runCapture(ffmpeg, {L"-hide_banner", L"-v", L"error", L"-f", L"lavfi", L"-i", L"color=c=black:s=256x256:r=30:d=0.2", L"-frames:v", L"4",
-                                         L"-pix_fmt", pix, L"-c:v", widen(e), L"-f", L"null", L"-"},
-                                {}, 20000, cancel);
-            ok[i] = r.code == 0;
+            auto encodes = [&](const std::vector<std::wstring>& options) {
+                std::vector<std::wstring> a = {L"-hide_banner", L"-v", L"error", L"-f", L"lavfi", L"-i", L"color=c=black:s=256x256:r=30:d=0.2", L"-frames:v", L"4",
+                                               L"-pix_fmt", contains(e, "_nvenc") ? L"yuv420p" : L"nv12", L"-c:v", widen(e)};
+                a.insert(a.end(), options.begin(), options.end());
+                a.insert(a.end(), {L"-f", L"null", L"-"});
+                return runCapture(ffmpeg, a, {}, 20000, cancel).code == 0;
+            };
+            ok[i] = encodes({});
             // NVENC's efficiency options (lookahead, adaptive quantisation, B-frame references, two-pass
             // analysis) vary by GPU generation: used only where this test accepts them.
-            if (ok[i] && contains(e, "_nvenc")) {
-                std::vector<std::wstring> a = {L"-hide_banner", L"-v", L"error", L"-f", L"lavfi", L"-i", L"color=c=black:s=256x256:r=30:d=0.2", L"-frames:v", L"4",
-                                               L"-pix_fmt", pix, L"-c:v", widen(e)};
-                for (auto& o : nvencTunedArgs(L"v")) a.push_back(o);
-                a.insert(a.end(), {L"-f", L"null", L"-"});
-                tuned[i] = runCapture(ffmpeg, a, {}, 20000, cancel).code == 0;
-            }
+            tuned[i] = ok[i] && contains(e, "_nvenc") && encodes(nvencTunedArgs(L"v"));
         });
     }
     for (auto& t : ts) t.join();

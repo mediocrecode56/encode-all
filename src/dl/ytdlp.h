@@ -11,7 +11,7 @@ namespace ea {
 struct YtFormat {
     std::string id, ext, vcodec, acodec, protocol, note, lang, dynamicRange;
     int width = 0, height = 0, channels = 0, asr = 0, langPref = -1;
-    double fps = 0, tbr = 0, vbr = 0, abr = 0, filesize = 0, quality = 0;
+    double fps = 0, tbr = 0, vbr = 0, abr = 0, filesize = 0;
     bool drm = false;
     bool hasVideo() const;
     bool hasAudio() const;
@@ -20,7 +20,7 @@ struct YtFormat {
 };
 
 struct YtInfo {
-    std::string id, title, uploader, webpageUrl, extractor, liveStatus;
+    std::string id, title, uploader, liveStatus;
     double duration = 0;
     int chapters = 0;
     bool hasSubs = false;

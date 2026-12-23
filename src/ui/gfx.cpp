@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 namespace ea::ui {
@@ -233,11 +234,9 @@ void Painter::icon(int k, const RECT& r, COLORREF c, int size) {
             g.DrawLines(&pen, p, 3);
             break;
         }
-        case I_Chevron:
-        case I_Up:
-        case I_Down: {
-            float q = h * 0.5f, dy = (k == I_Up) ? -1.0f : 1.0f;
-            PointF p[3] = {PointF(cx - q, cy - dy * q * 0.5f), PointF(cx, cy + dy * q * 0.5f), PointF(cx + q, cy - dy * q * 0.5f)};
+        case I_Chevron: {
+            float q = h * 0.5f;
+            PointF p[3] = {PointF(cx - q, cy - q * 0.5f), PointF(cx, cy + q * 0.5f), PointF(cx + q, cy - q * 0.5f)};
             g.DrawLines(&pen, p, 3);
             break;
         }
@@ -343,6 +342,15 @@ void Painter::icon(int k, const RECT& r, COLORREF c, int size) {
         }
         default: break;
     }
+}
+
+HBITMAP bitmapFromBgra(const void* pixels, int w, int h) {
+    BITMAPINFO info{};
+    info.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
+    void* bits = nullptr;
+    HBITMAP b = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (b) memcpy(bits, pixels, (size_t)w * h * 4);
+    return b;
 }
 
 void Painter::bitmap(HBITMAP b, const RECT& r) {

@@ -30,7 +30,7 @@ void RunCtx::stage(const std::wstring& s) {
         x.progress = -1;
         x.eta = -1;
         x.speed.clear();
-    }, true);
+    });
     log(s);
 }
 
@@ -50,9 +50,9 @@ void RunCtx::log(const std::wstring& line) {
     });
 }
 
-void RunCtx::setClass(QualityClass c) { q.update(t, [&](Task& x) { x.cls = c; }, true); }
-void RunCtx::setOutput(const std::wstring& o) { q.update(t, [&](Task& x) { x.output = o; }, true); }
-void RunCtx::setTitle(const std::wstring& s) { q.update(t, [&](Task& x) { x.title = s; }, true); }
+void RunCtx::setClass(QualityClass c) { q.update(t, [&](Task& x) { x.cls = c; }); }
+void RunCtx::setOutput(const std::wstring& o) { q.update(t, [&](Task& x) { x.output = o; }); }
+void RunCtx::setTitle(const std::wstring& s) { q.update(t, [&](Task& x) { x.title = s; }); }
 void RunCtx::saveSpec() { q.persist(); }
 
 json::Value RunCtx::spec() {
@@ -95,9 +95,9 @@ void Queue::init(Deps* deps, std::function<Settings()> settings, std::function<E
 }
 
 void Queue::shutdown() {
-    stop_ = true;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        stop_ = true;
         for (auto& t : tasks_) {
             if (t->th.joinable()) {
                 t->interrupted = true;
@@ -110,8 +110,6 @@ void Queue::shutdown() {
     if (sched_.joinable()) sched_.join();
     for (auto& t : tasks_)
         if (t->th.joinable()) t->th.join();
-    for (auto& th : finished_)
-        if (th.joinable()) th.join();
     persist();
 }
 
@@ -120,6 +118,7 @@ void Queue::load() {
     json::Value v;
     if (!readFile(queuePath(), text) || !json::parse(text, v)) return;
     for (auto& o : v["tasks"].a) {
+        if (o["spec"]["_remove"].boolean()) continue;  // 1.0.13 and earlier: removed while the app was closing
         auto t = std::make_unique<Task>();
         t->id = nextId_++;
         t->kind = (TaskKind)std::clamp((int)o["kind"].num(0), 0, 2);
@@ -139,12 +138,14 @@ void Queue::load() {
 }
 
 void Queue::persist() {
+    std::lock_guard<std::mutex> one(saveMu_);
     json::Value root = json::Value::object();
     json::Value arr = json::Value::array();
     {
         std::lock_guard<std::mutex> lk(mu_);
+        dirty_ = false;  // a change made while this is written saves again
         for (auto& t : tasks_) {
-            if (t->state == TaskState::Canceled) continue;
+            if (t->state == TaskState::Canceled || t->removeWanted) continue;
             json::Value o = json::Value::object();
             o.set("kind", (int)t->kind);
             TaskState s = t->state == TaskState::Running ? TaskState::Waiting : t->state;
@@ -157,30 +158,57 @@ void Queue::persist() {
             o.set("result", t->result);
             o.set("attempts", t->attempts);
             o.set("cls", (int)t->cls);
-            arr.push(o);
+            arr.push(std::move(o));
         }
     }
     root.set("version", 1);
-    root.set("tasks", arr);
-    writeFileAtomic(queuePath(), json::dump(root, false));
-    dirty_ = false;
+    root.set("tasks", std::move(arr));
+    if (!writeFileAtomic(queuePath(), json::dump(root, false))) logLine(L"Could not save the task list");
+}
+
+void Queue::change(const std::function<void()>& f) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        f();
+        dirty_ = wake_ = true;
+    }
+    cv_.notify_all();
+    if (notify_) notify_();
+}
+
+void Queue::changeAll(TaskKind kind, const std::function<void(Task&)>& f) {
+    change([&] {
+        for (auto& t : tasks_)
+            if (t->kind == kind) f(*t);
+    });
+}
+
+uint64_t Queue::addOne(NewTask&& n) {
+    auto t = std::make_unique<Task>();
+    t->id = nextId_++;
+    t->kind = n.kind;
+    t->title = std::move(n.title);
+    t->spec = std::move(n.spec);
+    tasks_.push_back(std::move(t));
+    return tasks_.back()->id;
 }
 
 uint64_t Queue::add(TaskKind kind, const std::wstring& title, const json::Value& spec) {
-    uint64_t id;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto t = std::make_unique<Task>();
-        t->id = id = nextId_++;
-        t->kind = kind;
-        t->title = title;
-        t->spec = spec;
-        tasks_.push_back(std::move(t));
-        dirty_ = true;
-    }
-    cv_.notify_all();
-    if (notify_) notify_(true);
+    uint64_t id = 0;
+    change([&] { id = addOne({kind, title, spec}); });
     return id;
+}
+
+uint64_t Queue::add(std::vector<NewTask> tasks) {
+    uint64_t first = 0;
+    if (tasks.empty()) return 0;
+    change([&] {
+        for (auto& n : tasks) {
+            uint64_t id = addOne(std::move(n));
+            if (!first) first = id;
+        }
+    });
+    return first;
 }
 
 Task* Queue::find(uint64_t id) {
@@ -189,12 +217,12 @@ Task* Queue::find(uint64_t id) {
     return nullptr;
 }
 
-void Queue::update(Task& t, const std::function<void(Task&)>& f, bool force) {
+void Queue::update(Task& t, const std::function<void(Task&)>& f) {
     {
         std::lock_guard<std::mutex> lk(mu_);
         f(t);
     }
-    if (notify_) notify_(force);
+    if (notify_) notify_();
 }
 
 void Queue::attach(Task& t, Process* p) {
@@ -206,46 +234,62 @@ void Queue::attach(Task& t, Process* p) {
     }
 }
 
-void Queue::pause(uint64_t id) {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        Task* t = find(id);
-        if (!t) return;
-        if (t->state == TaskState::Waiting) {
-            t->state = TaskState::Paused;
-        } else if (t->state == TaskState::Running) {
-            t->pauseWanted = true;
-            if (t->proc && t->proc->suspend()) t->state = TaskState::Paused;
-        }
-        dirty_ = true;
+void Queue::pauseOne(Task& t) {
+    if (t.state == TaskState::Waiting) {
+        t.state = TaskState::Paused;
+    } else if (t.state == TaskState::Running) {
+        t.pauseWanted = true;  // between two processes: the next one starts suspended (attach)
+        if (t.proc && t.proc->suspend()) t.state = TaskState::Paused;
     }
-    if (notify_) notify_(true);
+}
+
+void Queue::resumeOne(Task& t) {
+    if (t.state != TaskState::Paused) return;
+    t.pauseWanted = false;
+    if (t.th.joinable()) {
+        if (t.proc) t.proc->resume();
+        t.state = TaskState::Running;
+    } else {
+        t.state = TaskState::Waiting;
+        t.stage.clear();
+    }
+}
+
+bool Queue::retryOne(Task& t) {
+    if (t.th.joinable() || (t.state != TaskState::Failed && t.state != TaskState::Canceled)) return false;
+    t.state = TaskState::Waiting;
+    t.error.clear();
+    t.hint.clear();
+    t.stage.clear();
+    t.progress = -1;
+    t.retryAt = 0;
+    t.autoRetries = 0;
+    t.triedUpdate = false;
+    return true;
+}
+
+bool Queue::removeOne(Task& t) {
+    if (!t.th.joinable()) return true;
+    t.cancel = true;
+    if (t.proc) t.proc->kill();
+    t.removeWanted = true;
+    return false;
+}
+
+void Queue::pause(uint64_t id) {
+    change([&] {
+        if (Task* t = find(id)) pauseOne(*t);
+    });
 }
 
 void Queue::resume(uint64_t id) {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        Task* t = find(id);
-        if (!t || t->state != TaskState::Paused) return;
-        t->pauseWanted = false;
-        if (t->th.joinable() && t->proc) {
-            t->proc->resume();
-            t->state = TaskState::Running;
-        } else if (t->th.joinable()) {
-            t->state = TaskState::Running;
-        } else {
-            t->state = TaskState::Waiting;
-            t->stage.clear();
-        }
-        dirty_ = true;
-    }
-    cv_.notify_all();
-    if (notify_) notify_(true);
+    change([&] {
+        if (Task* t = find(id)) resumeOne(*t);
+    });
 }
 
 void Queue::cancel(uint64_t id) {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
+    change([&] {
         Task* t = find(id);
         if (!t) return;
         if (t->th.joinable() && (t->state == TaskState::Running || t->state == TaskState::Paused)) {
@@ -255,84 +299,49 @@ void Queue::cancel(uint64_t id) {
             t->state = TaskState::Canceled;
             t->stage = L"canceled";
         }
-        dirty_ = true;
-    }
-    cv_.notify_all();
-    if (notify_) notify_(true);
+    });
 }
 
 void Queue::retry(uint64_t id) {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        Task* t = find(id);
-        if (!t || t->th.joinable()) return;
-        if (t->state != TaskState::Failed && t->state != TaskState::Canceled) return;
-        t->state = TaskState::Waiting;
-        t->error.clear();
-        t->hint.clear();
-        t->stage.clear();
-        t->progress = -1;
-        t->cancel = false;
-        t->retryAt = 0;
-        t->autoRetries = 0;
-        t->triedUpdate = false;
-        dirty_ = true;
-    }
-    cv_.notify_all();
-    if (notify_) notify_(true);
+    change([&] {
+        if (Task* t = find(id)) retryOne(*t);
+    });
 }
 
 void Queue::remove(uint64_t id) {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        for (auto it = tasks_.begin(); it != tasks_.end(); ++it) {
-            Task* t = it->get();
-            if (t->id != id) continue;
-            if (t->th.joinable()) {
-                // Running: cancel; it is dropped once its thread ends.
-                t->cancel = true;
-                if (t->proc) t->proc->kill();
-                t->spec.set("_remove", true);
-            } else {
-                tasks_.erase(it);
+    change([&] {
+        for (auto it = tasks_.begin(); it != tasks_.end(); ++it)
+            if ((*it)->id == id) {
+                if (removeOne(**it)) tasks_.erase(it);
+                return;
             }
-            break;
-        }
-        dirty_ = true;
-    }
-    cv_.notify_all();
-    if (notify_) notify_(true);
+    });
 }
 
-void Queue::clearFinished(int kind) {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
+void Queue::clearFinished(TaskKind kind) {
+    change([&] {
         tasks_.remove_if([kind](const std::unique_ptr<Task>& t) {
-            return (kind < 0 || (int)t->kind == kind) && !t->th.joinable() && (t->state == TaskState::Done || t->state == TaskState::Canceled);
+            return t->kind == kind && !t->th.joinable() && (t->state == TaskState::Done || t->state == TaskState::Canceled);
         });
-        dirty_ = true;
-    }
-    if (notify_) notify_(true);
+    });
 }
 
-void Queue::pauseAll(int kind) {
-    std::vector<uint64_t> ids;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        for (auto& t : tasks_)
-            if ((kind < 0 || (int)t->kind == kind) && (t->state == TaskState::Running || t->state == TaskState::Waiting)) ids.push_back(t->id);
-    }
-    for (auto id : ids) pause(id);
+void Queue::pauseAll(TaskKind kind) {
+    changeAll(kind, [this](Task& t) { pauseOne(t); });
 }
 
-void Queue::resumeAll(int kind) {
-    std::vector<uint64_t> ids;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        for (auto& t : tasks_)
-            if ((kind < 0 || (int)t->kind == kind) && t->state == TaskState::Paused) ids.push_back(t->id);
-    }
-    for (auto id : ids) resume(id);
+void Queue::resumeAll(TaskKind kind) {
+    changeAll(kind, [this](Task& t) { resumeOne(t); });
+}
+
+int Queue::retryFailed(TaskKind kind) {
+    int n = 0;
+    changeAll(kind, [&](Task& t) { n += t.state == TaskState::Failed && retryOne(t); });
+    return n;
+}
+
+void Queue::removeAll(TaskKind kind) {
+    change([&] { tasks_.remove_if([&](const std::unique_ptr<Task>& t) { return t->kind == kind && removeOne(*t); }); });
 }
 
 std::vector<TaskView> Queue::snapshot() {
@@ -340,22 +349,9 @@ std::vector<TaskView> Queue::snapshot() {
     std::vector<TaskView> r;
     r.reserve(tasks_.size());
     for (auto& t : tasks_) {
-        if (t->spec["_remove"].boolean()) continue;
+        if (t->removeWanted) continue;
         TaskView v;
-        v.id = t->id;
-        v.kind = t->kind;
-        v.state = t->state;
-        v.title = t->title;
-        v.stage = t->stage;
-        v.output = t->output;
-        v.error = t->error;
-        v.hint = t->hint;
-        v.result = t->result;
-        v.speed = t->speed;
-        v.progress = t->progress;
-        v.eta = t->eta;
-        v.attempts = t->attempts;
-        v.cls = t->cls;
+        static_cast<TaskInfo&>(v) = *t;
         v.order = t->spec["order"].integer(0);
         v.sub = (int)t->spec["orderSub"].integer(0);
         v.source = t->spec[t->kind == TaskKind::Download ? "url" : "input"].wstr();
@@ -380,40 +376,28 @@ int Queue::running() const {
     return n;
 }
 
-int Queue::waiting() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    int n = 0;
-    for (auto& t : tasks_)
-        if (t->state == TaskState::Waiting) n++;
-    return n;
-}
-
 bool Queue::busy() const {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& t : tasks_)
-        if (t->th.joinable() || t->state == TaskState::Waiting) return true;
+        if (t->th.joinable() || t->state == TaskState::Waiting || t->state == TaskState::Paused) return true;
     return false;
 }
 
-void Queue::kick() { cv_.notify_all(); }
-
-int Queue::limitFor(TaskKind k) const {
-    Settings s = settings_ ? settings_() : Settings();
-    switch (k) {
-        case TaskKind::Download: return s.maxDownloads;
-        case TaskKind::Convert: return s.maxEncodes;
-        case TaskKind::Remux: return s.maxRemux;
+void Queue::kick() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        wake_ = true;
     }
-    return 1;
+    cv_.notify_all();
 }
 
 void Queue::schedule() {
-    // Caller holds mu_.
     int64_t now = (int64_t)GetTickCount64();
     int counts[3] = {0, 0, 0};
     for (auto& t : tasks_)
         if (t->th.joinable()) counts[(int)t->kind]++;
-    int limits[3] = {limitFor(TaskKind::Download), limitFor(TaskKind::Convert), limitFor(TaskKind::Remux)};
+    const Settings s = settings_ ? settings_() : Settings();
+    const int limits[3] = {s.maxDownloads, s.maxEncodes, s.maxRemux};
     for (auto& up : tasks_) {
         Task* t = up.get();
         if (t->state != TaskState::Waiting || t->th.joinable()) continue;
@@ -433,32 +417,38 @@ void Queue::schedule() {
 }
 
 void Queue::scheduler() {
-    int64_t lastSave = 0;
-    while (!stop_) {
+    int64_t nextSave = 0;
+    std::unique_lock<std::mutex> lk(mu_);
+    while (true) {
+        // Asleep until something changes, an automatic retry is due or a save is due: no timer while idle.
+        int64_t now = (int64_t)GetTickCount64(), due = dirty_ ? nextSave : INT64_MAX;
+        for (auto& t : tasks_)
+            if (t->state == TaskState::Waiting && t->retryAt > now) due = std::min(due, t->retryAt);
+        auto awake = [this] { return stop_ || wake_; };
+        if (due == INT64_MAX) cv_.wait(lk, awake);
+        else if (due > now) cv_.wait_for(lk, std::chrono::milliseconds(due - now), awake);
+        if (stop_) return;
+        wake_ = false;
+        // Join finished runners; drop tasks removed while running.
         std::vector<std::thread> toJoin;
-        {
-            std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait_for(lk, std::chrono::milliseconds(500));
-            if (stop_) break;
-            // Join finished runners; drop tasks removed while running.
-            for (auto it = tasks_.begin(); it != tasks_.end();) {
-                Task* t = it->get();
-                if (t->th.joinable() && t->state != TaskState::Running && t->state != TaskState::Paused) toJoin.push_back(std::move(t->th));
-                if (!t->th.joinable() && t->spec["_remove"].boolean()) {
-                    it = tasks_.erase(it);
-                    dirty_ = true;
-                    continue;
-                }
-                ++it;
-            }
-            schedule();
+        for (auto it = tasks_.begin(); it != tasks_.end();) {
+            Task* t = it->get();
+            if (t->th.joinable() && t->state != TaskState::Running && t->state != TaskState::Paused) toJoin.push_back(std::move(t->th));
+            if (!t->th.joinable() && t->removeWanted) it = tasks_.erase(it);
+            else ++it;
         }
+        schedule();
+        bool save = dirty_ && (int64_t)GetTickCount64() >= nextSave;
+        lk.unlock();
         for (auto& th : toJoin) th.join();
-        int64_t now = (int64_t)GetTickCount64();
-        if (dirty_ && now - lastSave > 1000) {
+        if (save) {
+            // Once a second at most, and less often when a huge list takes long to write.
+            int64_t t0 = (int64_t)GetTickCount64();
             persist();
-            lastSave = now;
+            int64_t t1 = (int64_t)GetTickCount64();
+            nextSave = t1 + std::max<int64_t>(1000, 20 * (t1 - t0));
         }
+        lk.lock();
     }
 }
 
@@ -468,12 +458,18 @@ void Queue::runTask(Task* t) {
     Runner& run = runners_[(int)t->kind];
     if (run) r = run(ctx);
     else r.error = L"No runner";
+    std::wstring outcome;
     {
         std::lock_guard<std::mutex> lk(mu_);
         t->proc = nullptr;
         t->speed.clear();
         t->eta = -1;
-        if (t->interrupted) {
+        if (r.ok) {  // finished, even if a cancel or the app's end came in its last moments
+            t->state = TaskState::Done;
+            t->stage = L"done";
+            t->progress = 1;
+            t->result = r.result;
+        } else if (t->interrupted) {
             // App shutdown: keep the task (a paused one stays paused) so the next start continues it.
             t->state = t->state == TaskState::Paused || t->pauseWanted ? TaskState::Paused : TaskState::Waiting;
             t->stage = t->state == TaskState::Paused ? L"paused (resume continues)" : L"interrupted, resumes";
@@ -482,11 +478,6 @@ void Queue::runTask(Task* t) {
             t->state = TaskState::Canceled;
             t->stage = L"canceled";
             t->progress = -1;
-        } else if (r.ok) {
-            t->state = TaskState::Done;
-            t->stage = L"done";
-            t->progress = 1;
-            t->result = r.result;
         } else if (r.retryNow) {
             t->state = TaskState::Waiting;
             t->attempts++;
@@ -509,11 +500,12 @@ void Queue::runTask(Task* t) {
         }
         if (t->state == TaskState::Done && !t->result.empty()) t->log.push_back(L"done: " + t->result);
         if (t->state == TaskState::Failed) t->log.push_back(L"failed: " + t->error + (t->hint.empty() ? L"" : L"  (" + t->hint + L")"));
-        dirty_ = true;
-        logLine(std::wstring(stateName(t->state)) + L": " + t->title + (t->error.empty() || t->state == TaskState::Done ? L"" : L" - " + t->error));
+        dirty_ = wake_ = true;
+        outcome = std::wstring(stateName(t->state)) + L": " + t->title + (t->error.empty() || t->state == TaskState::Done ? L"" : L" - " + t->error);
     }
+    logLine(outcome);
     cv_.notify_all();
-    if (notify_) notify_(true);
+    if (notify_) notify_();
 }
 
 }  // namespace ea

@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <iterator>
 #include <map>
 #include <thread>
 
@@ -219,8 +220,8 @@ bool checkExpect(const MediaInfo& out, const std::vector<OutExpect>& ex, std::ws
 }
 
 // Windows of every video and audio stream decode: the start, the middle and the end (a file that opens can
-// still be unplayable), and a lossless cut's joins, where a missing reference would show. The windows run
-// side by side. At a join any decode error fails (-xerror): the parts there are this app's own work. A
+// still be unplayable), and a lossless cut's joins, where a missing reference would show. Up to four windows
+// run side by side. At a join any decode error fails (-xerror): the parts there are this app's own work. A
 // decoder that crashes (an exception status, not an FFmpeg error) runs once more: on an unstable PC a good
 // file must not be thrown away, and a broken one fails again.
 static bool decodeCheck(RunCtx& c, const std::wstring& path, double dur, const std::vector<double>& joins, std::wstring& err) {
@@ -246,9 +247,11 @@ static bool decodeCheck(RunCtx& c, const std::wstring& path, double dur, const s
     if (dur > 60) add({L"-ss", fmtFixed(dur / 2, 3)}, 3, false, L"middle");
     for (double j : joins)
         if (j > 0.5 && j < dur - 0.5) add({L"-ss", fmtFixed(std::max(0.0, j - 2), 3)}, 4, true, L"the join at " + fmtDuration(j));
+    ProcOpts opts;
+    opts.lowPriority = c.settings.lowPriority;
     auto run = [&](Window& w) {
         for (int attempt = 0; attempt < 2; attempt++) {
-            Capture r = runCapture(c.deps.ffmpeg(), w.args, {}, 300000, &c.t.cancel);
+            Capture r = runCapture(c.deps.ffmpeg(), w.args, opts, 300000, &c.t.cancel);
             if (c.canceled()) {
                 w.ok = false;
                 w.err = L"Canceled";
@@ -267,10 +270,18 @@ static bool decodeCheck(RunCtx& c, const std::wstring& path, double dur, const s
             return;
         }
     };
+    std::atomic<size_t> next{0};
+    auto work = [&] {
+        for (size_t i; (i = next++) < ws.size() && !c.canceled();) run(ws[i]);
+    };
     std::vector<std::thread> th;
-    for (size_t i = 1; i < ws.size(); i++) th.emplace_back([&, i] { run(ws[i]); });
-    run(ws[0]);
+    for (size_t i = 1; i < std::min<size_t>(ws.size(), 4); i++) th.emplace_back(work);
+    work();
     for (auto& t : th) t.join();
+    if (c.canceled()) {
+        err = L"Canceled";
+        return false;
+    }
     for (auto& w : ws)
         if (!w.ok) {
             err = w.err;
@@ -279,30 +290,25 @@ static bool decodeCheck(RunCtx& c, const std::wstring& path, double dur, const s
     return true;
 }
 
-// Checks the written file against the plan; fills `summary` with what was confirmed.
-static bool verify(RunCtx& c, const std::wstring& path, int expectStreams, double expectDur, const std::vector<std::string>& expectCodecs,
-                   MediaInfo& out, std::wstring& summary, std::wstring& err, const std::vector<OutExpect>* expect = nullptr,
-                   const std::vector<double>& joins = {}) {
+// A download holds the chosen formats' codecs (it may hold more: subtitles, a cover).
+static bool checkCodecs(const MediaInfo& out, const std::vector<std::string>& codecs, std::wstring& err) {
+    for (auto& codec : codecs)
+        if (std::none_of(out.streams.begin(), out.streams.end(), [&](const StreamInfo& s) { return s.codec == codec; })) {
+            err = L"Output is missing the " + widen(codec) + L" stream";
+            return false;
+        }
+    return true;
+}
+
+// Checks a written file: it opens, `streams` accepts what it holds, the duration matches and it decodes.
+// Fills `summary` with what was confirmed.
+static bool verify(RunCtx& c, const std::wstring& path, double expectDur, const std::function<bool(const MediaInfo&, std::wstring&)>& streams,
+                   MediaInfo& out, std::wstring& summary, std::wstring& err, const std::vector<double>& joins = {}) {
     if (!probeFile(c.deps.ffprobe(), path, out, &c.t.cancel)) {
         err = L"Output does not open: " + out.error;
         return false;
     }
-    int n = 0;
-    for (auto& s : out.streams)
-        if (s.type != "data") n++;
-    if (expectStreams > 0 && n < expectStreams) {
-        err = L"Output has " + std::to_wstring(n) + L" streams, expected " + std::to_wstring(expectStreams);
-        return false;
-    }
-    if (expect && !expect->empty() && !checkExpect(out, *expect, err)) return false;
-    for (auto& codec : expectCodecs) {
-        bool found = false;
-        for (auto& s : out.streams) found = found || s.codec == codec;
-        if (!found) {
-            err = L"Output is missing the " + widen(codec) + L" stream";
-            return false;
-        }
-    }
+    if (!streams(out, err)) return false;
     if (expectDur > 1 && out.duration > 0) {
         double tol = std::max(1.5, expectDur * 0.02);
         if (std::fabs(out.duration - expectDur) > tol) {
@@ -311,6 +317,7 @@ static bool verify(RunCtx& c, const std::wstring& path, int expectStreams, doubl
         }
     }
     if (!decodeCheck(c, path, out.duration, joins, err)) return false;
+    auto n = std::count_if(out.streams.begin(), out.streams.end(), [](const StreamInfo& s) { return s.type != "data"; });
     summary = L"verified: " + std::to_wstring(n) + L" streams, " + fmtDuration(out.duration) + L", " + fmtBytes((double)fileSize(path));
     return true;
 }
@@ -413,8 +420,7 @@ static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const Media
         else if (contains(l, "invalid data found") || contains(l, "moov atom not found")) r.hint = L"The source file is damaged or incomplete.";
         else if (contains(l, "permission denied")) r.hint = L"The output folder is not writable. Pick another folder.";
         else r.hint = L"Open the log for FFmpeg's full message.";
-        if (!plan.encoder.empty() && isHwEncoderFailure(errText) && !c.t.triedSoftware && (contains(narrow(plan.encoder), "nvenc") ||
-                                                                                           contains(narrow(plan.encoder), "qsv") || contains(narrow(plan.encoder), "amf"))) {
+        if (isHwEncoder(narrow(plan.encoder)) && isHwEncoderFailure(errText) && !c.t.triedSoftware) {
             c.t.triedSoftware = true;
             c.log(L"Hardware encoder failed; retrying with the software encoder.");
             r.retryNow = true;
@@ -422,10 +428,6 @@ static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const Media
         return r;
     }
     c.stage(L"verifying");
-    std::vector<std::string> codecs;
-    for (int idx : plan.copiedSourceStreams)
-        for (auto& s : src.streams)
-            if (s.index == idx) codecs.push_back(s.codec);
     std::wstring summary, verr;
     c.log(L"verifying " + std::to_wstring(plan.expect.size()) + L" streams against the plan, then decoding the start and the end");
     std::vector<double> joins;  // a lossless cut's joins, on the output timeline
@@ -434,12 +436,9 @@ static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const Media
         if (plan.cut.keep.front().first > 0.0005) joins.push_back(0);
         for (size_t k = 0; k + 1 < plan.cut.keep.size(); k++) joins.push_back(at += plan.cut.keep[k].second - plan.cut.keep[k].first);
     }
-    if (!verify(c, tmp, plan.outStreams, dur, codecs, outInfo, summary, verr, &plan.expect, joins)) {
-        if (c.canceled()) {
-            DeleteFileW(tmp.c_str());
-            return fail(L"Canceled");
-        }
+    if (!verify(c, tmp, dur, [&](const MediaInfo& m, std::wstring& e) { return checkExpect(m, plan.expect, e); }, outInfo, summary, verr, joins)) {
         DeleteFileW(tmp.c_str());
+        if (c.canceled()) return fail(L"Canceled");
         return fail(L"Verification failed: " + verr, L"Nothing was kept. Open the log, then Retry.");
     }
     finalPath = outPath;
@@ -473,6 +472,7 @@ RunResult runDownload(RunCtx& c) {
     DlOut out = (DlOut)std::clamp((int)sp["out"].num(0), 0, 5);
     if (auto why = waitTools(c, {Dep::YtDlp, Dep::FFmpeg, Dep::Deno}); !why.empty()) return fail(why);
     Hold hy(c.deps, Dep::YtDlp), hf(c.deps, Dep::FFmpeg), hd(c.deps, Dep::Deno);
+    const std::wstring ytVersion = c.deps.view(Dep::YtDlp).version;  // held: it does not change while this runs
     DlOptions o;
     o.cookiesBrowser = c.settings.cookiesBrowser;
     o.cookiesFile = c.settings.cookiesFile;
@@ -481,22 +481,28 @@ RunResult runDownload(RunCtx& c) {
     ProcOpts popts;
     popts.env = {{L"PYTHONIOENCODING", L"utf-8"}, {L"PYTHONUTF8", L"1"}};
     popts.pathPrepend = {c.deps.ffmpegDir(), dirName(c.deps.deno())};
+    popts.lowPriority = c.settings.lowPriority;  // yt-dlp starts FFmpeg itself
 
     auto handleYtError = [&](const std::string& errText) -> RunResult {
         std::wstring msg, hint;
         DlError e = classifyError(errText, msg, hint);
         RunResult r = fail(msg.empty() ? L"yt-dlp failed" : msg, hint);
+        const bool refused = contains(lower(errText), "http error 403");
         if (e == DlError::Extraction && !c.t.triedUpdate) {
-            c.t.triedUpdate = true;
             c.stage(L"site changed: updating yt-dlp");
             hy.drop();
             std::wstring note;
-            bool changed = c.deps.updateYtDlpNow(c.settings.nightlyFallback, note);
+            auto update = c.deps.updateYtDlpNow(ytVersion, c.settings.nightlyFallback, note);
             c.log(note);
-            if (changed) {
+            c.t.triedUpdate = update != Deps::YtUpdate::Staged;  // a staged one is not in use yet: look again next time
+            if (update == Deps::YtUpdate::Newer) {
                 c.specSet("infoFile", "");
                 r.retryNow = true;
-            } else if (contains(lower(errText), "http error 403")) {
+            } else if (update == Deps::YtUpdate::Staged) {
+                c.specSet("infoFile", "");
+                r.retryAfterMs = 30000 * (c.t.autoRetries + 1);
+                r.hint = L"A newer yt-dlp is ready and takes over once the other running downloads finish. Retry then.";
+            } else if (refused) {
                 // A refused stream URL is often a one-off: read the link again (fresh URLs) and retry, twice at most.
                 c.specSet("infoFile", "");
                 r.retryAfterMs = 4000 * (c.t.autoRetries + 1);
@@ -506,7 +512,7 @@ RunResult runDownload(RunCtx& c) {
             }
         } else if (e == DlError::Network) {
             r.retryAfterMs = 5000 * (c.t.autoRetries + 1);
-        } else if (e == DlError::Extraction && contains(lower(errText), "http error 403")) {
+        } else if (e == DlError::Extraction && refused) {
             c.specSet("infoFile", "");  // yt-dlp was updated on an earlier try: fresh URLs are all that is left
             r.retryAfterMs = 4000 * (c.t.autoRetries + 1);
         } else if (e == DlError::Format && !c.t.triedUpdate) {
@@ -668,7 +674,7 @@ RunResult runDownload(RunCtx& c) {
     if ((o.audioExtract || !sel.audioId.empty()) && !ac.empty() && ac != "unknown") codecs.push_back(ac);
     double expDur = (secA.empty() && secB.empty()) ? yr.info.duration : 0;
     std::wstring summary, verr;
-    if (!verify(c, got, (int)codecs.size(), expDur, codecs, mi, summary, verr)) {
+    if (!verify(c, got, expDur, [&](const MediaInfo& m, std::wstring& err) { return checkCodecs(m, codecs, err); }, mi, summary, verr)) {
         if (c.canceled()) return fail(L"Canceled");
         return fail(L"Verification failed: " + verr, L"The file was kept for inspection: " + got);
     }
@@ -697,56 +703,38 @@ RunResult runDownload(RunCtx& c) {
     r.ok = true;
     r.result = briefMedia(mi) + L"  \u00b7  verified";
 
-    // 6a. MP4 (H.264 CRF 16 + AAC, copying what already fits) or MOV (truly lossless).
-    if (out == DlOut::MP4 || out == DlOut::MOV) {
+    // 6. The conversion, for every output but Original.
+    if (out != DlOut::Original && out != DlOut::AudioOriginal) {
         ConvertSpec cs;
-        cs.container = out == DlOut::MP4 ? Container::MP4 : Container::MOV;
-        cs.keepSubs = true;
-        const StreamInfo* v = mi.video();
-        const StreamInfo* au = mi.audio();
-        const char* wantCodec = prefs.hevc ? "hevc" : "h264";
-        cs.vcodec = v && v->codec == wantCodec ? VCodec::Copy : prefs.hevc ? VCodec::H265 : VCodec::H264;
-        cs.rate = RateMode::Quality;
-        cs.quality = prefs.crf;
-        cs.speed = "slow";  // slow for downloads: best quality per bit at these CRFs (NVENC p6)
-        cs.accel = c.t.triedSoftware ? Accel::Software : c.settings.encoder;  // fastest encoder unless Settings says otherwise
         cs.channels = prefs.channels;  // a change re-encodes the audio (AAC in MP4, exact PCM in MOV)
-        if (out == DlOut::MP4) {
-            cs.acodec = !au || au->codec == "aac" ? ACodec::Copy : ACodec::AAC;
+        std::wstring doing;
+        if (dlOutIsAudio(out)) {  // MP3 is a labelled lossy step; WAV is an exact decode
+            cs.audio = out == DlOut::AudioMP3 ? AudioTarget::MP3 : AudioTarget::WAV;
+            cs.mp3Vbr = false;
+            cs.mp3Kbps = 320;
+            doing = out == DlOut::AudioMP3 ? L"encoding MP3 320 kb/s (lossy)" : L"decoding to WAV (exact)";
+        } else {  // MP4 (H.264 or H.265 at the chosen CRF + AAC) or MOV (exact audio), copying what already fits
+            cs.container = out == DlOut::MP4 ? Container::MP4 : Container::MOV;
+            cs.keepSubs = true;
+            const StreamInfo* v = mi.video();
+            const StreamInfo* au = mi.audio();
+            cs.vcodec = v && v->codec == (prefs.hevc ? "hevc" : "h264") ? VCodec::Copy : prefs.hevc ? VCodec::H265 : VCodec::H264;
+            cs.rate = RateMode::Quality;
+            cs.quality = prefs.crf;
+            cs.speed = "slow";  // slow for downloads: best quality per bit at these CRFs (NVENC p6)
+            cs.accel = c.t.triedSoftware ? Accel::Software : c.settings.encoder;  // fastest encoder unless Settings says otherwise
             cs.aacKbps = 320;  // stereo 320k, mono 160k, surround 80k per channel (aacKbpsFor)
-        } else {
-            cs.acodec = ACodec::Copy;  // planConvert decodes to exact PCM what MOV cannot copy
+            // MOV: planConvert decodes to exact PCM what it cannot copy.
+            cs.acodec = out == DlOut::MOV || !au || au->codec == "aac" ? ACodec::Copy : ACodec::AAC;
+            doing = cs.vcodec == VCodec::Copy ? L"converting audio" : std::wstring(prefs.hevc ? L"encoding H.265 CRF " : L"encoding H.264 CRF ") + std::to_wstring(prefs.crf);
         }
         Plan plan = planConvert(mi, cs, c.caps);
         if (!plan.ok) return fail(plan.error);
         c.setClass(plan.cls);
         for (auto& l : plan.lines) c.log(L"plan: " + l);
         for (auto& w : plan.warnings) c.log(L"note: " + w);
-        c.stage(plan.cls == QualityClass::Copy ? L"remuxing (copy)" : cs.vcodec == VCodec::Copy ? L"converting audio" : std::wstring(prefs.hevc ? L"encoding H.265 CRF " : L"encoding H.264 CRF ") + std::to_wstring(prefs.crf));
-        std::wstring target = joinPath(outDir, titleStem + plan.ext);
-        if (fileExists(target)) target = uniquePath(target);
-        MediaInfo outInfo;
-        RunResult rr = runFfmpegPlan(c, got, mi, plan, target, mi.duration, finalPath, outInfo);
-        if (!rr.ok) return rr;
-        keepOrDelete(got);
-        c.setOutput(finalPath);
-        r.result = rr.result;
-    }
-
-    // 6b. Optional audio conversion (MP3 is a labelled lossy step; WAV is an exact decode).
-    if (out == DlOut::AudioMP3 || out == DlOut::AudioWAV) {
-        ConvertSpec cs;
-        cs.audio = out == DlOut::AudioMP3 ? AudioTarget::MP3 : AudioTarget::WAV;
-        cs.mp3Vbr = false;
-        cs.mp3Kbps = 320;
-        cs.channels = prefs.channels;
-        Plan plan = planConvert(mi, cs, EncoderCaps());
-        if (!plan.ok) return fail(plan.error);
-        c.setClass(plan.cls);
-        c.stage(out == DlOut::AudioMP3 ? L"encoding MP3 320 kb/s (lossy)" : L"decoding to WAV (exact)");
-        for (auto& w : plan.warnings) c.log(w);
-        std::wstring target = joinPath(outDir, titleStem + plan.ext);
-        if (fileExists(target)) target = uniquePath(target);
+        c.stage(plan.cls == QualityClass::Copy ? L"remuxing (copy)" : doing);
+        std::wstring target = uniquePath(joinPath(outDir, titleStem + plan.ext));
         MediaInfo outInfo;
         RunResult rr = runFfmpegPlan(c, got, mi, plan, target, mi.duration, finalPath, outInfo);
         if (!rr.ok) return rr;
@@ -904,6 +892,25 @@ static RunResult runLosslessCut(RunCtx& c, const std::wstring& input, const Medi
             temps.push_back(f);
             return f;
         };
+        // Part k of this stream into its own file. From the start of the file nothing is dropped; anywhere
+        // else `seek` is where to open the input, and the packets it returns from before the cut are left out.
+        struct Piece {
+            bool fromStart = true;
+            double seek = 0, length = 0;  // length 0: to the end
+            long long frames = -1;        // video: this many packets instead
+        };
+        auto extract = [&](int k, const Piece& p, std::wstring& file) {
+            const bool pcm = t.mode == CutTrack::Pcm;  // decoded: trimmed to the sample
+            file = partFile(k);
+            std::vector<std::wstring> args;
+            if (!p.fromStart) args.insert(args.end(), {L"-ss", secs(p.seek)});
+            args.insert(args.end(), {L"-i", input, L"-map", L"0:" + idx, L"-c", pcm ? widen(t.codec) : L"copy"});
+            if (!p.fromStart && !pcm) args.insert(args.end(), {L"-bsf:0", dropEarly});
+            if (p.frames >= 0) args.insert(args.end(), {L"-frames:0", std::to_wstring(p.frames)});
+            if (p.length > 0) args.insert(args.end(), {L"-t", secs(p.length)});  // counts from the cut (or the file's start)
+            args.insert(args.end(), {L"-f", partFmt, file});
+            return ff(args);
+        };
         auto stepStage = [&](int k) {
             c.stage(L"cutting " + std::wstring(what) + L" #" + idx + L", part " + std::to_wstring(k + 1) + L" of " + std::to_wstring(parts));
             c.progress(steps ? 0.85 * step / steps : 0, -1, L"");
@@ -958,46 +965,22 @@ static RunResult runLosslessCut(RunCtx& c, const std::wstring& input, const Medi
                             if (fromStart || pk[i].pts >= a - tol) frames++;
                     }
                 }
-                std::wstring f = partFile(k);
-                std::vector<std::wstring> args;
-                if (!fromStart) args.insert(args.end(), {L"-ss", secs(a - 0.0005)});
-                args.insert(args.end(), {L"-i", input, L"-map", L"0:" + idx, L"-c", L"copy"});
-                if (!fromStart) args.insert(args.end(), {L"-bsf:0", dropEarly});
-                if (frames >= 0) args.insert(args.end(), {L"-frames:0", std::to_wstring(frames)});
-                args.insert(args.end(), {L"-f", partFmt, f});
-                if (!ff(args)) return fail(err);
+                std::wstring f;
+                if (!extract(k, {fromStart, a - 0.0005, 0, frames}, f)) return fail(err);
                 if (fromStart && !firstPts(offset)) return fail(err);
                 entry(f, atEnd(k) ? 0 : len - (fromStart ? offset : 0), false);
             }
-        } else if (t.mode == CutTrack::Pcm) {
+        } else if (t.mode == CutTrack::Pcm || t.mode == CutTrack::Subtitle) {
+            const bool sub = t.mode == CutTrack::Subtitle;
             for (int k = 0; k < parts; k++) {
                 stepStage(k);
-                double a = keep[k].first, len = keep[k].second - a;
+                double a = keep[k].first, len = atEnd(k) ? 0 : keep[k].second - a;
                 bool fromStart = a <= 0.0005;
-                if (fromStart && !firstPts(offset)) return fail(err);
-                std::wstring f = partFile(k);
-                std::vector<std::wstring> args;
-                if (!fromStart) args.insert(args.end(), {L"-ss", secs(a)});  // decoded: trimmed to the sample
-                args.insert(args.end(), {L"-i", input, L"-map", L"0:" + idx, L"-c:0", widen(t.codec)});
-                if (!atEnd(k)) args.insert(args.end(), {L"-t", secs(len)});  // output times count from the cut (or the file's start)
-                args.insert(args.end(), {L"-f", partFmt, f});
-                if (!ff(args)) return fail(err);
-                entry(f, atEnd(k) ? 0 : len - (fromStart ? offset : 0), false);
-            }
-        } else if (t.mode == CutTrack::Subtitle) {
-            for (int k = 0; k < parts; k++) {
-                stepStage(k);
-                double a = keep[k].first, len = keep[k].second - a;
-                bool fromStart = a <= 0.0005;
-                std::wstring f = partFile(k);
-                std::vector<std::wstring> args;
-                if (!fromStart) args.insert(args.end(), {L"-ss", secs(a)});
-                args.insert(args.end(), {L"-i", input, L"-map", L"0:" + idx, L"-c", L"copy"});
-                if (!fromStart) args.insert(args.end(), {L"-bsf:0", dropEarly});
-                if (!atEnd(k)) args.insert(args.end(), {L"-t", secs(len)});
-                args.insert(args.end(), {L"-f", partFmt, f});
-                if (!ff(args)) return fail(err);
-                entry(f, atEnd(k) ? 0 : len, true);  // cues keep their place in the part (not moved to its start)
+                if (fromStart && !sub && !firstPts(offset)) return fail(err);
+                std::wstring f;
+                if (!extract(k, {fromStart, a, len}, f)) return fail(err);
+                // Cues keep their place in the part (not moved to its start).
+                entry(f, len > 0 && fromStart ? len - offset : len, sub);
             }
         } else {
             // Packets near every cut, then the parts: the audio's own timeline (`placed`) follows the picture's (`at`).
@@ -1021,15 +1004,9 @@ static RunResult runLosslessCut(RunCtx& c, const std::wstring& input, const Medi
                 AudioCut ac = pickAudioPackets(pk, placed, at, a, atEnd(k) ? 0 : len, fromStart);
                 if (!ac.ok) return fail(L"Audio #" + idx + L" has no packets near the cut at " + fmtFixed(a, 3) + L" s.");
                 if (fromStart) placed = offset = ac.first;
-                std::wstring f = partFile(k);
-                std::vector<std::wstring> args;
-                if (!fromStart) args.insert(args.end(), {L"-ss", secs(ac.first - 0.0001)});
-                args.insert(args.end(), {L"-i", input, L"-map", L"0:" + idx, L"-c", L"copy"});
-                if (!fromStart) args.insert(args.end(), {L"-bsf:0", dropEarly});
+                std::wstring f;
                 // Stops before the packet that starts the next part (copied packets stop by their timestamps).
-                if (ac.length > 0) args.insert(args.end(), {L"-t", secs(fromStart ? ac.first + ac.length : ac.length)});
-                args.insert(args.end(), {L"-f", partFmt, f});
-                if (!ff(args)) return fail(err);
+                if (!extract(k, {fromStart, ac.first - 0.0001, ac.length > 0 && fromStart ? ac.first + ac.length : ac.length}, f)) return fail(err);
                 entry(f, ac.length, false);
                 placed += ac.length;
                 at += len;

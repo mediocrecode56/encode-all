@@ -142,7 +142,7 @@ bool parseTime(const std::wstring& in, double& out) {
     bool inFrac = false, any = false;
     for (wchar_t c : s) {
         if (c >= L'0' && c <= L'9') {
-            any = true;
+            any = true;  // this field has a digit, before or after its decimal point
             if (inFrac) {
                 frac += (c - L'0') * scale;
                 scale /= 10;
@@ -162,9 +162,8 @@ bool parseTime(const std::wstring& in, double& out) {
             return false;
         }
     }
-    if (!any && !inFrac) return false;
+    if (!any) return false;
     out = total * 60 + part + frac;
-    if (fields == 0) out = part + frac;
     return true;
 }
 
@@ -192,8 +191,8 @@ bool parseRanges(const std::wstring& in, int max, std::vector<int>& out) {
         b = a;
         if (i < s.size() && s[i] == L'-') {
             i++;
-            if (i < s.size() && (s[i] == L',' || s[i] == L' ')) b = max;
-            else if (i >= s.size()) b = max;
+            while (i < s.size() && s[i] == L' ') i++;
+            if (i >= s.size() || s[i] == L',' || s[i] == L';') b = max;  // "8-": to the end
             else if (!num(b)) return false;
         }
         if (a > b) std::swap(a, b);
@@ -291,7 +290,7 @@ std::wstring joinPath(const std::wstring& a, const std::wstring& b) {
 static std::wstring lp(const std::wstring& p) {
     if (p.size() < 240 || startsWith(p, L"\\\\?\\")) return p;
     if (p.size() > 2 && p[1] == L':') return L"\\\\?\\" + replaceAll(p, L"/", L"\\");
-    if (startsWith(p, L"\\\\")) return L"\\\\?\\UNC\\" + p.substr(2);
+    if (startsWith(p, L"\\\\")) return L"\\\\?\\UNC\\" + replaceAll(p.substr(2), L"/", L"\\");
     return p;
 }
 
@@ -390,14 +389,12 @@ bool removeTree(const std::wstring& p) {
 }
 
 std::wstring uniquePath(const std::wstring& desired) {
-    if (!fileExists(desired) && !dirExists(desired) && !fileExists(desired + L".tmp")) return desired;
-    std::wstring dir = dirName(desired), st = stem(desired), ext;
-    std::wstring f = fileName(desired);
-    size_t k = f.find_last_of(L'.');
-    if (k != std::wstring::npos && k > 0) ext = f.substr(k);
+    if (!fileExists(desired) && !dirExists(desired)) return desired;
+    std::wstring dir = dirName(desired), st = stem(desired);
+    std::wstring ext = fileName(desired).substr(st.size());  // as written: extension() lowers it
     for (int i = 1; i < 100000; i++) {
         std::wstring c = joinPath(dir, st + L" (" + std::to_wstring(i) + L")" + ext);
-        if (!fileExists(c) && !dirExists(c) && !fileExists(c + L".tmp")) return c;
+        if (!fileExists(c) && !dirExists(c)) return c;
     }
     return desired + L"." + std::to_wstring(GetTickCount64());
 }

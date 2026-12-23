@@ -58,10 +58,10 @@ struct ConvertSpec {
 };
 
 void applyPreset(ConvertSpec& s, Preset p);
-const wchar_t* presetName(Preset p);
 const wchar_t* vcodecName(VCodec c);
 const wchar_t* accelName(Accel a);
 bool isDnxhr(VCodec c);
+bool isHwEncoder(const std::string& encoder);  // NVENC, Quick Sync or AMF
 
 struct EncoderCaps {
     bool probed = false;
@@ -116,9 +116,7 @@ struct Plan {
     bool estVariable = false, estCapped = false;
     VideoPreview preview;
     std::wstring estText;
-    int outStreams = 0;
-    std::vector<int> copiedSourceStreams;  // for verification
-    std::vector<OutExpect> expect;         // every output stream, in order
+    std::vector<OutExpect> expect;         // every output stream, in order (checked after the job)
     // Two-pass (x264/x265 at a target bitrate): pass1Args run first to the null muxer. "{PASSLOG}" in
     // either list is the pass log's name, relative to the folder FFmpeg runs in.
     bool twoPass = false;
@@ -134,7 +132,7 @@ std::string pickEncoder(VCodec c, Accel a, RateMode r, const EncoderCaps& caps, 
 const wchar_t* pcmBitsName(int bits);  // exact, 16-bit, 24-bit, 32-bit float
 // AAC quality is named by its stereo bitrate; mono gets half, surround a quarter per channel (max 512k).
 int aacKbpsFor(int quality, int channels);
-int aacSampleRate(int sourceRate);  // the source rate when AAC takes it, else 48000 or 44100
+int aacSampleRate(int sourceRate);  // the source rate when AAC (and MP3) takes it, else 48000 or 44100
 // The channel count a track changes to for the CHANNELS choice (0 source, 1 mono, 2 stereo), or 0 when it
 // stays as it is. Downmixes use FFmpeg's standard matrix; mono to stereo duplicates the channel.
 int remixTo(int sourceChannels, int want);

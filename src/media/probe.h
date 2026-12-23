@@ -10,12 +10,12 @@ namespace ea {
 struct StreamInfo {
     int index = 0;
     std::string type;  // video, audio, subtitle, data, attachment
-    std::string codec, codecLong, profile;
+    std::string codec, profile;
     // video
     int width = 0, height = 0;
     double fps = 0;
     std::string fpsRaw;  // r_frame_rate, e.g. 24000/1001 (passed through untouched)
-    std::string sar, dar, pixFmt, colorRange, colorSpace, colorTransfer, colorPrimaries, fieldOrder;
+    std::string sar, pixFmt, colorRange, colorSpace, colorTransfer, colorPrimaries, fieldOrder;
     int bitDepth = 0;
     int rotation = 0;
     bool attachedPic = false;
@@ -33,6 +33,7 @@ struct StreamInfo {
     bool isAudio() const { return type == "audio"; }
     bool isSub() const { return type == "subtitle"; }
     bool hdr() const { return colorTransfer == "smpte2084" || colorTransfer == "arib-std-b67"; }
+    bool interlaced() const { return fieldOrder == "tt" || fieldOrder == "bb" || fieldOrder == "tb" || fieldOrder == "bt"; }
     bool lossyAudio() const;
     bool textSub() const;
 };
@@ -40,7 +41,7 @@ struct StreamInfo {
 struct MediaInfo {
     bool ok = false;
     std::wstring path, error;
-    std::string formatName, formatLong;
+    std::string formatName;
     double duration = 0, bitrate = 0;
     double startTime = 0;  // the first timestamp (FFmpeg's -ss and filter times count from it)
     uint64_t size = 0;
@@ -64,7 +65,10 @@ std::wstring briefMedia(const MediaInfo& m);
 std::wstring codecLabel(const std::string& codec);  // "h264" -> "H.264", "pcm_s24le" -> "PCM 24-bit"
 std::wstring resolutionLabel(int w, int h, double fps);  // "1080p60", "1080p 23.976", "1000x750"
 std::wstring channelsLabel(int channels, const std::string& layout = "");  // "stereo", "5.1"
-int pixFmtDepth(const std::string& pixFmt);
-std::string pixFmtChroma(const std::string& pixFmt);  // "420", "422", "444", "" if unknown
+// What an FFmpeg pixel format name stores: "yuv420p10le", "p010le", "gbrap12le", "rgb48le", ...
+int pixFmtDepth(const std::string& pixFmt);            // bits per component, 0 for an empty name
+std::string pixFmtChroma(const std::string& pixFmt);  // "420", "422", "444", "440", "411", "410", "400" (gray), "" if unknown
+bool pixFmtRgb(const std::string& pixFmt);
+bool pixFmtAlpha(const std::string& pixFmt);
 
 }  // namespace ea

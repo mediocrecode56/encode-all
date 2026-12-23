@@ -81,8 +81,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         return 0;
     }
     if (AppUpdater::startupGuard()) return 0;
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    OleInitialize(nullptr);
+    OleInitialize(nullptr);  // COM for the file dialogs, OLE for drag and drop
     ui::MainWindow win;
     if (!win.create(inst, show, args)) {
         MessageBoxW(nullptr, L"Could not create the window.", L"Encode All", MB_ICONERROR);
@@ -95,10 +94,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         DispatchMessageW(&m);
     }
     OleUninitialize();
-    CoUninitialize();
-    if (mutex) {
-        ReleaseMutex(mutex);
-        CloseHandle(mutex);
-    }
+    ReleaseMutex(mutex);
+    CloseHandle(mutex);
     return 0;
 }

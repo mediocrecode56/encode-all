@@ -31,7 +31,6 @@ struct Value {
     bool isObj() const { return t == Obj; }
     bool isArr() const { return t == Arr; }
     bool isStr() const { return t == Str; }
-    bool isNum() const { return t == Num; }
     bool has(const char* k) const;
     const Value& operator[](const char* k) const;
     const Value& operator[](const std::string& k) const { return (*this)[k.c_str()]; }

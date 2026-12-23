@@ -60,6 +60,8 @@ std::wstring Deps::exeIn(Dep d, const std::wstring& dir) const {
     return L"";
 }
 
+bool Deps::hasPrevious(Dep d) const { return fileExists(exeIn(d, joinPath(root(d), L"previous"))); }
+
 std::wstring Deps::ytdlp() const { return exeIn(Dep::YtDlp, joinPath(root(Dep::YtDlp), L"current")); }
 std::wstring Deps::ffmpeg() const { return exeIn(Dep::FFmpeg, joinPath(root(Dep::FFmpeg), L"current")); }
 std::wstring Deps::ffprobe() const { return joinPath(joinPath(root(Dep::FFmpeg), L"current"), L"ffprobe.exe"); }
@@ -91,7 +93,7 @@ DepView Deps::view(Dep d) const {
     v.path = exeIn(d, joinPath(root(d), L"current"));
     v.channel = s.channel;
     v.checked = s.checked;
-    v.hasPrevious = fileExists(exeIn(d, joinPath(root(d), L"previous")));
+    v.hasPrevious = s.hasPrevious;
     return v;
 }
 
@@ -119,6 +121,7 @@ void Deps::load() {
         s.checked = o["checked"].integer(0);
         s.installed = o["installed"].integer(0);
         s.present = fileExists(exeIn(d, joinPath(root(d), L"current"))) && (d != Dep::FFmpeg || fileExists(ffprobe()));
+        s.hasPrevious = hasPrevious(d);
         // A staged update left from a previous session is swapped in now: nothing uses it yet.
         std::wstring staged = joinPath(root(d), L"new");
         if (fileExists(exeIn(d, staged)) && o["pendingSha"].isStr()) {
@@ -198,31 +201,36 @@ bool Deps::waitReady(Dep d, const std::atomic<bool>& cancel) {
     return true;
 }
 
-bool Deps::fetchExpected(Dep d, const std::wstring& channel, std::string& sha, std::wstring& err) {
-    std::wstring url;
-    std::string name;
+// Where a tool comes from: the release folder, the file in it and the published checksums.
+struct Source {
+    std::wstring base, file, sums;
+    std::string listed;  // the file's name in the checksum list ("": the list is about this file alone)
+};
+
+static Source sourceOf(Dep d, const std::wstring& channel) {
+    const std::wstring gh = L"https://github.com/";
     switch (d) {
         case Dep::YtDlp:
-            url = channel == L"nightly" ? L"https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/SHA2-256SUMS"
-                                        : L"https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
-            name = "yt-dlp.exe";
-            break;
+            return {gh + (channel == L"nightly" ? L"yt-dlp/yt-dlp-nightly-builds" : L"yt-dlp/yt-dlp") + L"/releases/latest/download/", L"yt-dlp.exe", L"SHA2-256SUMS",
+                    "yt-dlp.exe"};
         case Dep::FFmpeg:
-            url = L"https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/checksums.sha256";
-            name = "ffmpeg-master-latest-win64-gpl.zip";
-            break;
+            return {gh + L"yt-dlp/FFmpeg-Builds/releases/download/latest/", L"ffmpeg-master-latest-win64-gpl.zip", L"checksums.sha256",
+                    "ffmpeg-master-latest-win64-gpl.zip"};
         case Dep::Deno:
-            url = L"https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip.sha256sum";
-            name = "";
-            break;
+            return {gh + L"denoland/deno/releases/latest/download/", L"deno-x86_64-pc-windows-msvc.zip", L"deno-x86_64-pc-windows-msvc.zip.sha256sum", ""};
     }
+    return {};
+}
+
+bool Deps::fetchExpected(Dep d, const std::wstring& channel, std::string& sha, std::wstring& err) {
+    const Source src = sourceOf(d, channel);
     std::string body;
-    auto r = httpGet(url, &body, L"", nullptr, &stop_, 1 << 20);
+    auto r = httpGet(src.base + src.sums, &body, L"", nullptr, &stop_, 1 << 20);
     if (!r.ok) {
         err = L"Could not reach GitHub (" + r.error + L")";
         return false;
     }
-    sha = extractHash(body, name);
+    sha = extractHash(body, src.listed);
     if (sha.empty()) {
         err = L"No published checksum found";
         return false;
@@ -285,24 +293,10 @@ bool Deps::stage(Dep d, const std::wstring& channel, const std::string& sha, std
         err = L"Cannot create a clean staging area in " + r + L". Check disk space and folder permissions.";
         return false;
     }
-    std::wstring url, file;
-    switch (d) {
-        case Dep::YtDlp:
-            url = channel == L"nightly" ? L"https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp.exe"
-                                        : L"https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
-            file = joinPath(dl, L"yt-dlp.exe");
-            break;
-        case Dep::FFmpeg:
-            url = L"https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
-            file = joinPath(dl, L"ffmpeg.zip");
-            break;
-        case Dep::Deno:
-            url = L"https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
-            file = joinPath(dl, L"deno.zip");
-            break;
-    }
+    const Source src = sourceOf(d, channel);
+    const std::wstring file = joinPath(dl, src.file);
     uint64_t last = 0;
-    auto res = httpGet(url, nullptr, file,
+    auto res = httpGet(src.base + src.file, nullptr, file,
                        [&](uint64_t done, uint64_t total) {
                            if (done - last < (1u << 20) && done != total) return;
                            last = done;
@@ -393,6 +387,7 @@ bool Deps::swapIn(Dep d) {
                 if (!installed && hadCur) MoveFileExW(prev.c_str(), cur.c_str(), 0);
             }
         }
+        s.hasPrevious = hasPrevious(d);
         if (installed) {
             s.present = true;
             version = s.version = s.pendingVersion;
@@ -562,16 +557,24 @@ void Deps::startMaintenance(bool autoUpdate, bool force) {
     });
 }
 
-bool Deps::updateYtDlpNow(bool allowNightly, std::wstring& note) {
-    std::wstring n;
-    bool changed = install(Dep::YtDlp, false, n);
-    note = n;
-    if (changed || !allowNightly || repairing_ || stop_) return changed;
+Deps::YtUpdate Deps::updateYtDlpNow(const std::wstring& used, bool allowNightly, std::wstring& note) {
+    auto newer = [&] { return view(Dep::YtDlp).version != used; };
+    auto installedBefore = [&] {
+        note = L"yt-dlp " + view(Dep::YtDlp).version + L" is already in place (this try ran " + used + L")";
+        return YtUpdate::Newer;
+    };
+    if (newer()) return installedBefore();
+    if (install(Dep::YtDlp, false, note)) return YtUpdate::Newer;
+    if (newer()) return installedBefore();  // another failed download installed it while this one waited
     auto v = view(Dep::YtDlp);
-    if (v.staged || v.channel == L"nightly" || !v.error.empty()) return false;
-    changed = install(Dep::YtDlp, false, n, L"nightly");
-    note = changed ? L"yt-dlp switched to the nightly build: " + n : n;
-    return changed;
+    if (v.staged && v.error.empty()) return YtUpdate::Staged;
+    if (!allowNightly || repairing_ || stop_ || v.channel == L"nightly" || !v.error.empty()) return YtUpdate::None;
+    std::wstring n;
+    bool changed = install(Dep::YtDlp, false, n, L"nightly");
+    v = view(Dep::YtDlp);
+    changed = changed || v.version != used;
+    note = changed || v.staged ? L"yt-dlp switches to the nightly build: " + n : n;
+    return changed ? YtUpdate::Newer : v.staged && v.error.empty() ? YtUpdate::Staged : YtUpdate::None;
 }
 
 bool Deps::rollback(Dep d, std::wstring& note) {
@@ -614,6 +617,7 @@ bool Deps::rollback(Dep d, std::wstring& note) {
             return false;
         }
         bool kept = MoveFileExW(tmp.c_str(), prev.c_str(), 0) != FALSE;
+        s.hasPrevious = kept;
         s.version = version;
         if (!s.sha.empty()) s.skipSha = s.sha;
         s.sha.clear();

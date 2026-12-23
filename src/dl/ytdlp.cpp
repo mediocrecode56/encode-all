@@ -138,14 +138,11 @@ static YtResult fromValue(const json::Value& v) {
     in.id = v["id"].str();
     in.title = v["title"].str(in.id);
     in.uploader = v["uploader"].str(v["channel"].str());
-    in.webpageUrl = v["webpage_url"].str(v["original_url"].str());
-    in.extractor = v["extractor_key"].str(v["extractor"].str());
     in.liveStatus = v["live_status"].str();
     in.duration = v["duration"].num(0);
     in.chapters = (int)v["chapters"].size();
     in.hasSubs = v["subtitles"].size() > 0;
     in.thumb = thumbOf(v);
-    const json::Value& fl = v["formats"].isArr() ? v["formats"] : json::Value();
     auto addFmt = [&](const json::Value& f) {
         YtFormat x;
         x.id = f["format_id"].str();
@@ -166,14 +163,13 @@ static YtResult fromValue(const json::Value& v) {
         x.vbr = f["vbr"].num(0);
         x.abr = f["abr"].num(0);
         x.filesize = f["filesize"].num(f["filesize_approx"].num(0));
-        x.quality = f["quality"].num(0);
         x.drm = f["has_drm"].boolean(false);
         // Some extractors leave codecs unset on progressive files: assume both are present.
         if (!f.has("vcodec") && !f.has("acodec") && (x.width || x.height)) x.vcodec = x.acodec = "unknown";
         if (x.ext == "mhtml" || contains(x.note, "storyboard")) return;
         in.formats.push_back(x);
     };
-    for (auto& f : fl.a) addFmt(f);
+    for (auto& f : v["formats"].a) addFmt(f);
     if (in.formats.empty() && v.has("format_id")) addFmt(v);  // single-format sites
     r.ok = true;
     if (in.liveStatus == "is_live" || in.liveStatus == "is_upcoming") {
@@ -441,6 +437,8 @@ std::vector<std::wstring> buildInfoArgs(const std::wstring& url, bool flat, cons
 }
 
 std::vector<std::wstring> buildDownloadArgs(const DlOptions& o) {
+    // yt-dlp reads -o and the --print-to-file name as templates: a % in a title or folder is written twice.
+    auto literal = [](const std::wstring& s) { return replaceAll(s, L"%", L"%%"); };
     std::vector<std::wstring> a = {L"--ignore-config", L"--color", L"never", L"--newline", L"--progress", L"--no-playlist"};
     a.insert(a.end(), {L"--progress-template",
                        L"download:EAP|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|"
@@ -455,8 +453,8 @@ std::vector<std::wstring> buildDownloadArgs(const DlOptions& o) {
         std::wstring ext = o.sel.ext.substr(1);
         if (ext == L"mp4" || ext == L"mkv" || ext == L"webm" || ext == L"mov") a.insert(a.end(), {L"--remux-video", ext});
     }
-    a.insert(a.end(), {L"-P", o.outDir, L"-o", o.outStem + L".%(ext)s"});
-    if (!o.pathFile.empty()) a.insert(a.end(), {L"--print-to-file", L"after_move:%(filepath)s", o.pathFile});
+    a.insert(a.end(), {L"-P", o.outDir, L"-o", literal(o.outStem) + L".%(ext)s"});
+    if (!o.pathFile.empty()) a.insert(a.end(), {L"--print-to-file", L"after_move:%(filepath)s", literal(o.pathFile)});
     if (!o.ffmpegDir.empty()) a.insert(a.end(), {L"--ffmpeg-location", o.ffmpegDir});
     if (!o.deno.empty()) a.insert(a.end(), {L"--js-runtimes", L"deno:" + o.deno});
     a.insert(a.end(), {L"-N", std::to_wstring(std::clamp(o.fragments, 1, 32)), L"--retries", L"15", L"--fragment-retries", L"15", L"--retry-sleep",

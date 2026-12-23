@@ -3,8 +3,10 @@
 #pragma once
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -31,6 +33,7 @@ enum : UINT { WM_APP_QUEUE = WM_APP + 1, WM_APP_DEPS, WM_APP_RESULT, WM_APP_THUM
 constexpr unsigned S_Bold = 1, S_Mid = 2, S_Invert = 4, S_Disabled = 8, S_Click = 16, S_Right = 32, S_Selected = 64, S_Big = 128, S_Center = 256,
                    S_Mono = 512;
 constexpr UINT_PTR T_QUEUE = 1, T_FLASH = 2, T_HEALTHY = 3, T_SAVE = 4;
+constexpr WORD EN_ENTER = 0x7001, EN_ESCAPE = 0x7002, EN_LEFT = 0x7004;  // what an edit box tells the window (WM_COMMAND codes)
 enum Kind { K_Text, K_Fill, K_Line, K_Progress, K_Thumb, K_Region, K_Frame, K_Button, K_Check, K_Box, K_Cell, K_WinBtn, K_Icon, K_Bar, K_Chip };
 // K_Icon: a square icon button (value = Icon, S_Invert when its view is open; without S_Click a plain glyph).
 // K_Bar: a scroll position mark. K_Chip: a framed tag (a file's extension where a download shows its thumbnail).
@@ -52,6 +55,13 @@ struct Item {
 enum Edit { E_URLS, E_RANGE, E_SEGA, E_SEGB, E_CUSTOM, E_COUNT };
 enum class Overlay { None, Log, Settings, History };
 
+// A video of a link: what to download of it.
+struct DlItem {
+    YtEntry e;  // empty for a single video (DlGroup::info has it), so its index is 0
+    bool checked = true;
+    std::wstring from, to;  // the segment; empty: the whole video
+};
+
 struct DlGroup {
     uint64_t key = 0;
     int64_t order = 0;  // list position (newest first), carried into the tasks it starts
@@ -63,9 +73,14 @@ struct DlGroup {
     std::wstring note;  // a playlist read only in part: why
     YtInfo info;
     std::wstring infoFile;
-    std::vector<YtEntry> entries;
-    std::vector<char> checked;
-    std::vector<std::wstring> segA, segB;
+    std::vector<DlItem> items;  // one for a single video, a playlist's entries otherwise
+    bool ready() const { return !busy && error.empty(); }
+    DlItem* item(int index) {
+        for (auto& it : items)
+            if (it.e.index == index) return &it;
+        return nullptr;
+    }
+    int checkedCount() const { return (int)std::count_if(items.begin(), items.end(), [](const DlItem& it) { return it.checked; }); }
 };
 std::wstring rangesText(const DlGroup& g);                 // checked entries by playlist number: "1-3,7"
 bool applyRanges(DlGroup& g, const std::wstring& text);  // the range box back to checks
@@ -101,10 +116,22 @@ struct ListRow {
     RowId id;
 };
 
+// Links and files are read a few at a time; the rest wait here, on the UI thread, without a thread each.
+struct Lane {
+    static constexpr int kSlots = 4;
+    int active = 0;
+    std::deque<std::function<void()>> waiting;
+};
+
+// What a worker hands to the window.
 struct WorkResult {
-    int type = 0;  // 1 analyse (final), 2 probe, 3 playlist entries (more may follow)
+    enum Type { Nothing, Link, Entries, File } type = Nothing;  // Entries: some of a playlist's, more may follow
     uint64_t key = 0;
-    YtResult yt;
+    Lane* slot = nullptr;  // the reading slot this gives back
+    YtInfo info;
+    bool playlist = false;
+    std::wstring title;
+    std::vector<YtEntry> entries;
     std::wstring infoFile, error, hint, note;
     MediaInfo media;
 };
@@ -181,31 +208,32 @@ private:
     // The CHANNELS dropdown of every section: "source (5.1)" names what the items hold and keeps it; stereo and mono convert.
     void channelsField(int& x, int& y, int left, int right, int cur, const std::wstring& sources, bool enabled, std::function<void(int)> set);
     std::wstring sourceLayouts(int tab);  // the audio layouts of the selected item, else of every pending item: "5.1", "stereo, mono"
+    // The SAVE TO dropdown of Convert and Remux: beside the source, or a folder.
+    int saveToField(int x, int y, int maxW, std::wstring Settings::*dir);
     // A short mid-ink note at the end of an options row, when there is room for it.
     void rowNote(int x, int y, int right, const std::wstring& note);
     int fieldW(const std::wstring& caption, const std::wstring& value);
     int popup(const std::vector<std::wstring>& items, int checked);  // the app's own dropdown, under the clicked control
     int popup(const std::vector<std::wstring>& items, const std::vector<int>& checked);  // sectioned: one check per section
-    // The PRESET dropdown of Convert (built-in and saved) and Remux (saved): use, save, delete, or the
-    // preset to start with (index -1: the options last used).
-    struct PresetPick {
-        enum Act { None, Builtin, Use, Save } act = None;
-        int index = -1;
-    };
-    PresetPick presetMenu(const std::vector<std::wstring>& builtin, int builtinOn, const std::vector<std::wstring>& saved, int savedOn);
-    // The PRESET row's buttons for the saved preset in use (`active`, empty: none): save changes into it,
-    // rename, delete (asks first), start with it; and save the current options as a new preset.
+    // The PRESET row of Convert (built-in and saved presets) and Remux (saved ones): the dropdown, then buttons
+    // for the saved preset in use (save changes, rename, delete, at startup) and "save as new".
     struct PresetRow {
+        std::vector<std::wstring> builtin;
+        int builtinOn = -1;
         std::vector<std::wstring> names;  // every saved preset
-        std::wstring active;              // the saved preset in use
-        bool edited = false;              // the options differ from it
+        std::vector<bool> same;           // whose options are the current ones
+        std::wstring last;                // the saved preset picked last
         std::wstring startup;             // the preset the app starts with
+        std::function<void(int)> useBuiltin;
+        std::function<void(const std::wstring&)> use;
         std::function<void(const std::wstring&)> save;  // create or overwrite with the current options; becomes the one in use
         std::function<void(const std::wstring&, const std::wstring&)> rename;
         std::function<void(const std::wstring&)> remove;
         std::function<void(const std::wstring&)> setStartup;  // "" = the options last used
     };
-    void presetActions(int x, int& y, const RECT& a, const PresetRow& row);
+    void presetRow(int& y, const RECT& a, PresetRow row);
+    void presetMenu(const PresetRow& row, int savedOn);
+    void savePresetAs(const PresetRow& row, const std::wstring& suggested);  // asks for the name under the clicked control
     int rowH() const { return fonts_.lineH; }
     int barH() const { return S(40); }  // the top bar: drag area, title, window buttons (Weekly-style chrome)
     int itemH() const { return rowH() * 2 + S(30); }  // a list row: two lines beside its thumbnail, with room above and below
@@ -216,18 +244,28 @@ private:
     void setOverlay(Overlay o);
     void flash(const std::wstring& msg, UINT ms = 4000);
     void select(int tab, const RowId& id);  // also loads the segment boxes of a pending download
+    // Pending items by key, nullptr once they are gone. Look them up again after anything modal.
+    DlGroup* group(uint64_t key);
+    FileRow* file(int tab, uint64_t key);
+    std::vector<FileRow>& files(int tab) { return tab == 2 ? remux_ : conv_; }
     void removeRow(const ListRow& r);
-    void removeGroup(int gi);
+    void removeGroup(uint64_t key);
+    void removeFile(int tab, uint64_t key);
     void syncRange(uint64_t key);  // the range box follows checks changed elsewhere
     void startRow(const ListRow& r);  // starts one item (a playlist head starts its checked entries)
     void rowAction(const ListRow& r);  // double click or Enter on a row
     void startAll(int tab);
     void retryFailed(int tab);
     void clearList(int tab);  // asks, then removes every item and task of the section
-    int queueGroup(DlGroup& g, int onlyEntry, const Settings& s, uint64_t* firstTask);  // queues and removes entries; returns the count
-    uint64_t queueFile(int tab, const FileRow& f, const Settings& s);  // 0 when the remux plan fails
-    bool fileReady(int tab, const FileRow& f, const Settings& s);
-    const Plan& convertPlan(const FileRow& file);
+    bool confirmPlaylist(const DlGroup& g);
+    // Turns a link's checked items among its first `count` (or only the one with that index) into tasks, and takes them from the list.
+    void takeItems(uint64_t key, size_t count, int only, const Settings& s, std::vector<NewTask>& out);
+    NewTask fileTask(int tab, const FileRow& f, const Settings& s);
+    bool fileReady(int tab, const FileRow& f);
+    // What the current options do with an item, worked out once until the options or the item change.
+    const Plan& plan(int tab, const FileRow& f);
+    const Selection& picked(const DlGroup& g);
+    void clearTrackChoices();  // Remux: every track back to what the options say
     void previewFile(const RowId& id);
     void cutFile(const RowId& id);
     void repairTools(bool rebuild);
@@ -235,17 +273,24 @@ private:
     void openUrl(const std::wstring& url);
     void openPath(const std::wstring& path);
     void spawn(std::function<void()> fn);  // a worker thread; finished ones are joined as new ones start
-    void reapWorkers();
+    void enqueue(Lane& lane, std::function<void()> read);  // `read` runs on a worker once the lane has a slot, and posts it back
+    void pump(Lane& lane);
+    void post(WorkResult&& r);  // from a worker
+    void readLink(uint64_t key, const std::wstring& url, const std::shared_ptr<std::atomic<bool>>& cancel);  // on a worker
+    void readFileInfo(uint64_t key, const std::wstring& path);                                               // on a worker
     void editMenu(HWND edit, LPARAM at);
     void analyzeUrls();                     // the link box: Enter
     void analyzeText(const std::wstring& t);  // pasted, dropped or passed on the command line
     bool pasteLinks(bool youtubeOnly = false);                      // Ctrl+V into the link box: true when the clipboard held links
+    DlGroup& addLink(const std::wstring& url);            // one row, read in the background (no layout)
+    FileRow& addFile(int tab, const std::wstring& path);
     void addFiles(const std::vector<std::wstring>& files, int tab);
     void pickFiles(int tab);
     std::vector<std::wstring> openFiles(const wchar_t* typeName, const wchar_t* spec, bool multi);
     // An inline text box over the clicked control (at least 160 px wide); Enter or leaving it commits, Esc cancels.
     void customValue(const std::wstring& initial, const RECT& at, std::function<void(const std::wstring&)> done);
     void commitCustom(bool ok);
+    std::wstring editText(Edit e) const;
     std::wstring pickFolder(const std::wstring& initial);
     void saveSettingsNow();
     Settings settingsCopy();
@@ -258,6 +303,7 @@ private:
     bool editFocused() const;
     int hitTest(POINT p) const;
     void refreshTasks();
+    void refreshQueue();  // tasks changed: read them and lay out
     void scrollBy(int& offset, int delta, int maxOffset);
 
     HWND hwnd_ = nullptr;
@@ -308,18 +354,21 @@ private:
     std::wstring hoverTip_, hintDefault_;  // the header's hint: the hovered item's tip, else the last notice
     size_t hintIdx_ = SIZE_MAX;
     void setHint(const std::wstring& tip);
-    std::string convertPlanKey_;
-    std::map<uint64_t, Plan> convertPlans_;
+    std::string plansFor_[3];                // the options the plans below were made with, per tab
+    std::map<uint64_t, Plan> plans_[3];      // Convert and Remux files by key
+    std::map<uint64_t, Selection> picks_;    // single links by key
     Settings view_;     // the settings the current layout was built from
     RECT listView_{};   // the visible list (edits inside it are placed only when wholly visible)
     int logScroll_ = 0, settingsScroll_ = 0;
     bool logApp_ = false;
     int historyScroll_ = 0;
     std::vector<HistoryItem> history_;
+    std::vector<char> historyFile_;  // is each entry's file still there: 0 not looked yet, 1 yes, 2 no
     std::wstring flash_;  // one-line notice in the header
     std::function<void(const std::wstring&)> customDone_;
     std::atomic<bool> stop_{false};
     std::atomic<bool> queuePosted_{false};
+    Lane linkLane_, fileLane_;
     std::mutex resMu_;
     std::vector<WorkResult> results_;
     struct Worker {
@@ -331,8 +380,8 @@ private:
     std::atomic<bool> updateBusy_{false};
     bool updateApplying_ = false;
     uint64_t nextKey_ = 1;
-    bool timerOn_ = false;
-    bool building_ = false;  // inside build(): relayout() is ignored
+    ULONGLONG lastRefresh_ = 0;  // refreshQueue, at most ~8 times a second
+    bool building_ = false;      // inside build(): relayout() is ignored
 };
 
 }  // namespace ea::ui

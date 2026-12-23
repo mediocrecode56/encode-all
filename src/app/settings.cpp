@@ -77,7 +77,6 @@ json::Value Settings::toJson() const {
     v.set("tab", tab);
     v.set("encoderCaps", encoderCaps);
     v.set("encoderCapsFor", encoderCapsFor);
-    v.set("lastAppCheck", (long long)lastAppCheck);
     return v;
 }
 
@@ -130,18 +129,15 @@ void Settings::fromJson(const json::Value& v) {
     tab = std::clamp((int)v["tab"].num(0), 0, 2);
     encoderCaps = v["encoderCaps"];
     encoderCapsFor = v["encoderCapsFor"].str();
-    lastAppCheck = v["lastAppCheck"].integer(0);
 }
 
-bool loadSettings(Settings& s) {
+Settings loadSettings() {
+    Settings s;
     std::string t;
-    s = Settings();
-    if (readFile(settingsPath(), t)) {
-        json::Value v;
-        if (json::parse(t, v)) s.fromJson(v);
-    }
+    json::Value v;
+    if (readFile(settingsPath(), t) && json::parse(t, v)) s.fromJson(v);
     if (s.dlDir.empty()) s.dlDir = downloadsFolder();
-    return true;
+    return s;
 }
 
 RemuxSpec Settings::remuxSpec(const RemuxSpec& tracks) const {

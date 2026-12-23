@@ -46,13 +46,12 @@ struct Settings {
     int tab = 0;
     json::Value encoderCaps;  // cached EncoderCaps with the FFmpeg hash it belongs to
     std::string encoderCapsFor;
-    int64_t lastAppCheck = 0;
 
     json::Value toJson() const;
     void fromJson(const json::Value& v);
 };
 
-bool loadSettings(Settings& s);
+Settings loadSettings();
 bool saveSettings(const Settings& s);
 
 struct CustomPreset {

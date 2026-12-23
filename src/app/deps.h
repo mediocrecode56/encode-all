@@ -43,8 +43,10 @@ public:
 
     // Background: install missing tools, then (if due or forced) look for updates.
     void startMaintenance(bool autoUpdate, bool force);
-    // Synchronous, from a task thread after an extraction failure. True if yt-dlp changed.
-    bool updateYtDlpNow(bool allowNightly, std::wstring& note);
+    // Synchronous, from a task thread after `used` (the version it ran) could not read a page. Newer: another
+    // yt-dlp is in place now, whoever installed it. Staged: one is ready but other tasks still hold the old one.
+    enum class YtUpdate { None, Newer, Staged };
+    YtUpdate updateYtDlpNow(const std::wstring& used, bool allowNightly, std::wstring& note);
     bool rollback(Dep d, std::wstring& note);
     bool startRepair(bool rebuild, std::vector<std::wstring> recentErrors, const Settings& settings);
     bool repairing() const { return repairing_; }
@@ -67,12 +69,13 @@ private:
         double progress = -1;
         std::wstring status, error, health;
         int users = 0;
-        bool pendingSwap = false;
+        bool pendingSwap = false, hasPrevious = false;
         std::wstring pendingVersion, pendingChannel;
         std::string pendingSha;
     };
     std::wstring root(Dep d) const;
     std::wstring exeIn(Dep d, const std::wstring& dir) const;
+    bool hasPrevious(Dep d) const;  // looks at the disk
     bool install(Dep d, bool reinstall, std::wstring& note, const wchar_t* requestedChannel = nullptr);
     bool checkLocal(Dep d, std::wstring& version, std::wstring& error);
     bool launchMaintenance(std::function<void()> work);

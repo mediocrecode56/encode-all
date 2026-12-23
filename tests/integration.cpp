@@ -879,20 +879,29 @@ static void runMatrix(Queue& q) {
 
 int wmain(int argc, wchar_t** argv) {
     SetConsoleOutputCP(CP_UTF8);
-    bool net = true, onlyCut = false;
+    // Everything by default. "--part basic", "cut", "matrix" or "net" runs one part in a data folder of its own,
+    // so the parts can run at the same time (once the tools they share are installed).
+    std::wstring part;
+    bool net = true;
     for (int i = 1; i < argc; i++) {
         if (std::wstring(argv[i]) == L"--no-net") net = false;
-        if (std::wstring(argv[i]) == L"--cut") onlyCut = true;  // the cut checks only (development)
+        if (std::wstring(argv[i]) == L"--part" && i + 1 < argc) part = argv[++i];
     }
+    if (!part.empty() && part != L"basic" && part != L"cut" && part != L"matrix" && part != L"net") {
+        printf("unknown part: %s\n", narrow(part).c_str());
+        return 2;
+    }
+    auto want = [&](const wchar_t* name) { return part.empty() ? net || std::wstring(name) != L"net" : part == name; };
     // Own data folder: the app beside this exe must never see test tasks, history or log lines.
-    setDataDir(joinPath(dirName(exePath()), L"test-data"));
+    const std::wstring tools = joinPath(dirName(exePath()), L"test-data");
+    setDataDir(part.empty() ? tools : joinPath(tools, L"part-" + part));
     gWork = joinPath(dataDir(), L"itest");
     removeTree(gWork);
     makeDirs(joinPath(gWork, L"out"));
     printf("data: %s\n", narrow(dataDir()).c_str());
 
     printf("[tools]\n");
-    gDeps.init(dataDir(), nullptr);
+    gDeps.init(tools, nullptr);
     gDeps.startMaintenance(false, false);
     std::atomic<bool> never{false};
     ULONGLONG t0 = GetTickCount64();
@@ -947,146 +956,144 @@ int wmain(int argc, wchar_t** argv) {
     q.init(&gDeps, [] { return gSettings; }, [&] { return caps; }, nullptr);
     TaskView t;
     MediaInfo m;
-    if (onlyCut) {
-        runCuts(q);
-        q.shutdown();
-        gDeps.shutdown();
-        printf("\n%d passed, %d failed\n", g_pass, g_fail);
-        return g_fail ? 1 : 0;
-    }
+    if (want(L"basic")) {
+        printf("[remux]\n");
+        CHECK(runTask(q, TaskKind::Remux, remuxSpec(a, Container::MKV), t), "A -> MKV remux finished");
+        CHECK(hashOnly(streamHash(t.output, L"0:v")) == hashOnly(streamHash(a, L"0:v")) && hashOnly(streamHash(t.output, L"0:a")) == hashOnly(streamHash(a, L"0:a")),
+              "A -> MKV: video and audio packets bit-identical");
+        CHECK(t.cls == QualityClass::Copy, "A -> MKV classed as stream copy");
+        CHECK(runTask(q, TaskKind::Remux, remuxSpec(b, Container::MP4), t), "B -> MP4 remux finished");
+        probeFile(gDeps.ffprobe(), t.output, m);
+        CHECK(m.count("audio") == 2 && m.count("subtitle") == 1 && m.chapters == 2, "B -> MP4: 2 audio, subtitle as mov_text, chapters kept");
+        CHECK(m.count("attachment") == 0, "B -> MP4: attachment left out (listed in the plan)");
+        CHECK(hashOnly(streamHash(t.output, L"0:a:0")) == hashOnly(streamHash(b, L"0:a:0")), "B -> MP4: FLAC copied bit-for-bit");
+        CHECK(hashOnly(streamHash(t.output, L"0:v")) == hashOnly(streamHash(b, L"0:v")), "B -> MP4: 10-bit video copied bit-for-bit");
+        CHECK(runTask(q, TaskKind::Remux, remuxSpec(b, Container::MOV), t), "B -> MOV remux finished");
+        probeFile(gDeps.ffprobe(), t.output, m);
+        CHECK(m.streams.size() >= 3 && m.streams[1].codec == "pcm_s24le", "B -> MOV: FLAC became PCM 24-bit (MOV cannot hold FLAC)");
+        CHECK(decodedAudio(t.output) == decodedAudio(b), "B -> MOV: PCM decode identical to the FLAC (lossless)");
+        CHECK(m.streams.size() >= 3 && m.streams[2].codec == "pcm_f32le", "B -> MOV: Opus decoded to 32-bit float (exact)");
+        CHECK(runTask(q, TaskKind::Remux, remuxSpec(b, Container::MKV), t), "B -> MKV remux finished");
+        probeFile(gDeps.ffprobe(), t.output, m);
+        CHECK(m.count("attachment") == 1 && m.count("subtitle") == 1 && m.chapters == 2 && t.cls == QualityClass::Copy, "B -> MKV: everything kept, pure copy");
+        CHECK(fileExists(joinPath(joinPath(gWork, L"out"), L"src b ünï.mkv")), "Unicode output name written");
+        CHECK(runTask(q, TaskKind::Remux, remuxSpec(a, Container::MKV), t) && t.output.find(L"(1)") != std::wstring::npos, "second remux of A gets a new name (never overwrites)");
 
-    printf("[remux]\n");
-    CHECK(runTask(q, TaskKind::Remux, remuxSpec(a, Container::MKV), t), "A -> MKV remux finished");
-    CHECK(hashOnly(streamHash(t.output, L"0:v")) == hashOnly(streamHash(a, L"0:v")) && hashOnly(streamHash(t.output, L"0:a")) == hashOnly(streamHash(a, L"0:a")),
-          "A -> MKV: video and audio packets bit-identical");
-    CHECK(t.cls == QualityClass::Copy, "A -> MKV classed as stream copy");
-    CHECK(runTask(q, TaskKind::Remux, remuxSpec(b, Container::MP4), t), "B -> MP4 remux finished");
-    probeFile(gDeps.ffprobe(), t.output, m);
-    CHECK(m.count("audio") == 2 && m.count("subtitle") == 1 && m.chapters == 2, "B -> MP4: 2 audio, subtitle as mov_text, chapters kept");
-    CHECK(m.count("attachment") == 0, "B -> MP4: attachment left out (listed in the plan)");
-    CHECK(hashOnly(streamHash(t.output, L"0:a:0")) == hashOnly(streamHash(b, L"0:a:0")), "B -> MP4: FLAC copied bit-for-bit");
-    CHECK(hashOnly(streamHash(t.output, L"0:v")) == hashOnly(streamHash(b, L"0:v")), "B -> MP4: 10-bit video copied bit-for-bit");
-    CHECK(runTask(q, TaskKind::Remux, remuxSpec(b, Container::MOV), t), "B -> MOV remux finished");
-    probeFile(gDeps.ffprobe(), t.output, m);
-    CHECK(m.streams.size() >= 3 && m.streams[1].codec == "pcm_s24le", "B -> MOV: FLAC became PCM 24-bit (MOV cannot hold FLAC)");
-    CHECK(decodedAudio(t.output) == decodedAudio(b), "B -> MOV: PCM decode identical to the FLAC (lossless)");
-    CHECK(m.streams.size() >= 3 && m.streams[2].codec == "pcm_f32le", "B -> MOV: Opus decoded to 32-bit float (exact)");
-    CHECK(runTask(q, TaskKind::Remux, remuxSpec(b, Container::MKV), t), "B -> MKV remux finished");
-    probeFile(gDeps.ffprobe(), t.output, m);
-    CHECK(m.count("attachment") == 1 && m.count("subtitle") == 1 && m.chapters == 2 && t.cls == QualityClass::Copy, "B -> MKV: everything kept, pure copy");
-    CHECK(fileExists(joinPath(joinPath(gWork, L"out"), L"src b ünï.mkv")), "Unicode output name written");
-    CHECK(runTask(q, TaskKind::Remux, remuxSpec(a, Container::MKV), t) && t.output.find(L"(1)") != std::wstring::npos, "second remux of A gets a new name (never overwrites)");
-
-    printf("[convert]\n");
-    ConvertSpec cs;
-    applyPreset(cs, Preset::Lossless);
-    CHECK(runTask(q, TaskKind::Convert, convertSpec(a, cs), t), "A -> H.264 lossless finished");
-    CHECK(decodedVideo(t.output) == decodedVideo(a), "A -> H.264 lossless: decoded frames identical");
-    CHECK(hashOnly(streamHash(t.output, L"0:a")) == hashOnly(streamHash(a, L"0:a")), "A -> lossless: AAC copied bit-for-bit");
-    CHECK(t.cls == QualityClass::Lossless, "classed as lossless encode");
-    applyPreset(cs, Preset::Lossless);
-    CHECK(runTask(q, TaskKind::Convert, convertSpec(b, cs), t), "B (10-bit) -> H.264 lossless finished");
-    CHECK(decodedVideo(t.output) == decodedVideo(b), "B -> lossless: 10-bit frames identical");
-    cs = ConvertSpec();
-    applyPreset(cs, Preset::Balanced);
-    CHECK(runTask(q, TaskKind::Convert, convertSpec(a, cs), t), "A -> H.265 balanced (x265) finished");
-    probeFile(gDeps.ffprobe(), t.output, m);
-    CHECK(m.video() && m.video()->codec == "hevc" && t.cls == QualityClass::Lossy, "H.265 output, classed lossy");
-    cs = ConvertSpec();
-    setlocale(LC_ALL, "C");
-    cs.vcodec = VCodec::DNxHR_HQX;
-    cs.container = Container::MOV;
-    CHECK(runTask(q, TaskKind::Convert, convertSpec(b, cs), t), "B -> DNxHR HQX finished");
-    probeFile(gDeps.ffprobe(), t.output, m);
-    CHECK(m.video() && m.video()->codec == "dnxhd" && m.video()->pixFmt == "yuv422p10le" && extension(t.output) == L".mov", "DNxHR HQX: 10-bit 4:2:2 in MOV");
-    for (const char* hw : {"hevc_nvenc", "hevc_qsv", "hevc_amf"}) {
-        if (!caps.has(hw)) continue;
+        printf("[convert]\n");
+        ConvertSpec cs;
+        applyPreset(cs, Preset::Lossless);
+        CHECK(runTask(q, TaskKind::Convert, convertSpec(a, cs), t), "A -> H.264 lossless finished");
+        CHECK(decodedVideo(t.output) == decodedVideo(a), "A -> H.264 lossless: decoded frames identical");
+        CHECK(hashOnly(streamHash(t.output, L"0:a")) == hashOnly(streamHash(a, L"0:a")), "A -> lossless: AAC copied bit-for-bit");
+        CHECK(t.cls == QualityClass::Lossless, "classed as lossless encode");
+        applyPreset(cs, Preset::Lossless);
+        CHECK(runTask(q, TaskKind::Convert, convertSpec(b, cs), t), "B (10-bit) -> H.264 lossless finished");
+        CHECK(decodedVideo(t.output) == decodedVideo(b), "B -> lossless: 10-bit frames identical");
         cs = ConvertSpec();
-        cs.vcodec = VCodec::H265;
-        gSettings.encoder = std::string(hw) == "hevc_nvenc" ? Accel::NVENC : std::string(hw) == "hevc_qsv" ? Accel::QSV : Accel::AMF;
-        std::string what = std::string("A -> H.265 with ") + hw;
-        CHECK(runTask(q, TaskKind::Convert, convertSpec(a, cs), t) && logHas(q, t.id, L"(" + widen(hw) + L")"), what.c_str());
-    }
-    gSettings.encoder = Accel::Auto;
-    cs = ConvertSpec();
-    cs.vcodec = VCodec::H264;
-    {
-        std::string fastest = pickEncoder(VCodec::H264, Accel::Auto, RateMode::Quality, caps);
-        std::string what = "A -> H.264 with the encoder setting on auto uses the fastest encoder (" + fastest + ")";
-        CHECK(runTask(q, TaskKind::Convert, convertSpec(a, cs), t) && logHas(q, t.id, L"(" + widen(fastest) + L")"), what.c_str());
-    }
-    gSettings.encoder = Accel::Software;
-
-    printf("[audio]\n");
-    ConvertSpec au;
-    au.audio = AudioTarget::WAV;
-    CHECK(runTask(q, TaskKind::Convert, convertSpec(fl, au), t), "FLAC -> WAV finished");
-    CHECK(decodedAudio(t.output) == decodedAudio(fl) && t.cls == QualityClass::Lossless, "FLAC -> WAV: samples identical, classed lossless");
-    au.audio = AudioTarget::FLAC;
-    au.flacLevel = 12;
-    std::wstring wav = t.output;
-    CHECK(runTask(q, TaskKind::Convert, convertSpec(wav, au), t), "WAV -> FLAC 12 finished");
-    CHECK(decodedAudio(t.output) == decodedAudio(fl), "WAV -> FLAC: samples identical");
-    au.audio = AudioTarget::MP3;
-    au.mp3Vbr = false;
-    au.mp3Kbps = 320;
-    CHECK(runTask(q, TaskKind::Convert, convertSpec(fl, au), t), "FLAC -> MP3 320 finished");
-    probeFile(gDeps.ffprobe(), t.output, m);
-    CHECK(m.audio() && m.audio()->codec == "mp3" && t.cls == QualityClass::Lossy, "MP3 output, classed lossy");
-    au.audio = AudioTarget::WAV;
-    CHECK(probeFile(gDeps.ffprobe(), b, m) && !planConvert(m, au, {}).ok, "Multi-track MKV -> WAV refuses to discard audio");
-
-    runCuts(q);
-    runMatrix(q);
-
-    printf("[queue control]\n");
-    {
-        std::wstring big = joinPath(gWork, L"big.mkv");
-        ff({L"-v", L"error", L"-y", L"-f", L"lavfi", L"-i", L"testsrc2=s=1920x1080:r=30:d=40", L"-c:v", L"libx264", L"-preset", L"ultrafast", L"-qp", L"0", big}, &code);
-        ConvertSpec slow;
-        slow.vcodec = VCodec::H265;
-        slow.accel = Accel::Software;
-        slow.speed = "slow";
-        slow.quality = 18;
-        uint64_t id = q.add(TaskKind::Convert, L"slow", convertSpec(big, slow));
-        auto find = [&]() {
-            for (auto& v : q.snapshot())
-                if (v.id == id) return v;
-            return TaskView();
-        };
-        TaskView v;
-        for (int i = 0; i < 300 && !((v = find()).state == TaskState::Running && v.progress > 0.01); i++) Sleep(100);
-        CHECK(v.state == TaskState::Running && v.progress > 0, "slow encode running with progress");
-        q.pause(id);
-        Sleep(400);
-        double p1 = find().progress;
-        Sleep(2500);
-        TaskView pv = find();
-        CHECK(pv.state == TaskState::Paused && pv.progress == p1, "pause suspends the encoder (progress frozen)");
-        q.resume(id);
-        Sleep(2500);
-        TaskView rv = find();
-        CHECK(rv.state == TaskState::Running && rv.progress > p1, "resume continues from where it paused");
-        std::wstring out = rv.output;
-        q.cancel(id);
-        for (int i = 0; i < 100 && find().state != TaskState::Canceled; i++) Sleep(100);
-        CHECK(find().state == TaskState::Canceled, "cancel stops the task");
-        Sleep(300);
-        CHECK(!out.empty() && !fileExists(out) && !fileExists(out + L".tmp"), "cancel leaves no partial or final file");
-        q.retry(id);
-        for (int i = 0; i < 100 && find().state != TaskState::Running; i++) Sleep(100);
-        CHECK(find().state == TaskState::Running, "retry restarts a canceled task");
-        q.remove(id);
-        bool gone = false;
-        for (int i = 0; i < 100 && !gone; i++) {
-            gone = true;
-            for (auto& x : q.snapshot()) gone = gone && x.id != id;
-            if (!gone) Sleep(100);
+        applyPreset(cs, Preset::Balanced);
+        CHECK(runTask(q, TaskKind::Convert, convertSpec(a, cs), t), "A -> H.265 balanced (x265) finished");
+        probeFile(gDeps.ffprobe(), t.output, m);
+        CHECK(m.video() && m.video()->codec == "hevc" && t.cls == QualityClass::Lossy, "H.265 output, classed lossy");
+        cs = ConvertSpec();
+        setlocale(LC_ALL, "C");
+        cs.vcodec = VCodec::DNxHR_HQX;
+        cs.container = Container::MOV;
+        CHECK(runTask(q, TaskKind::Convert, convertSpec(b, cs), t), "B -> DNxHR HQX finished");
+        probeFile(gDeps.ffprobe(), t.output, m);
+        CHECK(m.video() && m.video()->codec == "dnxhd" && m.video()->pixFmt == "yuv422p10le" && extension(t.output) == L".mov", "DNxHR HQX: 10-bit 4:2:2 in MOV");
+        for (const char* hw : {"hevc_nvenc", "hevc_qsv", "hevc_amf"}) {
+            if (!caps.has(hw)) continue;
+            cs = ConvertSpec();
+            cs.vcodec = VCodec::H265;
+            gSettings.encoder = std::string(hw) == "hevc_nvenc" ? Accel::NVENC : std::string(hw) == "hevc_qsv" ? Accel::QSV : Accel::AMF;
+            std::string what = std::string("A -> H.265 with ") + hw;
+            CHECK(runTask(q, TaskKind::Convert, convertSpec(a, cs), t) && logHas(q, t.id, L"(" + widen(hw) + L")"), what.c_str());
+            cs.pixFmt = "yuv444p10le";  // deeper than the source: only the output's own format is checked
+            CHECK(runTask(q, TaskKind::Convert, convertSpec(a, cs), t), (what + ", 10-bit 4:4:4 asked").c_str());
         }
-        CHECK(gone, "remove on a running task cancels and drops it");
+        gSettings.encoder = Accel::Auto;
+        cs = ConvertSpec();
+        cs.vcodec = VCodec::H264;
+        {
+            std::string fastest = pickEncoder(VCodec::H264, Accel::Auto, RateMode::Quality, caps);
+            std::string what = "A -> H.264 with the encoder setting on auto uses the fastest encoder (" + fastest + ")";
+            CHECK(runTask(q, TaskKind::Convert, convertSpec(a, cs), t) && logHas(q, t.id, L"(" + widen(fastest) + L")"), what.c_str());
+        }
+        gSettings.encoder = Accel::Software;
+
+        printf("[audio]\n");
+        ConvertSpec au;
+        au.audio = AudioTarget::WAV;
+        CHECK(runTask(q, TaskKind::Convert, convertSpec(fl, au), t), "FLAC -> WAV finished");
+        CHECK(decodedAudio(t.output) == decodedAudio(fl) && t.cls == QualityClass::Lossless, "FLAC -> WAV: samples identical, classed lossless");
+        au.audio = AudioTarget::FLAC;
+        au.flacLevel = 12;
+        std::wstring wav = t.output;
+        CHECK(runTask(q, TaskKind::Convert, convertSpec(wav, au), t), "WAV -> FLAC 12 finished");
+        CHECK(decodedAudio(t.output) == decodedAudio(fl), "WAV -> FLAC: samples identical");
+        au.audio = AudioTarget::MP3;
+        au.mp3Vbr = false;
+        au.mp3Kbps = 320;
+        CHECK(runTask(q, TaskKind::Convert, convertSpec(fl, au), t), "FLAC -> MP3 320 finished");
+        probeFile(gDeps.ffprobe(), t.output, m);
+        CHECK(m.audio() && m.audio()->codec == "mp3" && t.cls == QualityClass::Lossy, "MP3 output, classed lossy");
+        au.audio = AudioTarget::WAV;
+        CHECK(probeFile(gDeps.ffprobe(), b, m) && !planConvert(m, au, {}).ok, "Multi-track MKV -> WAV refuses to discard audio");
     }
 
-    if (net) {
+    if (want(L"cut")) runCuts(q);
+    if (want(L"matrix")) runMatrix(q);
+
+    if (want(L"basic")) {
+        printf("[queue control]\n");
+        {
+            std::wstring big = joinPath(gWork, L"big.mkv");
+            ff({L"-v", L"error", L"-y", L"-f", L"lavfi", L"-i", L"testsrc2=s=1920x1080:r=30:d=40", L"-c:v", L"libx264", L"-preset", L"ultrafast", L"-qp", L"0", big}, &code);
+            ConvertSpec slow;
+            slow.vcodec = VCodec::H265;
+            slow.accel = Accel::Software;
+            slow.speed = "slow";
+            slow.quality = 18;
+            uint64_t id = q.add(TaskKind::Convert, L"slow", convertSpec(big, slow));
+            auto find = [&]() {
+                for (auto& v : q.snapshot())
+                    if (v.id == id) return v;
+                return TaskView();
+            };
+            TaskView v;
+            for (int i = 0; i < 300 && !((v = find()).state == TaskState::Running && v.progress > 0.01); i++) Sleep(100);
+            CHECK(v.state == TaskState::Running && v.progress > 0, "slow encode running with progress");
+            q.pause(id);
+            Sleep(400);
+            double p1 = find().progress;
+            Sleep(2500);
+            TaskView pv = find();
+            CHECK(pv.state == TaskState::Paused && pv.progress == p1, "pause suspends the encoder (progress frozen)");
+            q.resume(id);
+            Sleep(2500);
+            TaskView rv = find();
+            CHECK(rv.state == TaskState::Running && rv.progress > p1, "resume continues from where it paused");
+            std::wstring out = rv.output;
+            q.cancel(id);
+            for (int i = 0; i < 100 && find().state != TaskState::Canceled; i++) Sleep(100);
+            CHECK(find().state == TaskState::Canceled, "cancel stops the task");
+            Sleep(300);
+            CHECK(!out.empty() && !fileExists(out) && !fileExists(out + L".tmp"), "cancel leaves no partial or final file");
+            q.retry(id);
+            for (int i = 0; i < 100 && find().state != TaskState::Running; i++) Sleep(100);
+            CHECK(find().state == TaskState::Running, "retry restarts a canceled task");
+            q.remove(id);
+            bool gone = false;
+            for (int i = 0; i < 100 && !gone; i++) {
+                gone = true;
+                for (auto& x : q.snapshot()) gone = gone && x.id != id;
+                if (!gone) Sleep(100);
+            }
+            CHECK(gone, "remove on a running task cancels and drops it");
+        }
+    }
+
+    if (want(L"net")) {
         printf("[download]\n");
         gSettings.encoder = Accel::Auto;  // downloads convert with the default: the fastest encoder here
         std::wstring url = L"https://www.youtube.com/watch?v=jNQXAC9IVRw";  // "Me at the zoo", 19 s
@@ -1194,39 +1201,41 @@ int wmain(int argc, wchar_t** argv) {
     }
     q.shutdown();
 
-    printf("[restart]\n");
-    gSettings.encoder = Accel::Software;  // slow enough to stop mid-encode
-    {
-        std::wstring big = joinPath(gWork, L"big.mkv");
-        ConvertSpec slow;
-        slow.vcodec = VCodec::H265;
-        slow.accel = Accel::Software;
-        slow.speed = "slow";
-        uint64_t id;
+    if (want(L"basic")) {
+        printf("[restart]\n");
+        gSettings.encoder = Accel::Software;  // slow enough to stop mid-encode
         {
-            Queue q3;
-            q3.setRunner(TaskKind::Convert, runConvert);
-            q3.init(&gDeps, [] { return gSettings; }, [&] { return caps; }, nullptr);
-            id = q3.add(TaskKind::Convert, L"restart-me", convertSpec(big, slow));
-            bool running = false;
-            for (int i = 0; i < 200 && !running; i++) {
-                for (auto& v : q3.snapshot()) running = running || (v.id == id && v.state == TaskState::Running && v.progress > 0);
-                if (!running) Sleep(100);
+            std::wstring big = joinPath(gWork, L"big.mkv");
+            ConvertSpec slow;
+            slow.vcodec = VCodec::H265;
+            slow.accel = Accel::Software;
+            slow.speed = "slow";
+            uint64_t id;
+            {
+                Queue q3;
+                q3.setRunner(TaskKind::Convert, runConvert);
+                q3.init(&gDeps, [] { return gSettings; }, [&] { return caps; }, nullptr);
+                id = q3.add(TaskKind::Convert, L"restart-me", convertSpec(big, slow));
+                bool running = false;
+                for (int i = 0; i < 200 && !running; i++) {
+                    for (auto& v : q3.snapshot()) running = running || (v.id == id && v.state == TaskState::Running && v.progress > 0);
+                    if (!running) Sleep(100);
+                }
+                CHECK(running, "task running before the app closes");
+                q3.shutdown();  // what closing the window does
             }
-            CHECK(running, "task running before the app closes");
-            q3.shutdown();  // what closing the window does
+            Queue q4;
+            q4.setRunner(TaskKind::Convert, [](RunCtx&) { RunResult r; r.error = L"held for the test"; return r; });
+            Settings held = gSettings;
+            held.maxEncodes = 0;  // keep it waiting
+            q4.init(&gDeps, [held] { return held; }, [&] { return caps; }, nullptr);
+            bool found = false;
+            for (auto& v : q4.snapshot()) found = found || (v.title == L"restart-me" && v.state == TaskState::Waiting);
+            CHECK(found, "an interrupted task is back as waiting after a restart (not dropped as canceled)");
+            for (auto& v : q4.snapshot())
+                if (v.title == L"restart-me") q4.remove(v.id);
+            q4.shutdown();
         }
-        Queue q4;
-        q4.setRunner(TaskKind::Convert, [](RunCtx&) { RunResult r; r.error = L"held for the test"; return r; });
-        Settings held = gSettings;
-        held.maxEncodes = 0;  // keep it waiting
-        q4.init(&gDeps, [held] { return held; }, [&] { return caps; }, nullptr);
-        bool found = false;
-        for (auto& v : q4.snapshot()) found = found || (v.title == L"restart-me" && v.state == TaskState::Waiting);
-        CHECK(found, "an interrupted task is back as waiting after a restart (not dropped as canceled)");
-        for (auto& v : q4.snapshot())
-            if (v.title == L"restart-me") q4.remove(v.id);
-        q4.shutdown();
     }
     gDeps.shutdown();
     printf("%d passed, %d failed\n", g_pass, g_fail);

@@ -11,17 +11,6 @@ namespace ea {
 
 // ---------- names, presets, json ----------
 
-const wchar_t* presetName(Preset p) {
-    switch (p) {
-        case Preset::Lossless: return L"lossless";
-        case Preset::MaxQuality: return L"max quality";
-        case Preset::Balanced: return L"balanced";
-        case Preset::Compact: return L"compact";
-        case Preset::Custom: return L"custom";
-    }
-    return L"";
-}
-
 const wchar_t* vcodecName(VCodec c) {
     switch (c) {
         case VCodec::Copy: return L"copy";
@@ -200,14 +189,12 @@ RemuxSpec RemuxSpec::fromJson(const json::Value& v) {
 
 // ---------- encoder capabilities ----------
 
-static bool isHw(const std::string& e) {
-    return contains(e, "_nvenc") || contains(e, "_qsv") || contains(e, "_amf");
-}
+bool isHwEncoder(const std::string& e) { return contains(e, "_nvenc") || contains(e, "_qsv") || contains(e, "_amf"); }
 
 bool EncoderCaps::has(const std::string& enc) const {
     auto it = works.find(enc);
     if (it != works.end()) return it->second;
-    return !isHw(enc);  // software encoders ship in every build we install
+    return !isHwEncoder(enc);  // software encoders ship in every build we install
 }
 
 static const std::vector<std::string>& fallbackPix(const std::string& enc) {
@@ -292,11 +279,19 @@ std::string pickEncoder(VCodec c, Accel a, RateMode r, const EncoderCaps& caps, 
     return sw;
 }
 
+// Whether going from chroma `a` to `b` throws colour resolution away.
+static bool dropsChroma(const std::string& a, const std::string& b) {
+    if (a.empty() || b.empty() || a == b || a == "400" || a == "410" || b == "444") return false;
+    return !(b == "422" && (a == "420" || a == "411"));
+}
+
 // Nearest pixel format the encoder accepts, preferring the same bit depth, then the same chroma.
 static std::string nearestPix(const std::string& enc, const std::string& want, const EncoderCaps& caps) {
     if (want.empty() || caps.supportsPix(enc, want)) return want;
     int depth = pixFmtDepth(want);
     std::string chroma = pixFmtChroma(want);
+    if (chroma == "440") chroma = "444";  // full width, half height: only 4:4:4 holds it
+    if (chroma == "411") chroma = "422";
     // Same data, different layout: no loss.
     static const std::map<std::string, std::string> repack = {{"yuv420p10le", "p010le"}, {"yuv420p", "nv12"}, {"nv12", "yuv420p"},
                                                               {"p010le", "yuv420p10le"}, {"yuvj420p", "yuv420p"}, {"yuvj422p", "yuv422p"},
@@ -472,13 +467,6 @@ static bool needsDither16(const StreamInfo& a, int outBits) {
     return d > 16;
 }
 
-static int mp3SampleRate(int sr) {
-    static const int ok[] = {48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000};
-    for (int r : ok)
-        if (r == sr) return sr;
-    return sr > 0 && sr % 11025 == 0 ? 44100 : 48000;
-}
-
 static std::wstring chName(int ch) { return ch == 1 ? L"mono" : ch == 2 ? L"stereo" : I(ch) + L" channels"; }
 
 int remixTo(int src, int want) { return want >= 1 && want <= 2 && src > 0 && want != src ? want : 0; }
@@ -595,7 +583,7 @@ static Plan planAudioTarget(const MediaInfo& m, const ConvertSpec& s, const std:
             ch = 2;
             if (!s.channels) p.warnings.push_back(L"MP3 holds mono or stereo: the " + I(a.channels) + L" channels are downmixed to stereo.");
         }
-        int ok = mp3SampleRate(sr);
+        int ok = aacSampleRate(sr);  // MP3 stores the same rates
         if (sr && ok != sr) {
             p.warnings.push_back(L"MP3 cannot store " + I(sr) + L" Hz: resampled to " + I(ok) + L" Hz.");
             sr = ok;
@@ -606,7 +594,9 @@ static Plan planAudioTarget(const MediaInfo& m, const ConvertSpec& s, const std:
     }
     bool resample = sr && a.sampleRate && sr != a.sampleRate;
     bool remix = ch && a.channels && ch != a.channels;
+    // Loudness ends at the output rate; otherwise a rate change resamples here. Dither (16-bit) comes after both.
     std::string filter = audioFilter(s, sr);
+    if (resample && !s.loudness) appendFilter(filter, resampleTo(sr));
     double dur = m.duration > 0 ? m.duration : a.duration;
     if (keep) {
         double kept = 0;
@@ -616,7 +606,7 @@ static Plan planAudioTarget(const MediaInfo& m, const ConvertSpec& s, const std:
                           fmtDuration(m.duration) + L", sample-exact");
     }
     double bps = 0;
-    bool lossless = !resample && !remix && filter.empty();
+    bool lossless = !remix && filter.empty();
     bool copied = false;
     std::wstring line;
     OutExpect ex;
@@ -625,12 +615,11 @@ static Plan planAudioTarget(const MediaInfo& m, const ConvertSpec& s, const std:
     ex.sampleRate = sr;
     if (!remix && (s.audio != AudioTarget::WAV || ch > 2) && a.layout != "unknown") ex.layout = a.layout;
     if (s.audio == AudioTarget::MP3) {
-        if (a.codec == "mp3" && !resample && !remix && filter.empty() && !keep) {
+        if (a.codec == "mp3" && lossless && !keep) {
             p.args.insert(p.args.end(), {L"-c:0", L"copy"});
             line = L"audio: MP3 copied bit-for-bit (already MP3)";
             copied = true;
             bps = a.bitrate;
-            p.copiedSourceStreams.push_back(a.index);
         } else {
             p.encoder = L"libmp3lame";
             p.args.insert(p.args.end(), {L"-c:0", L"libmp3lame"});
@@ -695,7 +684,6 @@ static Plan planAudioTarget(const MediaInfo& m, const ConvertSpec& s, const std:
     }
     p.cls = copied ? QualityClass::Copy : lossless ? QualityClass::Lossless : QualityClass::Lossy;
     if (resample) {
-        if (filter.find("aresample=") == std::string::npos) appendFilter(filter, resampleTo(sr));
         line += L", resampled to " + I(sr) + L" Hz";
         if (s.sampleRate) p.warnings.push_back(L"Resampling changes every sample (not lossless).");
     }
@@ -710,15 +698,13 @@ static Plan planAudioTarget(const MediaInfo& m, const ConvertSpec& s, const std:
     if (!filter.empty()) p.args.insert(p.args.end(), {L"-filter:0", W(filter)});
     p.lines.push_back(line);
     p.expect.push_back(ex);
-    int o = 1;
     // Cover art: MP3 and FLAC hold one picture.
     for (auto& st : m.streams) {
         if (st.type == "video" && st.attachedPic) {
             if (c != Container::WAV && fitStream(c, st) == Fit::Copy) {
-                p.args.insert(p.args.end(), {L"-map", L"0:" + I(st.index), L"-c:" + I(o), L"copy", L"-disposition:" + I(o), L"attached_pic"});
+                p.args.insert(p.args.end(), {L"-map", L"0:" + I(st.index), L"-c:1", L"copy", L"-disposition:1", L"attached_pic"});
                 p.lines.push_back(L"cover: copied");
                 p.expect.push_back(copyExpect(st));
-                o++;
             } else {
                 p.lines.push_back(L"cover: dropped (" + std::wstring(containerName(c)) + L" cannot hold this picture)");
             }
@@ -727,7 +713,6 @@ static Plan planAudioTarget(const MediaInfo& m, const ConvertSpec& s, const std:
     }
     p.args.insert(p.args.end(), {L"-map_metadata", L"0"});
     p.args.insert(p.args.end(), {L"-f", W(containerMuxer(c))});
-    p.outStreams = o;
     p.estBytes = bps * dur / 8;
     p.estText = p.estBytes > 0 ? (p.estVariable ? L"~" : L"") + fmtBytes(p.estBytes) + (p.estVariable ? L" (variable bitrate estimate)" : L"") : L"unknown";
     p.ok = true;
@@ -851,7 +836,6 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
                 p.args.insert(p.args.end(), {L"-map", L"0:" + I(st.index), L"-c:" + idx, L"copy"});
                 if (st.codec == "hevc" && (c == Container::MP4 || c == Container::MOV)) p.args.insert(p.args.end(), {L"-tag:" + idx, L"hvc1"});
                 p.lines.push_back(L"video #" + I(st.index) + L": copied bit-for-bit (" + W(st.codec) + L")");
-                p.copiedSourceStreams.push_back(st.index);
                 p.expect.push_back(copyExpect(st));
                 bps += st.bitrate > 0 ? st.bitrate : m.videoBitrate();
                 o++;
@@ -867,7 +851,7 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
             double tfps = st.fps;
             VideoChain vc;
             if (s.deinterlace) {
-                bool inter = st.fieldOrder == "tt" || st.fieldOrder == "bb" || st.fieldOrder == "tb" || st.fieldOrder == "bt";
+                bool inter = st.interlaced();
                 const char* mode = s.deinterlace == 3 ? "send_field" : "send_frame";
                 const char* which = s.deinterlace == 1 ? "interlaced" : "all";
                 vc.f.push_back(std::string("bwdif=mode=") + mode + ":deint=" + which);
@@ -903,18 +887,19 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
             std::string pix = nearestPix(enc, wantPix, caps);
             if (pix.empty()) pix = "yuv420p";
             int srcDepth = st.bitDepth ? st.bitDepth : pixFmtDepth(st.pixFmt);
-            int outDepth = pixFmtDepth(pix);
+            int outDepth = isHwEncoder(enc) ? std::min(pixFmtDepth(pix), 10) : pixFmtDepth(pix);  // 16-bit input (yuv444p16le) is written as 10-bit
             promoted = promoted && outDepth > 8;
             if (promoted) vc.said.push_back(L"10-bit encode (smaller at the same quality, no banding)");
             std::string srcCh = pixFmtChroma(st.pixFmt), outCh = pixFmtChroma(pix);
             if (srcDepth > outDepth)
                 p.warnings.push_back(L"Bit depth drops from " + I(srcDepth) + L" to " + I(outDepth) + L" bits (" + W(enc) + L" + " + W(pix) +
                                      L"). " + (isDnxhr(s.vcodec) ? L"DNxHR HQX or 444 keep 10-bit." : L"x264, x265 or NVENC H.265 keep 10-bit."));
-            auto chRank = [](const std::string& ch) { return ch == "444" ? 3 : ch == "422" ? 2 : ch == "420" ? 1 : 0; };
-            if (chRank(srcCh) > chRank(outCh) && chRank(outCh) > 0)
-                p.warnings.push_back(L"Chroma is subsampled from 4:" + W(srcCh.substr(1)) + L" to 4:" + W(outCh.substr(1)) + L".");
-            if (srcDepth > outDepth || (chRank(srcCh) > chRank(outCh) && chRank(outCh) > 0) || startsWith(st.pixFmt, "yuvj") != startsWith(pix, "yuvj"))
-                vc.altered = true;
+            bool fewerColours = dropsChroma(srcCh, outCh);
+            if (fewerColours) p.warnings.push_back(L"Chroma is subsampled from 4:" + W(srcCh.substr(1)) + L" to 4:" + W(outCh.substr(1)) + L".");
+            bool alpha = pixFmtAlpha(st.pixFmt) && !pixFmtAlpha(pix), toYuv = pixFmtRgb(st.pixFmt) && !pixFmtRgb(pix);
+            if (alpha) p.warnings.push_back(std::wstring(vcodecName(s.vcodec)) + L" has no transparency here: the source's alpha channel is left out.");
+            if (toYuv && s.rate == RateMode::Lossless) p.warnings.push_back(L"RGB becomes YUV for this encoder: the conversion rounds, so the pixels are not bit-exact.");
+            if (srcDepth > outDepth || fewerColours || alpha || toYuv || startsWith(st.pixFmt, "yuvj") != startsWith(pix, "yuvj")) vc.altered = true;
             // 4:2:0, 4:2:2 and DNxHR need even sides (the encoders round silently otherwise, measured): an odd
             // source loses its last column or row, said in the plan. 4:4:4 keeps odd sizes.
             bool even = outCh == "420" || outCh == "422" || isDnxhr(s.vcodec);
@@ -1059,9 +1044,9 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
             } else if (contains(enc, "hevc") && (c == Container::MP4 || c == Container::MOV)) {
                 p.args.insert(p.args.end(), {L"-tag:" + idx, L"hvc1"});
             }
-            if (st.hdr() && isHw(enc)) p.warnings.push_back(L"HDR with a hardware encoder: colour tags are kept; mastering-display metadata depends on the driver. Software x265 writes it explicitly.");
+            if (st.hdr() && isHwEncoder(enc)) p.warnings.push_back(L"HDR with a hardware encoder: colour tags are kept; mastering-display metadata depends on the driver. Software x265 writes it explicitly.");
             colorArgs(p.args, o, st);
-            if ((st.fieldOrder == "tt" || st.fieldOrder == "bb" || st.fieldOrder == "tb" || st.fieldOrder == "bt") && !s.deinterlace)
+            if (st.interlaced() && !s.deinterlace)
                 p.warnings.push_back(L"Interlaced source: fields are kept as woven frames. Pick DEINTERLACE to convert them to progressive frames.");
             std::wstring said;
             for (auto& x : vc.said) said += L", " + x;
@@ -1134,7 +1119,6 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
             if (act == ACodec::Copy) {
                 p.args.insert(p.args.end(), {L"-c:" + idx, L"copy"});
                 p.lines.push_back(L"audio #" + I(st.index) + L": copied bit-for-bit (" + W(st.codec) + L")" + reason);
-                p.copiedSourceStreams.push_back(st.index);
                 p.expect.push_back(copyExpect(st));
                 bps += st.bitrate > 0 ? st.bitrate : 192000;
             } else if (act == ACodec::AAC) {
@@ -1238,7 +1222,6 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
     }
     if (c == Container::MP4 || c == Container::MOV) p.args.insert(p.args.end(), {L"-movflags", L"+faststart"});
     p.args.insert(p.args.end(), {L"-max_muxing_queue_size", L"4096", L"-f", W(containerMuxer(c))});
-    p.outStreams = o;
     if (p.twoPass) p.pass1Args = firstPassArgs(p.args);
     p.cls = !anyEncode ? QualityClass::Copy : anyLossy ? QualityClass::Lossy : QualityClass::Lossless;
     p.estBytes = bps * dur / 8 * 1.01;
@@ -1359,7 +1342,6 @@ Plan planRemux(const MediaInfo& m, const RemuxSpec& s) {
                 if (st.isVideo() && st.codec == "hevc" && (c == Container::MP4 || c == Container::MOV)) p.args.insert(p.args.end(), {L"-tag:" + idx, L"hvc1"});
                 if (st.type == "video" && st.attachedPic) p.args.insert(p.args.end(), {L"-disposition:" + idx, L"attached_pic"});
                 p.lines.push_back(d + L"  ->  COPY (bit-for-bit)");
-                if (st.isVideo() || st.isAudio()) p.copiedSourceStreams.push_back(st.index);
                 p.expect.push_back(copyExpect(st));
                 bps += st.bitrate > 0 ? st.bitrate : (st.isVideo() ? m.videoBitrate() : st.isAudio() ? 192000 : 0);
                 break;
@@ -1429,9 +1411,8 @@ Plan planRemux(const MediaInfo& m, const RemuxSpec& s) {
     }
     if ((c == Container::MP4 || c == Container::MOV) && s.faststart) p.args.insert(p.args.end(), {L"-movflags", L"+faststart"});
     p.args.insert(p.args.end(), {L"-max_muxing_queue_size", L"4096", L"-f", W(containerMuxer(c))});
-    p.outStreams = o;
     p.cls = !anyEncode ? QualityClass::Copy : anyLossy ? QualityClass::Lossy : QualityClass::Lossless;
-    p.estBytes = bps > 0 ? bps * m.duration / 8 * 1.005 : (double)m.size;
+    p.estBytes = bps > 0 && m.duration > 0 ? bps * m.duration / 8 * 1.005 : (double)m.size;
     p.estText = L"~" + fmtBytes(p.estBytes);
     p.ok = true;
     return p;
@@ -1449,7 +1430,7 @@ Advice adviseConvert(const MediaInfo& m, const ConvertSpec& s) {
         }
         bool same = (s.audio == AudioTarget::MP3 && au->codec == "mp3") || (s.audio == AudioTarget::FLAC && au->codec == "flac") ||
                     (s.audio == AudioTarget::WAV && startsWith(au->codec, "pcm_"));
-        if (same && !s.sampleRate && !s.channels && !s.bitDepth) {
+        if (same && !s.sampleRate && !s.channels && !s.bitDepth && !s.loudness) {
             a.mode = Advice::Copy;
             a.text = L"COPY recommended: the audio is already " + widen(au->codec) + L". Remux copies it bit-for-bit.";
         } else if (au->lossyAudio() && s.audio != AudioTarget::MP3) {
@@ -1467,7 +1448,10 @@ Advice adviseConvert(const MediaInfo& m, const ConvertSpec& s) {
     }
     bool sameCodec = (s.vcodec == VCodec::H264 && v->codec == "h264") || (s.vcodec == VCodec::H265 && v->codec == "hevc") ||
                      (isDnxhr(s.vcodec) && v->codec == "dnxhd") || s.vcodec == VCodec::Copy;
-    bool noChange = !s.width && !s.height && s.fps <= 0 && (s.pixFmt.empty() || s.pixFmt == v->pixFmt);
+    // Remux changes no picture and no loudness (it does change channels, so those do not count).
+    ConvertSpec filters = s;
+    if (filters.pixFmt == v->pixFmt) filters.pixFmt.clear();
+    bool noChange = !filters.hasVideoFilters() && !s.loudness;
     int fitAll = 0, total = 0;
     for (auto& st : m.streams) {
         if (st.type == "data") continue;
@@ -1484,7 +1468,7 @@ Advice adviseConvert(const MediaInfo& m, const ConvertSpec& s) {
     if (fitStream(s.container, *v) == Fit::Copy && noChange)
         a.text = std::wstring(L"CONVERT. (If you only need a different container, Remux copies ") + widen(v->codec) + L" bit-for-bit.)";
     else
-        a.text = L"CONVERT: the target codec differs from the source.";
+        a.text = sameCodec ? L"CONVERT: the options above change the picture or the sound." : L"CONVERT: the target codec differs from the source.";
     return a;
 }
 

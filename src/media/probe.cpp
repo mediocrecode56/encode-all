@@ -1,6 +1,7 @@
 #include "probe.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 
@@ -26,13 +27,46 @@ bool StreamInfo::textSub() const {
     return false;
 }
 
-int pixFmtDepth(const std::string& p) {
-    if (p.empty()) return 0;
-    if (contains(p, "p16") || contains(p, "64")) return 16;
-    if (contains(p, "p14")) return 14;
-    if (contains(p, "p12")) return 12;
-    if (contains(p, "p10") || p == "p010le" || p == "y210le" || p == "x2rgb10le" || p == "v210") return 10;
-    return 8;
+static bool startsAny(const std::string& s, std::initializer_list<const char*> prefixes) {
+    for (auto p : prefixes)
+        if (startsWith(s, p)) return true;
+    return false;
+}
+
+int pixFmtDepth(const std::string& name) {
+    if (name.empty()) return 0;
+    std::string p = name;
+    if (p.size() > 2 && (p.compare(p.size() - 2, 2, "le") == 0 || p.compare(p.size() - 2, 2, "be") == 0)) p.resize(p.size() - 2);
+    // Packed formats whose number counts the whole pixel, or that carry none.
+    if (startsAny(p, {"rgb48", "bgr48", "rgba64", "bgra64", "ayuv64", "xv48"})) return 16;
+    if (startsAny(p, {"xv36", "xyz12"})) return 12;
+    if (startsAny(p, {"nv20", "v210", "xv30", "v30x", "x2rgb10", "x2bgr10"})) return 10;
+    if (startsAny(p, {"nv", "rgb", "bgr"}) && !contains(p, "f")) return 8;
+    // Semi-planar and packed families end in two depth digits: p010, p216, y212.
+    if (p.size() == 4 && (p[0] == 'p' || p[0] == 'y') && isdigit((unsigned char)p[1])) return atoi(p.c_str() + 2);
+    // The rest end in the depth after "p", "gray", "ya" or "f": yuv422p10, gbrap12, gray16, gbrpf32.
+    size_t digits = p.find_last_not_of("0123456789");
+    if (digits == std::string::npos || digits + 1 == p.size()) return 8;
+    if (p[digits] != 'p' && p[digits] != 'f' && p[digits] != 'y' && p[digits] != 'a') return 8;  // "yuyv422", "pal8"
+    int d = atoi(p.c_str() + digits + 1);
+    return d >= 8 && d <= 32 ? d : 8;
+}
+
+bool pixFmtRgb(const std::string& p) { return startsAny(p, {"gbr", "rgb", "bgr", "argb", "abgr", "0rgb", "0bgr", "x2rgb", "x2bgr", "pal8"}); }
+
+bool pixFmtAlpha(const std::string& p) { return startsAny(p, {"yuva", "gbrap", "rgba", "bgra", "argb", "abgr", "ayuv", "vuya", "ya8", "ya16", "yaf"}); }
+
+std::string pixFmtChroma(const std::string& p) {
+    if (pixFmtRgb(p)) return "444";
+    if (startsAny(p, {"gray", "mono", "ya8", "ya16", "yaf"})) return "400";
+    if (startsAny(p, {"nv12", "nv21", "p01"})) return "420";
+    if (startsAny(p, {"nv16", "nv20", "p21", "y21", "v210", "uyvy422", "yuyv422", "yvyu422"})) return "422";
+    if (startsAny(p, {"nv24", "nv42", "p41", "ayuv", "vuya", "vuyx", "xv3", "xv4", "v30x"})) return "444";
+    if (startsWith(p, "yuv")) {  // yuv420p, yuvj422p, yuva444p10le
+        size_t d = p.find_first_of("0123456789");
+        if (d != std::string::npos) return p.substr(d, 3);
+    }
+    return "";
 }
 
 std::wstring codecLabel(const std::string& c) {
@@ -103,20 +137,25 @@ std::wstring briefMedia(const MediaInfo& m) {
     return r;
 }
 
-std::string pixFmtChroma(const std::string& p) {
-    if (startsWith(p, "yuv420") || startsWith(p, "yuvj420") || p == "nv12" || p == "p010le" || p == "p016le" || p == "nv21") return "420";
-    if (startsWith(p, "yuv422") || startsWith(p, "yuvj422") || p == "y210le" || p == "nv16" || p == "uyvy422" || p == "yuyv422" || p == "v210") return "422";
-    if (startsWith(p, "yuv444") || startsWith(p, "yuvj444") || startsWith(p, "gbr") || startsWith(p, "rgb") || startsWith(p, "bgr")) return "444";
-    if (startsWith(p, "gray")) return "400";
-    return "";
+// Rotation and HDR metadata, from a stream's or a frame's side data.
+static void readSideData(const json::Value& list, StreamInfo& si) {
+    for (const auto& sd : list.a) {
+        std::string t = sd["side_data_type"].str();
+        if (t == "Display Matrix") {
+            si.rotation = (int)std::lround(sd["rotation"].num());
+        } else if (t == "Mastering display metadata") {
+            // x265 wants G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min) in 0.00002 and 0.0001 units; ffprobe gives "num/den".
+            auto c = [&](const char* k, double unit) { return (long long)std::llround(parseRate(sd[k].str()) / unit); };
+            char b[256];
+            snprintf(b, sizeof b, "G(%lld,%lld)B(%lld,%lld)R(%lld,%lld)WP(%lld,%lld)L(%lld,%lld)", c("green_x", 0.00002),
+                     c("green_y", 0.00002), c("blue_x", 0.00002), c("blue_y", 0.00002), c("red_x", 0.00002), c("red_y", 0.00002),
+                     c("white_point_x", 0.00002), c("white_point_y", 0.00002), c("max_luminance", 0.0001), c("min_luminance", 0.0001));
+            si.masterDisplay = b;
+        } else if (t == "Content light level metadata") {
+            si.maxCll = std::to_string((long long)sd["max_content"].num()) + "," + std::to_string((long long)sd["max_average"].num());
+        }
+    }
 }
-
-static std::string ratioStr(const json::Value& r) {
-    // ffprobe gives side data as "num/den" strings or as numbers.
-    return r.str();
-}
-
-static double fracVal(const std::string& s) { return parseRate(s); }
 
 bool parseProbeJson(const std::string& text, MediaInfo& m) {
     json::Value v;
@@ -127,7 +166,6 @@ bool parseProbeJson(const std::string& text, MediaInfo& m) {
     }
     const auto& f = v["format"];
     m.formatName = f["format_name"].str();
-    m.formatLong = f["format_long_name"].str();
     m.duration = f["duration"].num();
     m.startTime = f["start_time"].num();
     m.bitrate = f["bit_rate"].num();
@@ -138,7 +176,6 @@ bool parseProbeJson(const std::string& text, MediaInfo& m) {
         si.index = (int)s["index"].num();
         si.type = s["codec_type"].str();
         si.codec = s["codec_name"].str();
-        si.codecLong = s["codec_long_name"].str();
         si.profile = s["profile"].str();
         si.width = (int)s["width"].num();
         si.height = (int)s["height"].num();
@@ -149,7 +186,6 @@ bool parseProbeJson(const std::string& text, MediaInfo& m) {
         si.fps = (avg > 0 && (r <= 0 || r > avg * 1.5)) ? avg : r;
         if (avg > 0 && r > avg * 1.5) si.fpsRaw = s["avg_frame_rate"].str();
         si.sar = s["sample_aspect_ratio"].str();
-        si.dar = s["display_aspect_ratio"].str();
         si.pixFmt = s["pix_fmt"].str();
         si.colorRange = s["color_range"].str();
         si.colorSpace = s["color_space"].str();
@@ -202,22 +238,7 @@ bool parseProbeJson(const std::string& text, MediaInfo& m) {
         si.isDefault = disp["default"].num() != 0;
         si.forced = disp["forced"].num() != 0;
         si.attachedPic = disp["attached_pic"].num() != 0;
-        for (const auto& sd : s["side_data_list"].a) {
-            std::string t = sd["side_data_type"].str();
-            if (t == "Display Matrix") {
-                si.rotation = (int)std::lround(sd["rotation"].num());
-            } else if (t == "Mastering display metadata") {
-                // x265 wants G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min) in 0.00002 and 0.0001 units.
-                auto c = [&](const char* k, double unit) { return (long long)std::llround(fracVal(ratioStr(sd[k])) / unit); };
-                char b[256];
-                snprintf(b, sizeof b, "G(%lld,%lld)B(%lld,%lld)R(%lld,%lld)WP(%lld,%lld)L(%lld,%lld)", c("green_x", 0.00002),
-                         c("green_y", 0.00002), c("blue_x", 0.00002), c("blue_y", 0.00002), c("red_x", 0.00002), c("red_y", 0.00002),
-                         c("white_point_x", 0.00002), c("white_point_y", 0.00002), c("max_luminance", 0.0001), c("min_luminance", 0.0001));
-                si.masterDisplay = b;
-            } else if (t == "Content light level metadata") {
-                si.maxCll = std::to_string((long long)sd["max_content"].num()) + "," + std::to_string((long long)sd["max_average"].num());
-            }
-        }
+        readSideData(s["side_data_list"], si);
         m.streams.push_back(std::move(si));
     }
     if (m.duration <= 0)
@@ -255,15 +276,10 @@ bool probeFile(const std::wstring& ffprobe, const std::wstring& path, MediaInfo&
                              {}, 30000, cancel);
         json::Value fv;
         if (fc.code == 0 && json::parse(fc.out, fv)) {
-            std::string wrapped = "{\"streams\":[{\"codec_type\":\"video\",\"side_data_list\":" + json::dump(fv["frames"][0]["side_data_list"]) + "}]}";
-            MediaInfo tmp;
-            if (parseProbeJson(wrapped, tmp) && !tmp.streams.empty()) {
-                for (auto& s : m.streams)
-                    if (&s == v) {
-                        s.masterDisplay = tmp.streams[0].masterDisplay;
-                        s.maxCll = tmp.streams[0].maxCll;
-                    }
-            }
+            StreamInfo& s = m.streams[v - m.streams.data()];
+            int rotation = s.rotation;  // the stream's own says how it plays
+            readSideData(fv["frames"][0]["side_data_list"], s);
+            s.rotation = rotation;
         }
     }
     return true;
@@ -310,7 +326,7 @@ std::wstring describeStream(const StreamInfo& s) {
         if (!ch.empty() && ch != "420") r += L" " + w(ch);
         if (s.hdr()) r += s.colorTransfer == "arib-std-b67" ? L" HLG" : L" HDR10";
         else if (s.colorPrimaries == "bt2020") r += L" BT.2020";
-        if (s.fieldOrder == "tt" || s.fieldOrder == "bb" || s.fieldOrder == "tb" || s.fieldOrder == "bt") r += L" interlaced";
+        if (s.interlaced()) r += L" interlaced";
         if (s.rotation) r += L" rot" + std::to_wstring(s.rotation);
     } else if (s.type == "video" && s.attachedPic) {
         r += L"cover " + w(s.codec);

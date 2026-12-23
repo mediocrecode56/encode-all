@@ -24,7 +24,8 @@ enum class TaskKind { Download = 0, Convert = 1, Remux = 2 };
 enum class TaskState { Waiting = 0, Running = 1, Paused = 2, Done = 3, Failed = 4, Canceled = 5 };
 const wchar_t* stateName(TaskState s);
 
-struct TaskView {
+// What the queue and the window both know about a task.
+struct TaskInfo {
     uint64_t id = 0;
     TaskKind kind = TaskKind::Download;
     TaskState state = TaskState::Waiting;
@@ -32,6 +33,10 @@ struct TaskView {
     double progress = -1, eta = -1;
     int attempts = 0;
     QualityClass cls = QualityClass::Copy;
+};
+
+// The window's copy of a task (snapshot).
+struct TaskView : TaskInfo {
     // From the spec: the list position the item had before it started ("order", "orderSub"), what it
     // came from ("url" or "input"), where it goes ("outDir") and its thumbnail ("thumb").
     int64_t order = 0;
@@ -40,21 +45,16 @@ struct TaskView {
     std::string thumb;
 };
 
-struct Task {
-    uint64_t id = 0;
-    TaskKind kind = TaskKind::Download;
-    TaskState state = TaskState::Waiting;
-    std::wstring title, stage, output, error, hint, result, speed;
-    double progress = -1, eta = -1;
-    int attempts = 0, autoRetries = 0;
-    bool triedUpdate = false, triedSoftware = false;
-    QualityClass cls = QualityClass::Copy;
+struct Task : TaskInfo {
     json::Value spec;
     std::vector<std::wstring> log;
     // runtime only
+    int autoRetries = 0;
+    bool triedUpdate = false, triedSoftware = false;
     std::atomic<bool> cancel{false};
     std::atomic<bool> interrupted{false};  // canceled by app shutdown: resume next start, keep partial files
     bool pauseWanted = false;
+    bool removeWanted = false;  // dropped from the list once its thread ends
     Process* proc = nullptr;
     std::thread th;
     int64_t retryAt = 0;  // automatic retry time (ms tick), 0 = none
@@ -96,43 +96,61 @@ struct RunResult {
 
 using Runner = std::function<RunResult(RunCtx&)>;
 
+// A task to add (Queue::add).
+struct NewTask {
+    TaskKind kind = TaskKind::Download;
+    std::wstring title;
+    json::Value spec;
+};
+
 class Queue {
 public:
-    using Notify = std::function<void(bool force)>;
+    using Notify = std::function<void()>;  // something changed; called from any thread
     void init(Deps* deps, std::function<Settings()> settings, std::function<EncoderCaps()> caps, Notify notify);
     void setRunner(TaskKind k, Runner r) { runners_[(int)k] = std::move(r); }
     void shutdown();
 
     uint64_t add(TaskKind kind, const std::wstring& title, const json::Value& spec);
+    uint64_t add(std::vector<NewTask> tasks);  // a whole list in one step; the first one's id (0: none)
     void pause(uint64_t id);
     void resume(uint64_t id);
     void cancel(uint64_t id);
     void retry(uint64_t id);
-    void remove(uint64_t id);
-    void clearFinished(int kind = -1);  // -1: every kind
-    void pauseAll(int kind = -1);
-    void resumeAll(int kind = -1);
+    void remove(uint64_t id);  // a running one is canceled first
+    // Every task of a kind, in one step however long the list is.
+    void clearFinished(TaskKind kind);
+    void pauseAll(TaskKind kind);
+    void resumeAll(TaskKind kind);
+    int retryFailed(TaskKind kind);  // how many
+    void removeAll(TaskKind kind);
 
     std::vector<TaskView> snapshot();
     std::vector<std::wstring> taskLog(uint64_t id);
     int running() const;
-    int waiting() const;
     bool busy() const;  // something running, paused or waiting
     void kick();        // re-evaluate scheduling (settings changed, deps ready)
 
     // Called by RunCtx.
-    void update(Task& t, const std::function<void(Task&)>& f, bool force = false);
+    void update(Task& t, const std::function<void(Task&)>& f);
     void attach(Task& t, Process* p);
     void persist();
     std::mutex& lock() { return mu_; }
 
 private:
     void load();
-    void schedule();
-    void runTask(Task* t);
-    int limitFor(TaskKind k) const;
-    Task* find(uint64_t id);
     void scheduler();
+    void runTask(Task* t);
+    // Runs f on the tasks (all of them, or one) under the lock, then saves, schedules and refreshes.
+    void change(const std::function<void()>& f);
+    void changeAll(TaskKind kind, const std::function<void(Task&)>& f);
+    // The caller holds mu_.
+    void schedule();
+    Task* find(uint64_t id);
+    uint64_t addOne(NewTask&& n);
+    void pauseOne(Task& t);
+    void resumeOne(Task& t);
+    bool retryOne(Task& t);
+    bool removeOne(Task& t);  // true: it can be erased now
 
     Deps* deps_ = nullptr;
     std::function<Settings()> settings_;
@@ -144,9 +162,9 @@ private:
     std::list<std::unique_ptr<Task>> tasks_;
     uint64_t nextId_ = 1;
     std::thread sched_;
-    std::atomic<bool> stop_{false};
-    std::atomic<bool> dirty_{false};
-    std::vector<std::thread> finished_;
+    bool stop_ = false, wake_ = false;  // under mu_: what the scheduler sleeps on
+    bool dirty_ = false;                // under mu_: queue.json is behind the list
+    std::mutex saveMu_;                 // one save at a time (they share a file); taken before mu_
 };
 
 }  // namespace ea

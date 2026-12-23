@@ -10,7 +10,8 @@
 #include <cmath>
 #include <cstring>
 #include <random>
-#include <semaphore>
+#include <set>
+#include <utility>
 
 #include "../app/runners.h"
 #include "../dl/analyze.h"
@@ -26,8 +27,6 @@ namespace ea::ui {
 namespace {
 
 const wchar_t* kClass = L"EncodeAllMain";
-std::counting_semaphore<4> gAnalyzeSlots(4);
-std::counting_semaphore<4> gProbeSlots(4);  // a dropped folder probes four files at a time, not all at once
 
 // What a dropped folder contributes: media files only (a single file is always taken and probed).
 bool mediaExtension(const std::wstring& path) {
@@ -128,7 +127,11 @@ WNDPROC gEditProc = nullptr;
 
 std::vector<std::wstring> extractUrls(const std::wstring& text) {
     std::vector<std::wstring> out;
+    std::set<std::wstring> seen;
     std::wstring cur;
+    auto put = [&](const std::wstring& u) {
+        if (seen.insert(u).second) out.push_back(u);
+    };
     auto flush = [&] {
         std::wstring t = trim(cur);
         cur.clear();
@@ -136,19 +139,15 @@ std::vector<std::wstring> extractUrls(const std::wstring& text) {
         while (!t.empty() && (t.front() == L'<' || t.front() == L'(' || t.front() == L'"')) t.erase(0, 1);
         if (t.empty()) return;
         std::wstring l = lower(t);
-        if (startsWith(l, L"http://") || startsWith(l, L"https://")) out.push_back(t);
-        else if (l.find(L'.') != std::wstring::npos && l.find(L' ') == std::wstring::npos && l.find(L'\\') == std::wstring::npos && l.size() > 4)
-            out.push_back(L"https://" + t);
+        if (startsWith(l, L"http://") || startsWith(l, L"https://")) put(t);
+        else if (l.find(L'.') != std::wstring::npos && l.find(L'\\') == std::wstring::npos && l.size() > 4) put(L"https://" + t);
     };
     for (wchar_t c : text) {
         if (c == L'\n' || c == L'\r' || c == L' ' || c == L'\t') flush();
         else cur += c;
     }
     flush();
-    std::vector<std::wstring> uniq;
-    for (auto& u : out)
-        if (std::find(uniq.begin(), uniq.end(), u) == uniq.end()) uniq.push_back(u);
-    return uniq;
+    return out;
 }
 
 }  // namespace
@@ -157,7 +156,7 @@ std::vector<std::wstring> extractUrls(const std::wstring& text) {
 
 bool MainWindow::create(HINSTANCE inst, int show, const std::vector<std::wstring>& args) {
     inst_ = inst;
-    loadSettings(settings_);
+    settings_ = loadSettings();
     tab_ = settings_.tab;
     presets_ = loadPresets();
     // Startup presets (Convert and Remux): otherwise both start with the options last used.
@@ -222,11 +221,11 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     int id = GetDlgCtrlID(h);
     if (m == WM_KEYDOWN) {
         if (w == VK_RETURN) {
-            SendMessageW(parent, WM_COMMAND, MAKEWPARAM(id, 0x7001), (LPARAM)h);
+            SendMessageW(parent, WM_COMMAND, MAKEWPARAM(id, EN_ENTER), (LPARAM)h);
             return 0;
         }
         if (w == VK_ESCAPE) {
-            SendMessageW(parent, WM_COMMAND, MAKEWPARAM(id, 0x7002), (LPARAM)h);
+            SendMessageW(parent, WM_COMMAND, MAKEWPARAM(id, EN_ESCAPE), (LPARAM)h);
             return 0;
         }
         if (w == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
@@ -237,7 +236,7 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_CHAR && (w == VK_RETURN || w == VK_ESCAPE || w == 1 /* ctrl+a */)) return 0;
     // Normalize a multi-link paste for the single-line draft. Only Enter or Add submits it.
     if (m == WM_PASTE && id == 100 + E_URLS && SendMessageW(parent, WM_APP_PASTE, 0, 0)) return 0;
-    if (m == WM_KILLFOCUS) SendMessageW(parent, WM_COMMAND, MAKEWPARAM(id, 0x7004), (LPARAM)h);
+    if (m == WM_KILLFOCUS) SendMessageW(parent, WM_COMMAND, MAKEWPARAM(id, EN_LEFT), (LPARAM)h);
     if (m == WM_CONTEXTMENU) {  // the app's own menu instead of the native edit menu
         SendMessageW(parent, WM_APP_EDITMENU, (WPARAM)h, l);
         return 0;
@@ -260,17 +259,15 @@ void MainWindow::onCreate() {
     }
     SendMessageW(edits_[E_URLS], EM_SETCUEBANNER, TRUE, (LPARAM)L"Paste links, or type one and press Enter");
     RegisterDragDrop(hwnd_, new DropTarget([this](std::vector<std::wstring> files, std::wstring text) {
-        if (!files.empty()) {
-            addFiles(files, tab_ == 2 ? 2 : 1);
-            return;
-        }
-        analyzeText(text);
+        if (!files.empty()) addFiles(files, tab_ == 2 ? 2 : 1);
+        else analyzeText(text);
     }));
     thumbs_.setSize(S(80), S(45));
     thumbs_.start([this] { PostMessageW(hwnd_, WM_APP_THUMB, 0, 0); });
     cleanTmp();
     // Tools, queue and runners.
     caps_ = EncoderCaps::fromJson(settings_.encoderCaps);
+    if (!caps_.probed) settings_.encoderCapsFor.clear();  // nothing known yet: look (again)
     deps_.init(dataDir(), [this] { PostMessageW(hwnd_, WM_APP_DEPS, 0, 0); });
     queue_.setRunner(TaskKind::Download, runDownload);
     queue_.setRunner(TaskKind::Convert, runConvert);
@@ -280,7 +277,7 @@ void MainWindow::onCreate() {
                     std::lock_guard<std::mutex> lk(capsMu_);
                     return caps_;
                 },
-                [this](bool) { onQueueNotify(); });
+                [this] { onQueueNotify(); });
     refreshTasks();
     deps_.startMaintenance(settings_.autoUpdateDeps, false);
     detectEncodersIfNeeded();
@@ -295,7 +292,6 @@ void MainWindow::onCreate() {
             updateBusy_ = false;
             PostMessageW(hwnd_, WM_APP_UPDATE, 0, 0);
         });
-        updateSetting([](Settings& s) { s.lastAppCheck = nowUnix(); });
     }
     SetTimer(hwnd_, T_HEALTHY, 15000, nullptr);
     // Apply the frameless WM_NCCALCSIZE now that the window exists.
@@ -314,38 +310,37 @@ void MainWindow::savePending() {
         o.set("title", g.title);
         if (g.playlist) {
             json::Value entries = json::Value::array();
-            for (size_t i = 0; i < g.entries.size(); ++i) {
-                const YtEntry& e = g.entries[i];
+            for (const auto& it : g.items) {
                 json::Value v = json::Value::object();
-                v.set("index", e.index);
-                v.set("id", e.id);
-                v.set("url", e.url);
-                v.set("title", e.title);
-                v.set("thumb", e.thumb);
-                v.set("duration", e.duration);
-                v.set("checked", g.checked[i] != 0);
-                v.set("start", g.segA[i]);
-                v.set("end", g.segB[i]);
-                entries.push(v);
+                v.set("index", it.e.index);
+                v.set("id", it.e.id);
+                v.set("url", it.e.url);
+                v.set("title", it.e.title);
+                v.set("thumb", it.e.thumb);
+                v.set("duration", it.e.duration);
+                v.set("checked", it.checked);
+                v.set("start", it.from);
+                v.set("end", it.to);
+                entries.push(std::move(v));
             }
-            o.set("entries", entries);
+            o.set("entries", std::move(entries));
             if (g.loading) o.set("partial", true);
             if (!g.note.empty()) o.set("note", g.note);
-        } else if (!g.segA.empty()) {
-            o.set("start", g.segA.front());
-            o.set("end", g.segB.front());
+        } else if (!g.items.empty()) {
+            o.set("start", g.items[0].from);
+            o.set("end", g.items[0].to);
         }
-        rows.push(o);
+        rows.push(std::move(o));
     }
     for (int tab : {1, 2})
-        for (const auto& f : tab == 1 ? conv_ : remux_) {
+        for (const auto& f : files(tab)) {
             json::Value o = json::Value::object();
             o.set("tab", tab);
             o.set("path", f.path);
             o.set("order", (long long)f.order);
             o.set("remux", f.remux.toJson());
             if (f.cuts.active()) o.set("cuts", f.cuts.toJson());
-            rows.push(o);
+            rows.push(std::move(o));
         }
     if (!writeFileAtomic(joinPath(dataDir(), L"pending.json"), json::dump(rows))) logLine(L"Could not save pending items");
 }
@@ -354,31 +349,18 @@ void MainWindow::restorePending() {
     json::Value rows;
     std::string raw;
     if (!readFile(joinPath(dataDir(), L"pending.json"), raw) || !json::parse(raw, rows)) return;
-    int initial = tab_;
     for (auto& o : rows.a) {
         int tab = (int)o["tab"].integer();
         int64_t order = o["order"].integer();
         if (tab == 1 || tab == 2) {
             std::wstring path = o["path"].wstr();
             if (path.empty()) continue;
-            auto& files = tab == 1 ? conv_ : remux_;
-            size_t n = files.size();
-            if (fileExists(path)) {
-                addFiles({path}, tab);
-            } else {
-                FileRow f;
-                f.path = path;
-                f.key = nextKey_++;
-                f.busy = false;
-                f.error = L"Source file not found";
-                files.push_back(f);
-            }
-            if (files.size() > n) {
-                files.back().order = order;
-                files.back().remux = RemuxSpec::fromJson(o["remux"]);
-                if (tab == 1) files.back().cuts = CutList::fromJson(o["cuts"]);
-            }
+            FileRow& f = addFile(tab, path);
+            f.order = order;
+            f.remux = RemuxSpec::fromJson(o["remux"]);
+            if (tab == 1) f.cuts = CutList::fromJson(o["cuts"]);
         } else if (o["entries"].isArr()) {
+            if (o["entries"].a.empty()) continue;
             DlGroup g;
             g.key = nextKey_++;
             g.order = order;
@@ -387,25 +369,18 @@ void MainWindow::restorePending() {
             g.url = o["url"].wstr();
             g.title = o["title"].wstr();
             g.note = o["partial"].boolean() ? L"Reading stopped when the app closed; add the link again for the rest." : o["note"].wstr();
-            for (auto& v : o["entries"].a) {
-                g.entries.push_back({(int)v["index"].integer(), v["id"].str(), v["url"].str(), v["title"].str(), v["thumb"].str(), v["duration"].num()});
-                g.checked.push_back(v["checked"].boolean());
-                g.segA.push_back(v["start"].wstr());
-                g.segB.push_back(v["end"].wstr());
-            }
-            if (!g.entries.empty()) groups_.push_back(std::move(g));
-        } else {
-            size_t n = groups_.size();
-            analyzeText(o["url"].wstr());
-            if (groups_.size() > n) {
-                DlGroup& g = groups_.back();
-                g.order = order;
-                g.segA = {o["start"].wstr()};
-                g.segB = {o["end"].wstr()};
-            }
+            for (auto& v : o["entries"].a)
+                g.items.push_back({{(int)v["index"].integer(), v["id"].str(), v["url"].str(), v["title"].str(), v["thumb"].str(), v["duration"].num()},
+                                   v["checked"].boolean(), v["start"].wstr(), v["end"].wstr()});
+            groups_.push_back(std::move(g));
+        } else if (std::wstring url = o["url"].wstr(); !url.empty()) {
+            DlGroup& g = addLink(url);
+            g.order = order;
+            g.items.resize(1);
+            g.items[0].from = o["start"].wstr();
+            g.items[0].to = o["end"].wstr();
         }
     }
-    tab_ = initial;
 }
 
 void MainWindow::onDestroy() {
@@ -422,6 +397,7 @@ void MainWindow::onDestroy() {
         s.winMax = wp.showCmd == SW_SHOWMAXIMIZED;
         s.tab = tab_;
     });
+    saveSettingsNow();  // the debounce timer dies with the window
     queue_.shutdown();
     deps_.shutdown();
     thumbs_.stop();
@@ -479,8 +455,9 @@ void MainWindow::updateSetting(const std::function<void(Settings&)>& f) {
 }
 
 void MainWindow::saveSettingsNow() {
-    Settings s = settingsCopy();
-    saveSettings(s);
+    static std::mutex one;  // a worker and the window may save together: the later copy is written last
+    std::lock_guard<std::mutex> lk(one);
+    saveSettings(settingsCopy());
 }
 
 // ---------- items ----------
@@ -628,90 +605,98 @@ int MainWindow::popup(const std::vector<std::wstring>& opts, const std::vector<i
     return r;
 }
 
-MainWindow::PresetPick MainWindow::presetMenu(const std::vector<std::wstring>& builtin, int builtinOn, const std::vector<std::wstring>& saved, int savedOn) {
+// The PRESET dropdown: use a preset, or save the current options as a new one.
+void MainWindow::presetMenu(const PresetRow& row, int savedOn) {
     std::vector<std::wstring> o;
-    std::vector<PresetPick> map;
     std::vector<int> checks;
-    auto title = [&](const std::wstring& t) {
-        o.push_back(t);
-        map.push_back({});
-    };
-    auto item = [&](const std::wstring& t, PresetPick::Act act, int index, bool on = false) {
-        if (on) checks.push_back((int)o.size());
-        o.push_back(t);
-        map.push_back({act, index});
-    };
-    if (!builtin.empty()) title(L"#BUILT-IN");
-    for (int i = 0; i < (int)builtin.size(); i++) item(builtin[i], PresetPick::Builtin, i, i == builtinOn);
-    title(L"#SAVED");
-    if (saved.empty()) title(L"#(none yet: save the current options)");
-    for (int i = 0; i < (int)saved.size(); i++) item(saved[i], PresetPick::Use, i, i == savedOn);
-    title(L"-");
-    item(L"save current options as a new preset...", PresetPick::Save, -1);
+    if (!row.builtin.empty()) o.push_back(L"#BUILT-IN");
+    const int builtin0 = (int)o.size();
+    if (row.builtinOn >= 0) checks.push_back(builtin0 + row.builtinOn);
+    o.insert(o.end(), row.builtin.begin(), row.builtin.end());
+    o.push_back(L"#SAVED");
+    if (row.names.empty()) o.push_back(L"#(none yet: save the current options)");
+    const int saved0 = (int)o.size();
+    if (savedOn >= 0) checks.push_back(saved0 + savedOn);
+    o.insert(o.end(), row.names.begin(), row.names.end());
+    o.push_back(L"-");
+    o.push_back(L"save current options as a new preset...");
     int r = popup(o, checks);
-    return r >= 0 && r < (int)map.size() ? map[r] : PresetPick{};
+    if (r < 0) return;
+    if (r == (int)o.size() - 1) return savePresetAs(row, L"my preset");
+    if (r >= saved0) row.use(row.names[r - saved0]);
+    else row.useBuiltin(r - builtin0);
+    relayout();
 }
 
-void MainWindow::presetActions(int x, int& y, const RECT& a, const PresetRow& row) {
-    const bool on = !row.active.empty();
-    std::vector<std::wstring> labels;
-    if (on) labels = {L"save changes", L"rename", L"delete"};
-    labels.push_back(L"save as new");
-    int need = 0;
-    for (auto& l : labels) need += tw(l) + S(28);
-    if (on) need += checkBox() + S(7) + tw(L"at startup") + S(16);
+void MainWindow::savePresetAs(const PresetRow& row, const std::wstring& suggested) {
+    customValue(suggested, anchor_, [this, row](const std::wstring& name) {
+        if (name.empty()) return;
+        if (std::find(row.names.begin(), row.names.end(), name) != row.names.end() &&
+            !runConfirm(hwnd_, L"Replace the preset \u201c" + name + L"\u201d?", L"A saved preset has this name. Its options are replaced with the current ones.",
+                        L"replace", L"cancel", theme_, fonts_, dpi_))
+            return;
+        row.save(name);
+        flash(L"preset saved: " + name, 3000);
+    });
+}
+
+void MainWindow::presetRow(int& y, const RECT& a, PresetRow row) {
+    // The preset in use: one whose options are the current ones (the one picked last, if several are),
+    // else the one picked last, now edited.
+    int savedOn = -1;
+    std::wstring active;
+    for (int i = 0; i < (int)row.names.size(); i++) {
+        if (row.same[i] && (savedOn < 0 || row.names[i] == row.last)) savedOn = i;
+        if (row.names[i] == row.last) active = row.last;
+    }
+    if (savedOn >= 0) active = row.names[savedOn];
+    const bool on = !active.empty(), edited = on && savedOn < 0;
+    std::wstring box = on ? active + (edited ? L" (edited)" : L"") : row.builtinOn >= 0 ? row.builtin[row.builtinOn] : L"custom";
+    int x = fieldLabel(a.left, y, L"PRESET");
+    x = choice(x, y, L"", box, [this, row, savedOn] { presetMenu(row, savedOn); }, nullptr, S(260));
+    int need = tw(L"save as new") + S(28);
+    if (on) {
+        for (auto l : {L"save changes", L"rename", L"delete"}) need += tw(l) + S(28);
+        need += checkBox() + S(7) + tw(L"at startup") + S(16);
+    }
     if (x + need > a.right) {  // narrow window: the actions take the next row, under the dropdown
         y += rowH();
         x = a.left + labelW();
     }
-    PresetRow r = row;  // the buttons outlive this layout pass
-    auto askName = [this](const std::wstring& initial, std::function<void(const std::wstring&)> done) {
-        customValue(initial, anchor_, std::move(done));
-    };
-    auto saveAs = [this, r, askName] {
-        askName(r.active.empty() ? L"my preset" : r.active + L" copy", [this, r](const std::wstring& name) {
-            if (name.empty()) return;
-            if (std::find(r.names.begin(), r.names.end(), name) != r.names.end() &&
-                !runConfirm(hwnd_, L"Replace the preset \u201c" + name + L"\u201d?", L"A saved preset has this name. Its options are replaced with the current ones.",
-                            L"replace", L"cancel", theme_, fonts_, dpi_))
-                return;
-            r.save(name);
-            flash(L"preset saved: " + name, 3000);
-        });
-    };
     if (on) {
-        x = button(x, y, L"save changes", [this, r] {
-            r.save(r.active);
-            flash(L"preset updated: " + r.active, 3000);
-        }, row.edited ? 0u : (unsigned)S_Disabled);
-        x = button(x, y, L"rename", [this, r, askName] {
-            askName(r.active, [this, r](const std::wstring& name) {
-                if (name.empty() || name == r.active) return;
-                if (std::find(r.names.begin(), r.names.end(), name) != r.names.end()) {
+        x = button(x, y, L"save changes", [this, row, active] {
+            row.save(active);
+            flash(L"preset updated: " + active, 3000);
+        }, edited ? 0u : (unsigned)S_Disabled);
+        x = button(x, y, L"rename", [this, row, active] {
+            customValue(active, anchor_, [this, row, active](const std::wstring& name) {
+                if (name.empty() || name == active) return;
+                if (std::find(row.names.begin(), row.names.end(), name) != row.names.end()) {
                     flash(L"A preset named \u201c" + name + L"\u201d already exists. Pick another name.");
                     return;
                 }
-                r.rename(r.active, name);
+                row.rename(active, name);
                 flash(L"preset renamed: " + name, 3000);
             });
         });
-        x = button(x, y, L"delete", [this, r] {
-            if (!runConfirm(hwnd_, L"Delete the preset \u201c" + r.active + L"\u201d?", L"Its saved options are removed. The current options and your files stay as they are.",
+        x = button(x, y, L"delete", [this, row, active] {
+            if (!runConfirm(hwnd_, L"Delete the preset \u201c" + active + L"\u201d?", L"Its saved options are removed. The current options and your files stay as they are.",
                             L"delete", L"cancel", theme_, fonts_, dpi_))
                 return;
-            r.remove(r.active);
-            flash(L"preset deleted: " + r.active, 3000);
-            relayout();
+            row.remove(active);
+            flash(L"preset deleted: " + active, 3000);
         });
     }
-    x = button(x, y, L"save as new", saveAs);
+    x = button(x, y, L"save as new", [this, row, active] { savePresetAs(row, active.empty() ? L"my preset" : active + L" copy"); });
     if (on) {
-        bool startup = row.startup == row.active;
-        toggle(x, y, L"at startup", startup, [this, r, startup] {
-            r.setStartup(startup ? L"" : r.active);
+        bool startup = row.startup == active;
+        toggle(x, y, L"at startup", startup, [this, row, active, startup] {
+            row.setStartup(startup ? L"" : active);
             relayout();
         });
     }
+    if (customDone_) placeEdit(E_CUSTOM, editRects_[E_CUSTOM]);
+    y += rowH();
 }
 
 int MainWindow::iconButton(int x, int y, int icon, bool on, std::function<void()> fn) {
@@ -983,9 +968,15 @@ void MainWindow::onPaint() {
 
 void MainWindow::refreshTasks() {
     tasks_ = queue_.snapshot();
-    bool found = !selTask_;
-    for (auto& t : tasks_) found = found || t.id == selTask_;
-    if (!found) selTask_ = 0;
+    if (std::none_of(tasks_.begin(), tasks_.end(), [this](const TaskView& t) { return t.id == selTask_; })) selTask_ = 0;
+}
+
+void MainWindow::refreshQueue() {
+    lastRefresh_ = GetTickCount64();
+    queuePosted_ = false;  // before the copy: a change made after it posts again
+    refreshTasks();
+    relayout();
+    applyUpdateIfIdle();
 }
 
 int MainWindow::hitTest(POINT p) const {
@@ -1003,8 +994,9 @@ bool MainWindow::editFocused() const {
     return false;
 }
 
-// A verified update waits only while the queue has work: once nothing runs, waits or is paused, the
-// new version starts in place of this one (after any tool install or update finishes) (pending rows and the queue are saved on the way out).
+// A verified update waits only while the queue has work: once nothing runs, waits or is paused, and no tool
+// is being installed or updated, the new version starts in place of this one (pending rows and the queue are
+// saved on the way out).
 void MainWindow::applyUpdateIfIdle() {
     if (updateApplying_ || !updater_.state().staged || queue_.busy() || deps_.maintaining()) return;
     updateApplying_ = true;
@@ -1059,7 +1051,7 @@ bool MainWindow::preTranslate(MSG& m) {
     if (ctrl && k == 'K' && tab_ == 1) {  // the cut editor, from the selected file (or the first one)
         RowId first;
         for (auto& r : collectRows(1))
-            if (r.type == ListRow::Pending && r.idx >= 0 && r.idx < (int)conv_.size() && conv_[r.idx].info.ok && conv_[r.idx].info.duration > 0) {
+            if (r.type == ListRow::Pending && conv_[r.idx].info.ok && conv_[r.idx].info.duration > 0) {
                 if (first.empty() || r.id == sel_[1]) first = r.id;
                 if (r.id == sel_[1]) break;
             }
@@ -1259,30 +1251,21 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
             int id = LOWORD(w) - 100;
             int code = HIWORD(w);
             if (id < 0 || id >= E_COUNT) break;
-            if (code == 0x7001) {  // Enter
+            if (code == EN_ENTER) {
                 if (id == E_URLS) analyzeUrls();
                 else if (id == E_CUSTOM) commitCustom(true);
                 else SetFocus(hwnd_);
-            } else if (code == 0x7002) {  // Esc
+            } else if (code == EN_ESCAPE) {
                 if (id == E_CUSTOM) commitCustom(false);
                 else SetFocus(hwnd_);
-            } else if (code == 0x7004) {  // focus left
+            } else if (code == EN_LEFT) {
                 if (id == E_CUSTOM && customDone_) commitCustom(true);
-            } else if (code == EN_CHANGE && (id == E_SEGA || id == E_SEGB || id == E_RANGE)) {
-                int n = GetWindowTextLengthW(edits_[id]);
-                std::wstring t(n, L'\0');
-                GetWindowTextW(edits_[id], t.data(), n + 1);
-                uint64_t key = id == E_RANGE ? rangeKey_ : sel_[0].key;
-                for (auto& g : groups_) {
-                    if (g.key != key) continue;
-                    if (id == E_RANGE) {
-                        applyRanges(g, t);
-                    } else {
-                        int sub = sel_[0].sub;
-                        for (size_t e = 0; e < g.segA.size(); e++)
-                            if ((g.playlist ? g.entries[e].index : 0) == sub) (id == E_SEGA ? g.segA : g.segB)[e] = trim(t);
-                    }
-                }
+            } else if (code == EN_CHANGE && id == E_RANGE) {
+                if (DlGroup* g = group(rangeKey_)) applyRanges(*g, editText(E_RANGE));
+                relayout();
+            } else if (code == EN_CHANGE && (id == E_SEGA || id == E_SEGB)) {
+                DlGroup* g = group(sel_[0].key);
+                if (DlItem* it = g ? g->item(sel_[0].sub) : nullptr) (id == E_SEGA ? it->from : it->to) = trim(editText((Edit)id));
                 relayout();
             }
             return 0;
@@ -1290,11 +1273,7 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
         case WM_TIMER:
             if (w == T_QUEUE) {
                 KillTimer(hwnd_, T_QUEUE);
-                timerOn_ = false;
-                queuePosted_ = false;
-                refreshTasks();
-                relayout();
-                applyUpdateIfIdle();
+                refreshQueue();
             } else if (w == T_FLASH) {
                 KillTimer(hwnd_, T_FLASH);
                 flash_.clear();
@@ -1308,21 +1287,10 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
             }
             return 0;
         case WM_APP_QUEUE: {
-            // At most ~8 refreshes a second however chatty the processes are.
-            static ULONGLONG last = 0;
-            ULONGLONG now = GetTickCount64();
-            if (now - last < 120) {
-                if (!timerOn_) {
-                    SetTimer(hwnd_, T_QUEUE, (UINT)(120 - (now - last)), nullptr);
-                    timerOn_ = true;
-                }
-                return 0;
-            }
-            last = now;
-            queuePosted_ = false;
-            refreshTasks();
-            relayout();
-            applyUpdateIfIdle();
+            // At most ~8 refreshes a second however chatty the processes are (no other message comes until the refresh).
+            ULONGLONG since = GetTickCount64() - lastRefresh_;
+            if (since < 120) SetTimer(hwnd_, T_QUEUE, (UINT)(120 - since), nullptr);
+            else refreshQueue();
             return 0;
         }
         case WM_APP_DEPS:
@@ -1334,7 +1302,7 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
         case WM_APP_RESULT: applyResults(); return 0;
         case WM_APP_THUMB: relayout(); return 0;
         case WM_APP_UPDATE: relayout(); applyUpdateIfIdle(); return 0;
-        case WM_APP_CAPS: convertPlans_.clear(); detectEncodersIfNeeded(); relayout(); return 0;
+        case WM_APP_CAPS: plans_[1].clear(); detectEncodersIfNeeded(); relayout(); return 0;
         case WM_APP_EDITMENU: editMenu((HWND)w, l); return 0;
         case WM_APP_PASTE: return pasteLinks() ? 1 : 0;
         case WM_COPYDATA: {
@@ -1358,7 +1326,7 @@ void MainWindow::openArgs(const std::vector<std::wstring>& args) {
     std::wstring urls;
     for (auto& a : args) {
         if (a.empty() || a[0] == L'-') continue;
-        if (fileExists(a)) files.push_back(a);
+        if (fileExists(a) || dirExists(a)) files.push_back(a);
         else urls += a + L"\r\n";
     }
     if (!files.empty()) addFiles(files, 1);
@@ -1375,6 +1343,7 @@ void MainWindow::setOverlay(Overlay o) {
         overlay_ = o;
         if (o == Overlay::History) {
             history_ = loadHistory(500);
+            historyFile_.assign(history_.size(), 0);
             historyScroll_ = 0;
         }
         if (o == Overlay::Log) logScroll_ = 0;
@@ -1391,16 +1360,25 @@ void MainWindow::flash(const std::wstring& msg, UINT ms) {
 void MainWindow::select(int tab, const RowId& id) {
     sel_[tab] = id;
     selTask_ = id.task;
-    if (tab != 0 || !id.key) return;
+    if (tab != 0) return;
     // The segment boxes edit the selected link (or playlist entry).
-    for (auto& g : groups_) {
-        if (g.key != id.key) continue;
-        for (size_t e = 0; e < g.segA.size(); e++)
-            if ((g.playlist ? g.entries[e].index : 0) == id.sub) {
-                SetWindowTextW(edits_[E_SEGA], g.segA[e].c_str());
-                SetWindowTextW(edits_[E_SEGB], g.segB[e].c_str());
-            }
+    DlGroup* g = group(id.key);
+    if (DlItem* it = g ? g->item(id.sub) : nullptr) {
+        SetWindowTextW(edits_[E_SEGA], it->from.c_str());
+        SetWindowTextW(edits_[E_SEGB], it->to.c_str());
     }
+}
+
+DlGroup* MainWindow::group(uint64_t key) {
+    for (auto& g : groups_)
+        if (g.key == key) return &g;
+    return nullptr;
+}
+
+FileRow* MainWindow::file(int tab, uint64_t key) {
+    for (auto& f : files(tab))
+        if (f.key == key) return &f;
+    return nullptr;
 }
 
 int64_t MainWindow::newOrder() {
@@ -1412,10 +1390,18 @@ int64_t MainWindow::newOrder() {
     return lastOrder_;
 }
 
-void MainWindow::removeGroup(int gi) {
-    if (gi < 0 || gi >= (int)groups_.size()) return;
-    *groups_[gi].cancel = true;  // a playlist still being read stops
-    groups_.erase(groups_.begin() + gi);
+void MainWindow::removeGroup(uint64_t key) {
+    auto it = std::find_if(groups_.begin(), groups_.end(), [&](const DlGroup& g) { return g.key == key; });
+    if (it == groups_.end()) return;
+    *it->cancel = true;  // a playlist still being read stops
+    groups_.erase(it);
+    picks_.erase(key);
+}
+
+void MainWindow::removeFile(int tab, uint64_t key) {
+    auto& list = files(tab);
+    list.erase(std::remove_if(list.begin(), list.end(), [&](const FileRow& f) { return f.key == key; }), list.end());
+    plans_[tab].erase(key);
 }
 
 void MainWindow::removeRow(const ListRow& r) {
@@ -1425,23 +1411,14 @@ void MainWindow::removeRow(const ListRow& r) {
         else queue_.remove(t.id);
         return;
     }
-    if (tab_ == 0) {
-        if (r.idx < 0 || r.idx >= (int)groups_.size()) return;
-        DlGroup& g = groups_[r.idx];
-        if (r.type == ListRow::Pending && g.playlist && r.entry >= 0 && r.entry < (int)g.entries.size() && g.entries.size() > 1) {
-            g.entries.erase(g.entries.begin() + r.entry);
-            g.checked.erase(g.checked.begin() + r.entry);
-            g.segA.erase(g.segA.begin() + r.entry);
-            g.segB.erase(g.segB.begin() + r.entry);
-            syncRange(g.key);
+    if (tab_ != 0) {
+        removeFile(tab_, r.id.key);
+    } else if (DlGroup* g = group(r.id.key)) {
+        if (r.type == ListRow::Pending && g->playlist && r.entry >= 0 && r.entry < (int)g->items.size() && g->items.size() > 1) {
+            g->items.erase(g->items.begin() + r.entry);
+            syncRange(g->key);
         } else {
-            removeGroup(r.idx);
-        }
-    } else {
-        auto& list = tab_ == 2 ? remux_ : conv_;
-        if (r.idx >= 0 && r.idx < (int)list.size()) {
-            convertPlans_.erase(list[r.idx].key);
-            list.erase(list.begin() + r.idx);
+            removeGroup(g->key);
         }
     }
     if (sel_[tab_] == r.id) sel_[tab_] = RowId{};
@@ -1459,16 +1436,6 @@ void MainWindow::openPath(const std::wstring& path) {
 }
 
 void MainWindow::spawn(std::function<void()> fn) {
-    reapWorkers();
-    auto done = std::make_shared<std::atomic<bool>>(false);
-    std::thread t([fn = std::move(fn), done] {
-        fn();
-        *done = true;
-    });
-    workers_.push_back({std::move(t), done});
-}
-
-void MainWindow::reapWorkers() {
     for (auto it = workers_.begin(); it != workers_.end();) {
         if (*it->done) {
             it->t.join();
@@ -1477,6 +1444,34 @@ void MainWindow::reapWorkers() {
             ++it;
         }
     }
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    std::thread t([fn = std::move(fn), done] {
+        fn();
+        *done = true;
+    });
+    workers_.push_back({std::move(t), done});
+}
+
+void MainWindow::enqueue(Lane& lane, std::function<void()> read) {
+    lane.waiting.push_back(std::move(read));
+    pump(lane);
+}
+
+void MainWindow::pump(Lane& lane) {
+    while (lane.active < Lane::kSlots && !lane.waiting.empty() && !stop_) {
+        auto read = std::move(lane.waiting.front());
+        lane.waiting.pop_front();
+        lane.active++;
+        spawn(std::move(read));
+    }
+}
+
+void MainWindow::post(WorkResult&& r) {
+    {
+        std::lock_guard<std::mutex> lk(resMu_);
+        results_.push_back(std::move(r));
+    }
+    PostMessageW(hwnd_, WM_APP_RESULT, 0, 0);
 }
 
 void MainWindow::editMenu(HWND e, LPARAM at) {
@@ -1584,70 +1579,65 @@ std::vector<std::wstring> MainWindow::openFiles(const wchar_t* typeName, const w
 }
 
 void MainWindow::addFiles(const std::vector<std::wstring>& in, int tab) {
-    std::vector<std::wstring> files;
+    std::vector<std::wstring> found;
     for (auto& f : in) {
         if (dirExists(f)) {
             WIN32_FIND_DATAW fd;
             HANDLE h = FindFirstFileW(joinPath(f, L"*").c_str(), &fd);
             if (h != INVALID_HANDLE_VALUE) {
                 do
-                    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && mediaExtension(fd.cFileName)) files.push_back(joinPath(f, fd.cFileName));
+                    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && mediaExtension(fd.cFileName)) found.push_back(joinPath(f, fd.cFileName));
                 while (FindNextFileW(h, &fd));
                 FindClose(h);
             }
         } else if (fileExists(f)) {
-            files.push_back(f);
+            found.push_back(f);
         }
     }
-    if (files.empty()) {
+    if (found.empty()) {
         flash(L"No media files there", 3000);
         return;
     }
     tab_ = tab;
     overlay_ = Overlay::None;
-    auto& list = tab == 2 ? remux_ : conv_;
-    for (auto& f : files) {
-        bool dup = false;
-        for (auto& r : list) dup = dup || lower(r.path) == lower(f);
-        if (dup) continue;
-        FileRow row;
-        row.key = nextKey_++;
-        row.order = newOrder();
-        row.path = f;
-        list.push_back(row);
-        uint64_t key = row.key;
-        spawn([this, key, f] {
-            WorkResult r;
-            r.type = 2;
-            r.key = key;
-            if (!deps_.waitReady(Dep::FFmpeg, stop_)) {
-                if (stop_) return;
-                r.error = L"FFmpeg is not installed: " + deps_.view(Dep::FFmpeg).error;
-                std::lock_guard<std::mutex> lk(resMu_);
-                results_.push_back(std::move(r));
-                PostMessageW(hwnd_, WM_APP_RESULT, 0, 0);
-                return;
-            }
-            gProbeSlots.acquire();
-            deps_.acquire(Dep::FFmpeg);  // an update never swaps FFprobe under a running probe
-            if (!probeFile(deps_.ffprobe(), f, r.media, &stop_)) r.error = r.media.error;
-            deps_.release(Dep::FFmpeg);
-            gProbeSlots.release();
-            {
-                std::lock_guard<std::mutex> lk(resMu_);
-                results_.push_back(std::move(r));
-            }
-            PostMessageW(hwnd_, WM_APP_RESULT, 0, 0);
-        });
-    }
+    std::set<std::wstring> listed;
+    for (auto& f : files(tab)) listed.insert(lower(f.path));
+    for (auto& f : found)
+        if (listed.insert(lower(f)).second) addFile(tab, f);
     listScroll_[tab] = 0;  // newest first: show what was just added
     relayout(true);
 }
 
+FileRow& MainWindow::addFile(int tab, const std::wstring& path) {
+    FileRow row;
+    row.key = nextKey_++;
+    row.order = newOrder();
+    row.path = path;
+    enqueue(fileLane_, [this, key = row.key, path] { readFileInfo(key, path); });
+    files(tab).push_back(std::move(row));
+    return files(tab).back();
+}
+
+void MainWindow::readFileInfo(uint64_t key, const std::wstring& path) {
+    WorkResult r;
+    r.type = WorkResult::File;
+    r.key = key;
+    r.slot = &fileLane_;
+    if (!fileExists(path)) {
+        r.error = L"Source file not found";
+    } else if (!deps_.waitReady(Dep::FFmpeg, stop_)) {
+        if (stop_) return;
+        r.error = L"FFmpeg is not installed: " + deps_.view(Dep::FFmpeg).error;
+    } else {
+        deps_.acquire(Dep::FFmpeg);  // an update never swaps FFprobe under a running probe
+        if (!probeFile(deps_.ffprobe(), path, r.media, &stop_)) r.error = r.media.error;
+        deps_.release(Dep::FFmpeg);
+    }
+    post(std::move(r));
+}
+
 void MainWindow::analyzeUrls() {
-    int n = GetWindowTextLengthW(edits_[E_URLS]);
-    std::wstring t(n, L'\0');
-    GetWindowTextW(edits_[E_URLS], t.data(), n + 1);
+    std::wstring t = editText(E_URLS);
     if (extractUrls(t).empty()) return;
     SetWindowTextW(edits_[E_URLS], L"");
     analyzeText(t);
@@ -1680,101 +1670,79 @@ bool MainWindow::pasteLinks(bool youtubeOnly) {
 void MainWindow::analyzeText(const std::wstring& text) {
     auto urls = extractUrls(text);
     if (urls.empty()) return;
-    Settings s = settingsCopy();
-    for (auto& u : urls) {
-        bool dup = false;
-        for (auto& g : groups_) dup = dup || g.url == u;
-        if (dup) continue;
-        DlGroup g;
-        g.key = nextKey_++;
-        g.order = newOrder();
-        g.url = u;
-        g.title = u;
-        groups_.push_back(g);
-        uint64_t key = g.key;
-        auto cancel = g.cancel;
-        spawn([this, key, u, s, cancel] {
-            auto stopped = [this, cancel] { return stop_ || *cancel; };
-            for (Dep d : {Dep::YtDlp, Dep::Deno}) {
-                if (deps_.waitReady(d, stop_)) continue;
-                if (stop_) return;
-                WorkResult f;
-                f.type = 1;
-                f.key = key;
-                f.error = std::wstring(depName(d)) + L" is not installed: " + deps_.view(d).error;
-                f.hint = L"retry it in Settings, then add the link again";
-                std::lock_guard<std::mutex> lk(resMu_);
-                results_.push_back(std::move(f));
-                PostMessageW(hwnd_, WM_APP_RESULT, 0, 0);
-                return;
-            }
-            gAnalyzeSlots.acquire();
-            bool slot = true;
-            auto freeSlot = [&] {
-                if (slot) gAnalyzeSlots.release();
-                slot = false;
-            };
-            auto post = [this](WorkResult&& r) {
-                {
-                    std::lock_guard<std::mutex> lk(resMu_);
-                    results_.push_back(std::move(r));
-                }
-                PostMessageW(hwnd_, WM_APP_RESULT, 0, 0);
-            };
-            WorkResult r;
-            r.type = 1;
-            r.key = key;
-            if (stopped()) {
-                freeSlot();
-                return;
-            }
-            DlOptions auth;
-            auth.cookiesBrowser = s.cookiesBrowser;
-            auth.cookiesFile = s.cookiesFile;
-            ProcOpts po;
-            po.env = {{L"PYTHONIOENCODING", L"utf-8"}, {L"PYTHONUTF8", L"1"}};
-            deps_.acquire(Dep::YtDlp);
-            deps_.acquire(Dep::Deno);
-            // Entries go to the list batch by batch as yt-dlp pages through the playlist. Once the first
-            // arrive, the slot is free for other links: a long playlist never holds up the rest.
-            AnalyzeResult a = analyzeLink(deps_.ytdlp(), buildInfoArgs(u, true, deps_.deno(), &auth), po, stopped,
-                                          [&](const std::string& title, std::vector<YtEntry>&& batch) {
-                                              freeSlot();
-                                              WorkResult b;
-                                              b.type = 3;
-                                              b.key = key;
-                                              b.yt.playlist = true;
-                                              b.yt.playlistTitle = title;
-                                              b.yt.entries = std::move(batch);
-                                              post(std::move(b));
-                                          });
-            deps_.release(Dep::Deno);
-            deps_.release(Dep::YtDlp);
-            freeSlot();
-            if (stop_) return;
-            if (a.canceled) {
-                r.yt.ok = r.yt.playlist = true;
-                r.note = L"Reading stopped at " + std::to_wstring(a.entries) + L" entries.";
-            } else if (!a.started || !a.error.empty()) {
-                r.error = a.error;
-                r.hint = a.hint;
-            } else if (a.video) {
-                r.yt.ok = true;
-                r.yt.info = std::move(a.info);
-                r.infoFile = joinPath(tmpDir(), L"info-" + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(key) + L".json");
-                writeFileAtomic(r.infoFile, a.infoJson);
-            } else {
-                r.yt.ok = r.yt.playlist = true;
-                r.yt.playlistTitle = a.playlistTitle;
-                r.note = a.note;
-            }
-            post(std::move(r));
-        });
-    }
+    std::set<std::wstring> listed;
+    for (auto& g : groups_) listed.insert(g.url);
+    for (auto& u : urls)
+        if (listed.insert(u).second) addLink(u);
     tab_ = 0;
     overlay_ = Overlay::None;
     listScroll_[0] = 0;
     relayout(true);
+}
+
+DlGroup& MainWindow::addLink(const std::wstring& url) {
+    DlGroup g;
+    g.key = nextKey_++;
+    g.order = newOrder();
+    g.url = g.title = url;
+    enqueue(linkLane_, [this, key = g.key, url, cancel = g.cancel] { readLink(key, url, cancel); });
+    groups_.push_back(std::move(g));
+    return groups_.back();
+}
+
+void MainWindow::readLink(uint64_t key, const std::wstring& url, const std::shared_ptr<std::atomic<bool>>& cancel) {
+    auto stopped = [&] { return stop_ || *cancel; };
+    WorkResult r;
+    r.type = WorkResult::Link;
+    r.key = key;
+    r.slot = &linkLane_;
+    for (Dep d : {Dep::YtDlp, Dep::Deno}) {
+        if (stopped()) return post(std::move(r));  // removed while it waited
+        if (deps_.waitReady(d, stop_)) continue;
+        if (stop_) return;
+        r.error = std::wstring(depName(d)) + L" is not installed: " + deps_.view(d).error;
+        r.hint = L"retry it in Settings, then add the link again";
+        return post(std::move(r));
+    }
+    Settings s = settingsCopy();
+    DlOptions auth;
+    auth.cookiesBrowser = s.cookiesBrowser;
+    auth.cookiesFile = s.cookiesFile;
+    ProcOpts po;
+    po.env = {{L"PYTHONIOENCODING", L"utf-8"}, {L"PYTHONUTF8", L"1"}};
+    deps_.acquire(Dep::YtDlp);
+    deps_.acquire(Dep::Deno);
+    // Entries go to the list batch by batch as yt-dlp pages through the playlist. The first batch gives the
+    // slot back: a long playlist never holds up the other links.
+    AnalyzeResult a = analyzeLink(deps_.ytdlp(), buildInfoArgs(url, true, deps_.deno(), &auth), po, stopped,
+                                  [&](const std::string& title, std::vector<YtEntry>&& batch) {
+                                      WorkResult b;
+                                      b.type = WorkResult::Entries;
+                                      b.key = key;
+                                      b.slot = std::exchange(r.slot, nullptr);
+                                      b.title = widen(title);
+                                      b.entries = std::move(batch);
+                                      post(std::move(b));
+                                  });
+    deps_.release(Dep::Deno);
+    deps_.release(Dep::YtDlp);
+    if (stop_) return;
+    if (a.canceled) {
+        r.playlist = true;
+        r.note = L"Reading stopped at " + std::to_wstring(a.entries) + L" entries.";
+    } else if (!a.started || !a.error.empty()) {
+        r.error = a.error;
+        r.hint = a.hint;
+    } else if (a.video) {
+        r.info = std::move(a.info);
+        r.infoFile = joinPath(tmpDir(), L"info-" + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(key) + L".json");
+        if (!writeFileAtomic(r.infoFile, a.infoJson)) r.infoFile.clear();  // the download reads the link again
+    } else {
+        r.playlist = true;
+        r.title = widen(a.playlistTitle);
+        r.note = a.note;
+    }
+    post(std::move(r));
 }
 
 void MainWindow::applyResults() {
@@ -1785,61 +1753,46 @@ void MainWindow::applyResults() {
     }
     if (rs.empty()) return;  // an earlier message already took these
     for (auto& r : rs) {
-        if (r.type == 3) {  // more entries of a playlist being read
-            for (auto& g : groups_) {
-                if (g.key != r.key) continue;
-                if (!g.playlist) {
-                    g.playlist = g.loading = true;
-                    g.busy = false;
-                    g.title = r.yt.playlistTitle.empty() ? g.url : widen(r.yt.playlistTitle);
-                }
-                // New entries follow the checks: checked while every entry so far is.
-                char on = std::all_of(g.checked.begin(), g.checked.end(), [](char c) { return c != 0; }) ? 1 : 0;
-                for (auto& e : r.yt.entries) g.entries.push_back(std::move(e));
-                g.checked.resize(g.entries.size(), on);
-                g.segA.resize(g.entries.size());
-                g.segB.resize(g.entries.size());
-                if (GetFocus() != edits_[E_RANGE]) syncRange(g.key);  // never under the caret of a range being typed
-                break;
-            }
-        } else if (r.type == 1) {
-            for (size_t gi = 0; gi < groups_.size(); gi++) {
-                DlGroup& g = groups_[gi];
-                if (g.key != r.key) continue;
-                g.busy = false;
-                bool wasLoading = g.loading;
-                g.loading = false;
-                if (wasLoading) {  // its entries are in already; whatever went wrong later is a note
-                    g.note = !r.error.empty() ? r.error : r.note;
-                    if (g.entries.empty()) removeGroup((int)gi);
+        if (r.slot) {
+            r.slot->active--;
+            pump(*r.slot);
+        }
+        if (r.type == WorkResult::File) {
+            for (int tab : {1, 2})
+                if (FileRow* f = file(tab, r.key)) {
+                    f->busy = false;
+                    f->error = r.error;
+                    f->info = std::move(r.media);
                     break;
                 }
-                g.error = r.error;
-                g.hint = r.hint;
-                if (!r.error.empty()) break;
-                g.playlist = r.yt.playlist;
-                if (g.playlist) {
-                    g.title = widen(r.yt.playlistTitle);
-                    g.note = r.note;
-                    if (g.entries.empty()) g.error = L"The playlist has no available entries.";
-                } else {
-                    g.info = r.yt.info;
-                    g.title = widen(g.info.title);
-                    g.infoFile = r.infoFile;
-                    g.checked.assign(1, 1);
-                    g.segA.resize(1);
-                    g.segB.resize(1);
-                }
-                break;
+            continue;
+        }
+        DlGroup* g = group(r.key);
+        if (!g) continue;
+        if (r.type == WorkResult::Entries) {
+            if (!g->playlist) {
+                g->playlist = g->loading = true;
+                g->busy = false;
+                g->title = r.title.empty() ? g->url : r.title;
+                g->items.clear();
             }
-        } else if (r.type == 2) {
-            for (auto* list : {&conv_, &remux_})
-                for (auto& f : *list) {
-                    if (f.key != r.key) continue;
-                    f.busy = false;
-                    f.error = r.error;
-                    f.info = r.media;
-                }
+            // New entries follow the checks: checked while every entry so far is.
+            bool on = g->checkedCount() == (int)g->items.size();
+            for (auto& e : r.entries) g->items.push_back({std::move(e), on, L"", L""});
+            if (GetFocus() != edits_[E_RANGE]) syncRange(g->key);  // never under the caret of a range being typed
+        } else if (g->loading) {  // the end of a playlist whose entries are in: whatever went wrong later is a note
+            g->loading = false;
+            g->note = !r.error.empty() ? r.error : r.note;
+            if (g->items.empty()) removeGroup(g->key);
+        } else {
+            g->busy = false;
+            g->error = !r.error.empty() ? r.error : r.playlist ? L"The playlist has no available entries." : L"";
+            g->hint = r.hint;
+            if (!g->error.empty()) continue;
+            g->info = std::move(r.info);
+            g->title = widen(g->info.title);
+            g->infoFile = r.infoFile;
+            g->items.resize(1);
         }
     }
     relayout(true);
@@ -1847,62 +1800,50 @@ void MainWindow::applyResults() {
 
 // ---------- starting ----------
 
-int MainWindow::queueGroup(DlGroup& g, int onlyEntry, const Settings& s, uint64_t* firstTask) {
-    int n = 0;
-    auto note = [&](uint64_t id) {
-        if (firstTask && !*firstTask) *firstTask = id;
-        n++;
-    };
-    if (!g.playlist) {
-        json::Value spec = makeDownloadSpec(s, g.url, g.infoFile, g.segA.empty() ? L"" : g.segA[0], g.segB.empty() ? L"" : g.segB[0]);
-        spec.set("followDownloadSettings", true);
-        spec.set("order", (long long)g.order);
-        spec.set("thumb", g.info.thumb);
-        note(queue_.add(TaskKind::Download, g.title, spec));
-        g.entries.clear();
-        return n;
-    }
-    if (onlyEntry < 0) {
-        int count = 0;
-        std::wstring sample;
-        for (size_t i = 0; i < g.entries.size(); ++i) if (g.checked[i]) {
-            if (++count <= 3) sample += L"\n" + widen(g.entries[i].title).substr(0, 90);
-        }
-        if (!count) return 0;
-        auto what = count == (int)g.entries.size() ? (g.loading ? L"Every entry read so far: " : L"Entire playlist: ") : L"Playlist selection: ";
-        std::wstring more = g.loading ? L"\nThe playlist is still being read; later entries stay in the list." : L"";
-        if (!runConfirm(hwnd_, L"Download playlist?", what + std::to_wstring(count) + L" videos\n" + g.title.substr(0, 90) + L"\n" + sample + more,
-                        L"download", L"cancel", theme_, fonts_, dpi_)) return 0;
-    }
-    for (size_t i = 0; i < g.entries.size();) {
-        bool go = onlyEntry >= 0 ? (int)i == onlyEntry : g.checked[i] != 0;
-        if (!go) {
-            i++;
-            continue;
-        }
-        auto& e = g.entries[i];
-        json::Value spec = makeDownloadSpec(s, widen(e.url), L"", g.segA[i], g.segB[i]);
-        spec.set("followDownloadSettings", true);
-        spec.set("order", (long long)g.order);
-        spec.set("orderSub", e.index);
-        spec.set("thumb", e.thumb);
-        note(queue_.add(TaskKind::Download, widen(e.title), spec));
-        g.entries.erase(g.entries.begin() + i);
-        g.checked.erase(g.checked.begin() + i);
-        g.segA.erase(g.segA.begin() + i);
-        g.segB.erase(g.segB.begin() + i);
-    }
-    return n;
+bool MainWindow::confirmPlaylist(const DlGroup& g) {
+    int count = g.checkedCount(), shown = 0;
+    if (!count) return false;
+    std::wstring sample;
+    for (auto& it : g.items)
+        if (it.checked && shown++ < 3) sample += L"\n" + widen(it.e.title).substr(0, 90);
+    auto what = count < (int)g.items.size() ? L"Playlist selection: " : g.loading ? L"Every entry read so far: " : L"Entire playlist: ";
+    std::wstring more = g.loading ? L"\nThe playlist is still being read; later entries stay in the list." : L"";
+    return runConfirm(hwnd_, L"Download playlist?", what + std::to_wstring(count) + L" videos\n" + g.title.substr(0, 90) + L"\n" + sample + more,
+                      L"download", L"cancel", theme_, fonts_, dpi_);
 }
 
-const Plan& MainWindow::convertPlan(const FileRow& f) {
-    auto [it, inserted] = convertPlans_.try_emplace(f.key);
+void MainWindow::takeItems(uint64_t key, size_t count, int only, const Settings& s, std::vector<NewTask>& out) {
+    DlGroup* g = group(key);
+    if (!g || !g->ready()) return;
+    std::vector<DlItem> rest;
+    for (size_t i = 0; i < g->items.size(); i++) {
+        DlItem& it = g->items[i];
+        if (only >= 0 ? it.e.index != only : i >= count || !it.checked) {
+            rest.push_back(std::move(it));
+            continue;
+        }
+        json::Value spec = makeDownloadSpec(s, g->playlist ? widen(it.e.url) : g->url, g->infoFile, it.from, it.to);
+        spec.set("followDownloadSettings", true);
+        spec.set("order", (long long)g->order);
+        if (g->playlist) spec.set("orderSub", it.e.index);
+        spec.set("thumb", g->playlist ? it.e.thumb : g->info.thumb);
+        out.push_back({TaskKind::Download, g->playlist ? widen(it.e.title) : g->title, std::move(spec)});
+    }
+    g->items = std::move(rest);
+    if (g->items.empty() && !g->loading) removeGroup(key);
+    else syncRange(key);  // a playlist keeps its unchecked entries
+}
+
+const Plan& MainWindow::plan(int tab, const FileRow& f) {
+    auto [it, inserted] = plans_[tab].try_emplace(f.key);
     if (inserted) {
-        ConvertSpec spec = view_.convert;
-        spec.accel = view_.encoder;
-        if (f.cuts.active() && f.cuts.lossless) {
+        if (tab == 2) {
+            it->second = planRemux(f.info, view_.remuxSpec(f.remux));
+        } else if (f.cuts.active() && f.cuts.lossless) {
             it->second = planLosslessCut(f.info, f.cuts);  // every stream copied: the Convert options do not apply
         } else {
+            ConvertSpec spec = view_.convert;
+            spec.accel = view_.encoder;
             std::lock_guard<std::mutex> lk(capsMu_);
             it->second = planConvert(f.info, spec, caps_, f.cuts.active() ? &f.cuts : nullptr);
         }
@@ -1911,46 +1852,38 @@ const Plan& MainWindow::convertPlan(const FileRow& f) {
 }
 
 void MainWindow::previewFile(const RowId& id) {
-    if (tab_ != 1) return;
-    auto it = std::find_if(conv_.begin(), conv_.end(), [&](const FileRow& f) { return f.key == id.key; });
-    if (it == conv_.end() || !deps_.ready(Dep::FFmpeg)) return;
-    const Plan& p = convertPlan(*it);
-    const VideoPreview v = p.preview;
+    if (tab_ != 1 || !deps_.ready(Dep::FFmpeg)) return;
+    FileRow* f = file(1, id.key);
+    if (!f) return;
+    const VideoPreview v = plan(1, *f).preview;
     if (v.sourceIndex < 0) return;
-    const auto path = it->path;
-    const StreamInfo* source = it->info.video();
-    const double duration = source && source->duration > 0 ? source->duration : it->info.duration;
+    const auto path = f->path;
+    const StreamInfo* source = f->info.video();
+    const double duration = source && source->duration > 0 ? source->duration : f->info.duration;
     const std::wstring title = fileName(path) + L" · first video track\nFraming and filters shown; compression and HDR display may differ.";
     auto render = [this, v, path, duration](const std::atomic<bool>& cancel) -> std::pair<HBITMAP, std::wstring> {
         static std::mt19937 rng(std::random_device{}());
         const double at = duration > 0 ? duration * std::uniform_real_distribution<double>(0.15, 0.75)(rng) : 0;
         std::wstring filters = v.filters;
         if (!filters.empty()) filters += L",";
-        std::wstring wh = std::to_wstring(v.width) + L":" + std::to_wstring(v.height);
-        filters += L"scale=" + wh + L":flags=lanczos,setsar=1";
-        std::vector<std::wstring> args{L"-hide_banner", L"-nostdin", L"-v", L"error", L"-ss", fmtFixed(at, 3), L"-i", path,
-                                       L"-map", L"0:" + std::to_wstring(v.sourceIndex), L"-vf", filters,
-                                       L"-frames:v", L"1", L"-c:v", L"rawvideo", L"-threads:v", L"1", L"-pix_fmt", L"bgra", L"-f", L"rawvideo", L"pipe:1"};
-        deps_.acquire(Dep::FFmpeg);
+        filters += L"scale=" + std::to_wstring(v.width) + L":" + std::to_wstring(v.height) + L":flags=lanczos,setsar=1";
         ProcOpts opts;
         opts.lowPriority = true;
-        Capture c = runCapture(deps_.ffmpeg(), args, opts, 25000, &cancel);
-        if (!cancel && c.code == 0 && c.out.empty() && at > 0) {
-            args[5] = L"0";  // a short video track may end before the container duration
-            c = runCapture(deps_.ffmpeg(), args, opts, 25000, &cancel);
-        }
+        auto grab = [&](double t) {
+            return runCapture(deps_.ffmpeg(), {L"-hide_banner", L"-nostdin", L"-v", L"error", L"-ss", fmtFixed(t, 3), L"-i", path,
+                                               L"-map", L"0:" + std::to_wstring(v.sourceIndex), L"-vf", filters,
+                                               L"-frames:v", L"1", L"-c:v", L"rawvideo", L"-threads:v", L"1", L"-pix_fmt", L"bgra", L"-f", L"rawvideo", L"pipe:1"},
+                              opts, 25000, &cancel);
+        };
+        deps_.acquire(Dep::FFmpeg);
+        Capture c = grab(at);
+        if (!cancel && c.code == 0 && c.out.empty() && at > 0) c = grab(0);  // a short video track may end before the container duration
         deps_.release(Dep::FFmpeg);
         if (cancel) return {};
-        size_t bytes = (size_t)v.width * v.height * 4;
-        if (c.code != 0 || c.out.size() != bytes)
+        if (c.code != 0 || c.out.size() != (size_t)v.width * v.height * 4)
             return {nullptr, c.timedOut ? L"Preview timed out." : !c.startError.empty() ? c.startError : !c.err.empty() ? widen(trim(c.err).substr(0, 220)) : L"No frame could be decoded."};
-        BITMAPINFO info{};
-        info.bmiHeader = {sizeof(BITMAPINFOHEADER), v.width, -v.height, 1, 32, BI_RGB};
-        void* bits = nullptr;
-        HBITMAP bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (!bitmap) return {nullptr, L"Could not allocate the preview image."};
-        std::memcpy(bits, c.out.data(), bytes);
-        return {bitmap, {}};
+        HBITMAP bitmap = bitmapFromBgra(c.out.data(), v.width, v.height);
+        return {bitmap, bitmap ? L"" : L"Could not allocate the preview image."};
     };
     runPreview(hwnd_, title, v.width, v.height, render, theme_, fonts_, dpi_);
 }
@@ -1966,7 +1899,7 @@ void MainWindow::cutFile(const RowId& id) {
     std::vector<CutClip> clips;
     int start = -1;
     for (auto& r : collectRows(1)) {
-        if (r.type != ListRow::Pending || r.idx < 0 || r.idx >= (int)conv_.size()) continue;
+        if (r.type != ListRow::Pending) continue;
         const FileRow& f = conv_[r.idx];
         if (f.busy || !f.info.ok || f.info.duration <= 0) continue;
         if (f.key == id.key) start = (int)clips.size();
@@ -1980,38 +1913,36 @@ void MainWindow::cutFile(const RowId& id) {
     bool any = false;
     for (size_t i = 0; i < clips.size(); i++) {
         if (json::dump(clips[i].cuts.toJson()) == json::dump(before[i].toJson())) continue;
-        for (auto& f : conv_)
-            if (f.key == clips[i].key) {
-                f.cuts = clips[i].cuts;
-                convertPlans_.erase(f.key);
-                any = true;
-            }
+        if (FileRow* f = file(1, clips[i].key)) {
+            f->cuts = clips[i].cuts;
+            plans_[1].erase(f->key);
+            any = true;
+        }
     }
     if (any) savePending();
     relayout();
 }
 
-bool MainWindow::fileReady(int tab, const FileRow& f, const Settings& s) {
-    if (f.busy || !f.info.ok) return false;
-    if (tab == 1) return convertPlan(f).ok;
-    if (tab != 2) return true;
-    return planRemux(f.info, s.remuxSpec(f.remux)).ok;
+bool MainWindow::fileReady(int tab, const FileRow& f) { return !f.busy && f.info.ok && plan(tab, f).ok; }
+
+void MainWindow::clearTrackChoices() {
+    for (auto& f : remux_) f.remux.actions.clear();
+    plans_[2].clear();
 }
 
-uint64_t MainWindow::queueFile(int tab, const FileRow& f, const Settings& s) {
-    if (!fileReady(tab, f, s)) return 0;
+NewTask MainWindow::fileTask(int tab, const FileRow& f, const Settings& s) {
     json::Value spec = json::Value::object();
     spec.set("input", f.path);
     spec.set("order", (long long)f.order);
     if (tab == 2) {
         spec.set("outDir", s.remuxDir);
         spec.set("remux", s.remuxSpec(f.remux).toJson());
-        return queue_.add(TaskKind::Remux, fileName(f.path), spec);
+        return {TaskKind::Remux, fileName(f.path), std::move(spec)};
     }
     spec.set("outDir", s.convertDir);
     spec.set("convert", s.convert.toJson());
     if (f.cuts.active()) spec.set("cuts", f.cuts.toJson());
-    return queue_.add(TaskKind::Convert, fileName(f.path), spec);
+    return {TaskKind::Convert, fileName(f.path), std::move(spec)};
 }
 
 // One item: a link, a playlist entry, a whole playlist (its checked entries) or a file. The started
@@ -2019,22 +1950,21 @@ uint64_t MainWindow::queueFile(int tab, const FileRow& f, const Settings& s) {
 void MainWindow::startRow(const ListRow& r) {
     if (r.type == ListRow::Task) return;
     Settings s = settingsCopy();
-    uint64_t id = 0;
+    std::vector<NewTask> tasks;
+    const uint64_t key = r.id.key;
     if (tab_ == 0) {
-        if (r.idx < 0 || r.idx >= (int)groups_.size()) return;
-        DlGroup& g = groups_[r.idx];
-        if (g.busy || !g.error.empty()) return;
-        queueGroup(g, r.type == ListRow::Head ? -1 : r.entry, s, &id);
-        if (g.entries.empty() && !g.loading) removeGroup(r.idx);
-        else syncRange(g.key);
+        DlGroup* g = group(key);
+        if (!g || !g->ready()) return;
+        size_t count = g->items.size();
+        if (r.type == ListRow::Head && !confirmPlaylist(*g)) return;
+        takeItems(key, count, r.type == ListRow::Head ? -1 : r.sub, s, tasks);
     } else {
-        auto& list = tab_ == 2 ? remux_ : conv_;
-        if (r.idx < 0 || r.idx >= (int)list.size()) return;
-        id = queueFile(tab_, list[r.idx], s);
-        if (!id) return;
-        convertPlans_.erase(list[r.idx].key);
-        list.erase(list.begin() + r.idx);
+        FileRow* f = file(tab_, key);
+        if (!f || !fileReady(tab_, *f)) return;
+        tasks.push_back(fileTask(tab_, *f, s));
+        removeFile(tab_, key);
     }
+    uint64_t id = queue_.add(std::move(tasks));
     if (id && sel_[tab_] == r.id && r.type != ListRow::Head) select(tab_, RowId{id, 0, 0});
     refreshTasks();
     relayout(true);
@@ -2051,35 +1981,31 @@ void MainWindow::rowAction(const ListRow& r) {
 
 void MainWindow::startAll(int tab) {
     Settings s = settingsCopy();
-    int n = 0;
+    std::vector<NewTask> tasks;
     if (tab == 0) {
-        for (size_t i = 0; i < groups_.size();) {
-            DlGroup& g = groups_[i];
-            if (g.busy || !g.error.empty()) {
-                i++;
+        // Every question first (entries may still arrive meanwhile, and stay), then everything starts at once.
+        std::vector<std::pair<uint64_t, size_t>> go;
+        for (size_t i = 0; i < groups_.size(); i++) {
+            const DlGroup& g = groups_[i];
+            std::pair<uint64_t, size_t> all{g.key, g.items.size()};
+            if (g.ready() && (!g.playlist || confirmPlaylist(g))) go.push_back(all);
+        }
+        for (auto& k : go) takeItems(k.first, k.second, -1, s, tasks);
+    } else {
+        std::vector<FileRow> rest;
+        for (auto& f : files(tab)) {
+            if (!fileReady(tab, f)) {
+                rest.push_back(std::move(f));
                 continue;
             }
-            n += queueGroup(g, -1, s, nullptr);
-            if (g.entries.empty() && !g.loading) {
-                removeGroup((int)i);
-            } else {
-                syncRange(g.key);
-                i++;  // a playlist keeps its unchecked entries
-            }
+            tasks.push_back(fileTask(tab, f, s));
+            plans_[tab].erase(f.key);
         }
-    } else {
-        auto& list = tab == 2 ? remux_ : conv_;
-        for (size_t i = 0; i < list.size();) {
-            if (queueFile(tab, list[i], s)) {
-                convertPlans_.erase(list[i].key);
-                list.erase(list.begin() + i);
-                n++;
-            } else {
-                i++;
-            }
-        }
+        files(tab) = std::move(rest);
     }
+    int n = (int)tasks.size();
     if (!n) return;
+    queue_.add(std::move(tasks));
     const wchar_t* what[3][2] = {{L" download", L" downloads"}, {L" conversion", L" conversions"}, {L" remux", L" remuxes"}};
     flash(std::to_wstring(n) + what[tab][n == 1 ? 0 : 1] + L" started");
     refreshTasks();
@@ -2094,11 +2020,12 @@ void MainWindow::clearList(int tab) {
     if (tab == 0) {
         for (auto& g : groups_) *g.cancel = true;
         groups_.clear();
+        picks_.clear();
+    } else {
+        files(tab).clear();
+        plans_[tab].clear();
     }
-    else if (tab == 1) conv_.clear(), convertPlans_.clear();
-    else remux_.clear();
-    for (const auto& t : tasks_)
-        if ((int)t.kind == tab) queue_.remove(t.id);
+    queue_.removeAll((TaskKind)tab);
     sel_[tab] = {};
     listScroll_[tab] = 0;
     refreshTasks();
@@ -2106,13 +2033,7 @@ void MainWindow::clearList(int tab) {
 }
 
 void MainWindow::retryFailed(int tab) {
-    int n = 0;
-    for (auto& t : tasks_)
-        if ((int)t.kind == tab && t.state == TaskState::Failed) {
-            queue_.retry(t.id);
-            n++;
-        }
-    if (n) flash(std::to_wstring(n) + (n == 1 ? L" task" : L" tasks") + L" retried");
+    if (int n = queue_.retryFailed((TaskKind)tab)) flash(std::to_wstring(n) + (n == 1 ? L" task" : L" tasks") + L" retried");
 }
 
 void MainWindow::customValue(const std::wstring& initial, const RECT& at, std::function<void(const std::wstring&)> done) {
@@ -2130,12 +2051,17 @@ void MainWindow::commitCustom(bool ok) {
     auto fn = std::move(customDone_);
     customDone_ = nullptr;
     if (!fn) return;
-    int n = GetWindowTextLengthW(edits_[E_CUSTOM]);
-    std::wstring t(n, L'\0');
-    GetWindowTextW(edits_[E_CUSTOM], t.data(), n + 1);
+    std::wstring t = editText(E_CUSTOM);
     if (GetFocus() == edits_[E_CUSTOM]) SetFocus(hwnd_);
     if (ok) fn(trim(t));
     relayout(true);
+}
+
+std::wstring MainWindow::editText(Edit e) const {
+    int n = GetWindowTextLengthW(edits_[e]);
+    std::wstring t(n, L'\0');
+    GetWindowTextW(edits_[e], t.data(), n + 1);
+    return t;
 }
 
 void MainWindow::repairTools(bool rebuild) {
@@ -2161,11 +2087,8 @@ void MainWindow::repairTools(bool rebuild) {
 
 void MainWindow::detectEncodersIfNeeded() {
     if (capsRunning_ || !deps_.ready(Dep::FFmpeg)) return;
-    std::string hash = deps_.ffmpegHash() + "|" + kCapsVersion;
-    if (settingsCopy().encoderCapsFor == hash) {
-        std::lock_guard<std::mutex> lk(capsMu_);
-        if (caps_.probed) return;
-    }
+    // One look per FFmpeg build, found or not ("check again" and a start without a result forget it).
+    if (settingsCopy().encoderCapsFor == deps_.ffmpegHash() + "|" + kCapsVersion) return;
     capsRunning_ = true;
     spawn([this] {
         deps_.acquire(Dep::FFmpeg);
