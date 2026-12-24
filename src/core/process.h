@@ -67,4 +67,7 @@ struct Capture {
 Capture runCapture(const std::wstring& exe, const std::vector<std::wstring>& args, const ProcOpts& opts = {},
                    unsigned timeoutMs = 120000, const std::atomic<bool>* cancel = nullptr);
 
+// Extracts an archive with Windows' own tar.exe.
+Capture unzip(const std::wstring& file, const std::wstring& dir, unsigned timeoutMs, const std::atomic<bool>* cancel);
+
 }  // namespace ea

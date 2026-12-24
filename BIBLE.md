@@ -16,6 +16,7 @@ Native Windows downloader, converter and remuxer around yt-dlp, FFmpeg and FFpro
 - Tests never share the app's data: `setDataDir(build\test-data...)` is the first line of each test `main` (the default folder is the owner's real one); never put a `portable` file in `build\`.
 - Download cuts are made on a small preview (`buildPreviewArgs`, `cut-*` in the temp folder) whose keyframes are not the download's: `runDownload` snaps LOSSLESS cuts on the real file.
 - Explorer's menu (`shellmenu.cpp`, HKCU) is written by the installed app at start: never from tests (own key) or a portable copy.
+- Shared pieces, never a second copy: a stored struct names each field once in its `fields` function (`json::Save`/`json::Load`), so a new setting is one line there; a tool in use is held with `Hold`; bitmaps are `Picture`; the app's own windows go through `openPopup`, `beginModal`/`endModal` and `nextMessage` (`gfx.h`).
 - UI items are found by key (`group`, `file`, `DlGroup::item`), again after anything modal; plans and format choices come from the caches (`plan`, `picked`), erased when the item changes. Links and files are read through a `Lane`, not a thread each.
 - Updates never touch running tasks: tool swaps wait for idle, app updates are checked at every start and applied (restart in place) once nothing runs, waits or is paused. The project-root `EncodeAll.exe` is always the latest build (`build.ps1` renames a running one aside and checks the copied version). Tool swaps are atomic with leases.
 

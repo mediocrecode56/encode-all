@@ -26,8 +26,8 @@ int runMenu(HWND owner, const RECT& anchor, const std::vector<std::wstring>& ite
 bool runConfirm(HWND owner, const std::wstring& title, const std::wstring& message, const std::wstring& confirm, const std::wstring& cancel,
                 const Theme& theme, const Fonts& fonts, int dpi);
 
+using RenderFrame = std::function<std::pair<Picture, std::wstring>(const std::atomic<bool>& stop)>;  // or why there is none
 // The shared app popup, with a frame rendered on a cancellable worker. Keeps the popup open while another frame renders.
-void runPreview(HWND owner, const std::wstring& caption, int w, int h, const std::function<std::pair<HBITMAP, std::wstring>(const std::atomic<bool>&)>& render,
-                const Theme& theme, const Fonts& fonts, int dpi);
+void runPreview(HWND owner, const std::wstring& caption, int w, int h, const RenderFrame& render, const Theme& theme, const Fonts& fonts, int dpi);
 
 }  // namespace ea::ui

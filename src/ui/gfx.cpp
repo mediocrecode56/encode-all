@@ -13,27 +13,9 @@ namespace ea::ui {
 
 void Theme::set(bool d) {
     dark = d;
-    if (d) {
-        bg = RGB(0, 0, 0);
-        faint = RGB(16, 16, 16);
-        off = RGB(26, 26, 26);
-        hover = RGB(38, 38, 38);
-        rule = RGB(48, 48, 48);
-        line = RGB(77, 77, 77);
-        dim = RGB(105, 105, 105);
-        mid = RGB(153, 153, 153);
-        ink = RGB(255, 255, 255);
-    } else {
-        bg = RGB(255, 255, 255);
-        faint = RGB(247, 247, 247);
-        off = RGB(240, 240, 240);
-        hover = RGB(228, 228, 228);
-        rule = RGB(218, 218, 218);
-        line = RGB(179, 179, 179);
-        dim = RGB(150, 150, 150);
-        mid = RGB(102, 102, 102);
-        ink = RGB(0, 0, 0);
-    }
+    const int gray[2][9] = {{255, 247, 240, 228, 218, 179, 150, 102, 0}, {0, 16, 26, 38, 48, 77, 105, 153, 255}};  // light, dark
+    COLORREF* role[] = {&bg, &faint, &off, &hover, &rule, &line, &dim, &mid, &ink};
+    for (int i = 0; i < 9; i++) *role[i] = RGB(gray[d][i], gray[d][i], gray[d][i]);
     if (bgBrush) DeleteObject(bgBrush);
     bgBrush = CreateSolidBrush(bg);
 }
@@ -137,17 +119,17 @@ int Painter::text(const RECT& r, const std::wstring& s, COLORREF c, HFONT font, 
     RECT rr = r;
     DrawTextW(dc_, s.c_str(), (int)s.size(), &rr,
               align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | (align & DT_PATH_ELLIPSIS ? 0u : (UINT)DT_END_ELLIPSIS));
-    SIZE sz{};
-    GetTextExtentPoint32W(dc_, s.c_str(), (int)s.size(), &sz);
     SelectObject(dc_, old);
-    return sz.cx;
+    return measure(s, font);
 }
 
-int Painter::measure(const std::wstring& s, HFONT font) {
-    HGDIOBJ old = SelectObject(dc_, font ? font : f_.normal);
+int Painter::measure(const std::wstring& s, HFONT font) { return textWidth(dc_, font ? font : f_.normal, s); }
+
+int textWidth(HDC dc, HFONT font, const std::wstring& s) {
+    HGDIOBJ old = SelectObject(dc, font);
     SIZE sz{};
-    GetTextExtentPoint32W(dc_, s.c_str(), (int)s.size(), &sz);
-    SelectObject(dc_, old);
+    GetTextExtentPoint32W(dc, s.c_str(), (int)s.size(), &sz);
+    SelectObject(dc, old);
     return sz.cx;
 }
 
@@ -368,11 +350,11 @@ void Painter::icon(int k, const RECT& r, COLORREF c, int size) {
     }
 }
 
-HBITMAP bitmapFromBgra(const void* pixels, int w, int h) {
+Picture bitmapFromBgra(const void* pixels, int w, int h) {
     BITMAPINFO info{};
     info.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
     void* bits = nullptr;
-    HBITMAP b = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    Picture b(CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0));
     if (b) memcpy(bits, pixels, (size_t)w * h * 4);
     return b;
 }
@@ -392,6 +374,69 @@ void Painter::bitmap(HBITMAP b, const RECT& r) {
     }
     SelectObject(mem, old);
     DeleteDC(mem);
+}
+
+RECT workArea(HWND h) {
+    MONITORINFO mi{sizeof mi};
+    GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi);
+    return mi.rcWork;
+}
+
+RECT centredOver(HWND owner, int w, int h) {
+    const RECT work = workArea(owner);
+    RECT o;
+    GetWindowRect(owner, &o);
+    const int x = std::clamp<int>((o.left + o.right - w) / 2, work.left, std::max<int>(work.left, work.right - w));
+    const int y = std::clamp<int>((o.top + o.bottom - h) / 2, work.top, std::max<int>(work.top, work.bottom - h));
+    return {x, y, x + w, y + h};
+}
+
+HWND openPopup(HWND owner, const wchar_t* cls, const std::wstring& title, WNDPROC proc, DWORD exStyle, const RECT& r, void* self) {
+    WNDCLASSEXW wc{sizeof wc};
+    wc.lpfnWndProc = proc;
+    wc.hInstance = (HINSTANCE)GetWindowLongPtrW(owner, GWLP_HINSTANCE);
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.lpszClassName = cls;
+    RegisterClassExW(&wc);  // refused, harmlessly, from the second time on
+    HWND h = CreateWindowExW(exStyle, cls, title.c_str(), WS_POPUP, r.left, r.top, r.right - r.left, r.bottom - r.top, owner, nullptr, wc.hInstance, nullptr);
+    if (h) SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)self);
+    return h;
+}
+
+void beginModal(HWND owner, HWND dialog) {
+    EnableWindow(owner, FALSE);
+    ShowWindow(dialog, SW_SHOW);
+    SetForegroundWindow(dialog);
+    SetFocus(dialog);
+}
+
+void endModal(HWND owner, HWND dialog) {
+    EnableWindow(owner, TRUE);  // before the dialog goes: Windows then activates the owner, not another program
+    DestroyWindow(dialog);
+    SetForegroundWindow(owner);
+}
+
+bool nextMessage(MSG& m) {
+    const BOOL got = GetMessageW(&m, nullptr, 0, 0);
+    if (!got) PostQuitMessage((int)m.wParam);
+    return got > 0;
+}
+
+void paintBuffered(HWND h, const Theme& t, const Fonts& f, const std::function<void(Painter&, HDC, const RECT&)>& draw) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps), m = CreateCompatibleDC(dc);
+    RECT rc;
+    GetClientRect(h, &rc);
+    Picture bmp(CreateCompatibleBitmap(dc, rc.right, rc.bottom));
+    HGDIOBJ old = SelectObject(m, bmp.get());
+    Painter p(m, t, f);
+    p.fill(rc, t.bg);
+    draw(p, m, rc);
+    p.frame(rc, t.line);
+    BitBlt(dc, 0, 0, rc.right, rc.bottom, m, 0, 0, SRCCOPY);
+    SelectObject(m, old);
+    DeleteDC(m);
+    EndPaint(h, &ps);
 }
 
 }  // namespace ea::ui

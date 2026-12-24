@@ -294,12 +294,10 @@ static std::wstring lp(const std::wstring& p) {
     return p;
 }
 
-bool fileExists(const std::wstring& p) {
-    DWORD a = GetFileAttributesW(lp(p).c_str());
-    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
-}
+static DWORD attributes(const std::wstring& p) { return GetFileAttributesW(lp(p).c_str()); }
+bool fileExists(const std::wstring& p) { return !(attributes(p) & FILE_ATTRIBUTE_DIRECTORY); }  // INVALID_FILE_ATTRIBUTES has every bit
 bool dirExists(const std::wstring& p) {
-    DWORD a = GetFileAttributesW(lp(p).c_str());
+    const DWORD a = attributes(p);
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
 }
 bool makeDirs(const std::wstring& p) {
@@ -360,6 +358,14 @@ bool writeFileAtomic(const std::wstring& p, const std::string& data) {
     return moveReplace(tmp, p);
 }
 
+void appendFile(const std::wstring& p, const std::string& data) {
+    HANDLE h = CreateFileW(lp(p).c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD w;
+    WriteFile(h, data.data(), (DWORD)data.size(), &w, nullptr);
+    CloseHandle(h);
+}
+
 bool moveReplace(const std::wstring& from, const std::wstring& to) {
     return MoveFileExW(lp(from).c_str(), lp(to).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH);
 }
@@ -383,7 +389,7 @@ std::vector<std::wstring> filesStartingWith(const std::wstring& dir, const std::
 
 bool removeTree(const std::wstring& p) {
     if (fileExists(p)) return DeleteFileW(lp(p).c_str());
-    DWORD attr = GetFileAttributesW(lp(p).c_str());
+    const DWORD attr = attributes(p);
     if (attr == INVALID_FILE_ATTRIBUTES) return true;
     if (attr & FILE_ATTRIBUTE_REPARSE_POINT) return RemoveDirectoryW(lp(p).c_str());
     WIN32_FIND_DATAW fd;

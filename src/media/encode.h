@@ -123,12 +123,19 @@ struct Plan {
     std::vector<std::wstring> pass1Args;
     double outDuration = 0;  // the output's length when it differs from the source's (cuts)
     CutJob cut;              // set for a lossless cut
+
+    void add(std::initializer_list<std::wstring> a) { args.insert(args.end(), a); }
+    Plan& fail(const std::wstring& why) {
+        error = why;
+        return *this;
+    }
 };
 
 const wchar_t* className(QualityClass c);  // "STREAM COPY (bit-for-bit)", ...
 
 // Auto takes the fastest encoder that works here: NVENC, then Quick Sync, then AMF, then x264/x265.
 std::string pickEncoder(VCodec c, Accel a, RateMode r, const EncoderCaps& caps, std::wstring* why = nullptr);
+int pcmBitsOr0(int bits);               // a stored depth: 16, 24 or 32, anything else is 0 (exact)
 const wchar_t* pcmBitsName(int bits);  // exact, 16-bit, 24-bit, 32-bit float
 // AAC quality is named by its stereo bitrate; mono gets half, surround a quarter per channel (max 512k).
 int aacKbpsFor(int quality, int channels);

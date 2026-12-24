@@ -27,62 +27,42 @@ std::wstring lastErr(const wchar_t* what) {
 HttpResult httpGet(const std::wstring& url, std::string* body, const std::wstring& toFile, ProgressFn progress,
                    const std::atomic<bool>* cancel, size_t maxBody) {
     HttpResult r;
+    auto fail = [&](const std::wstring& why) {
+        r.error = why;
+        r.ok = false;
+        return r;
+    };
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof uc;
-    wchar_t host[256], path[4096];
-    uc.lpszHostName = host;
-    uc.dwHostNameLength = 256;
-    uc.lpszUrlPath = path;
-    uc.dwUrlPathLength = 4096;
-    wchar_t extra[4096];
-    uc.lpszExtraInfo = extra;
-    uc.dwExtraInfoLength = 4096;
-    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) {
-        r.error = L"Bad URL";
-        return r;
-    }
+    uc.dwHostNameLength = uc.dwUrlPathLength = uc.dwExtraInfoLength = 1;  // asks for pointers into the URL
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return fail(L"Bad URL");
     std::wstring ua = L"EncodeAll/" EA_VERSION_W;
     H session, conn, req;
     session.h = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session.h) session.h = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
-    if (!session.h) {
-        r.error = lastErr(L"WinHttpOpen");
-        return r;
-    }
+    if (!session.h) return fail(lastErr(L"WinHttpOpen"));
     DWORD protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | 0x00002000 /* TLS 1.3 */;
     if (!WinHttpSetOption(session.h, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos, sizeof protos)) {
         protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
         WinHttpSetOption(session.h, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos, sizeof protos);
     }
     WinHttpSetTimeouts(session.h, 15000, 15000, 30000, 60000);
-    conn.h = WinHttpConnect(session.h, std::wstring(host, uc.dwHostNameLength).c_str(), uc.nPort, 0);
-    if (!conn.h) {
-        r.error = lastErr(L"Connect");
-        return r;
-    }
-    std::wstring obj = std::wstring(path, uc.dwUrlPathLength) + std::wstring(extra, uc.dwExtraInfoLength);
+    conn.h = WinHttpConnect(session.h, std::wstring(uc.lpszHostName, uc.dwHostNameLength).c_str(), uc.nPort, 0);
+    if (!conn.h) return fail(lastErr(L"Connect"));
+    std::wstring obj = std::wstring(uc.lpszUrlPath, uc.dwUrlPathLength) + std::wstring(uc.lpszExtraInfo, uc.dwExtraInfoLength);
     req.h = WinHttpOpenRequest(conn.h, L"GET", obj.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
-    if (!req.h) {
-        r.error = lastErr(L"OpenRequest");
-        return r;
-    }
+    if (!req.h) return fail(lastErr(L"OpenRequest"));
     DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     WinHttpSetOption(req.h, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof redir);
     DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
     WinHttpSetOption(req.h, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof decomp);
     if (!WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(req.h, nullptr)) {
-        r.error = lastErr(L"Request");
-        return r;
-    }
+        !WinHttpReceiveResponse(req.h, nullptr)) return fail(lastErr(L"Request"));
     DWORD status = 0, sz = sizeof status;
     WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &sz, nullptr);
     r.status = status;
-    if (status != 200) {
-        r.error = L"HTTP " + std::to_wstring(status);
-        return r;
-    }
+    if (status != 200) return fail(L"HTTP " + std::to_wstring(status));
     uint64_t total = 0;
     wchar_t lenBuf[32];
     DWORD lenSz = sizeof lenBuf;
@@ -93,24 +73,19 @@ HttpResult httpGet(const std::wstring& url, std::string* body, const std::wstrin
     if (!toFile.empty()) {
         makeDirs(dirName(toFile));
         f = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (f == INVALID_HANDLE_VALUE) {
-            r.error = L"Cannot write " + part;
-            return r;
-        }
+        if (f == INVALID_HANDLE_VALUE) return fail(L"Cannot write " + part);
     }
     std::vector<char> buf(1 << 16);
     uint64_t done = 0;
-    bool ok = true;
+    r.ok = true;
     for (;;) {
         if (cancel && *cancel) {
-            r.error = L"Canceled";
-            ok = false;
+            fail(L"Canceled");
             break;
         }
         DWORD got = 0;
         if (!WinHttpReadData(req.h, buf.data(), (DWORD)buf.size(), &got)) {
-            r.error = lastErr(L"Read");
-            ok = false;
+            fail(lastErr(L"Read"));
             break;
         }
         if (got == 0) break;
@@ -118,33 +93,24 @@ HttpResult httpGet(const std::wstring& url, std::string* body, const std::wstrin
         if (f != INVALID_HANDLE_VALUE) {
             DWORD w;
             if (!WriteFile(f, buf.data(), got, &w, nullptr) || w != got) {
-                r.error = L"Disk write failed (disk full?)";
-                ok = false;
+                fail(L"Disk write failed (disk full?)");
                 break;
             }
         } else if (body) {
             if (body->size() + got > maxBody) {
-                r.error = L"Response too large";
-                ok = false;
+                fail(L"Response too large");
                 break;
             }
             body->append(buf.data(), got);
         }
         if (progress) progress(done, total);
     }
-    if (ok && total && done != total) {
-        r.error = L"Truncated download";
-        ok = false;
-    }
+    if (r.ok && total && done != total) fail(L"Truncated download");
     if (f != INVALID_HANDLE_VALUE) {
         CloseHandle(f);
-        if (ok && !moveReplace(part, toFile)) {
-            r.error = L"Cannot write " + toFile;
-            ok = false;
-        }
-        if (!ok) DeleteFileW(part.c_str());
+        if (r.ok && !moveReplace(part, toFile)) fail(L"Cannot write " + toFile);
+        if (!r.ok) DeleteFileW(part.c_str());
     }
-    r.ok = ok;
     return r;
 }
 

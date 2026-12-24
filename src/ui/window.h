@@ -201,10 +201,11 @@ private:
     int tw(const std::wstring& s, unsigned style = 0);
     int S(int v) const { return scale(v, dpi_); }
     int text(int x, int y, const std::wstring& s, unsigned style = 0, int maxW = 0);
-    int button(int x, int y, const std::wstring& label, std::function<void()> fn, unsigned style = 0);
-    int toggle(int x, int y, const std::wstring& label, bool on, std::function<void()> fn);
+    int button(int x, int y, const std::wstring& label, std::function<void()> fn, unsigned style = 0, const std::wstring& tip = L"");
+    int toggle(int x, int y, const std::wstring& label, bool on, std::function<void()> fn, const std::wstring& tip = L"");
+    int toggle(int x, int y, const std::wstring& label, bool Settings::*option, const std::wstring& tip = L"");  // switches one of the settings
     // A labelled button with an icon right of the label, laid out right to left; returns its left edge.
-    int iconButtonText(int right, int y, const std::wstring& label, int icon, std::function<void()> fn, unsigned style = 0);
+    int iconButtonText(int right, int y, const std::wstring& label, int icon, std::function<void()> fn, unsigned style = 0, const std::wstring& tip = L"");
     int iconW() const { return S(19); }  // the glyph in a labelled button
     int check(int x, int y, bool on, std::function<void()> fn);  // a box without a label (list rows)
     HFONT fontFor(unsigned style) const;
@@ -212,7 +213,7 @@ private:
     int choice(int x, int y, const std::wstring& label, const std::wstring& value, std::function<void()> open, std::function<void(int)> wheel = nullptr,
                int maxW = 0, unsigned style = 0);
     int seg(int x, int y, const std::vector<std::wstring>& opts, int sel, std::function<void(int)> fn);
-    int iconButton(int x, int y, int icon, bool on, std::function<void()> fn);  // returns the left edge (laid out right to left)
+    int iconButton(int x, int y, int icon, bool on, std::function<void()> fn, const std::wstring& tip = L"");  // returns the left edge (laid out right to left)
     int fieldLabel(int x, int y, const std::wstring& label, unsigned style = S_Mid);  // fixed label column; returns the control x
     int labelW() const { return S(130); }
     int checkBox() const { return S(17); }  // a checkbox square; toggles measure their width with it
@@ -220,6 +221,8 @@ private:
     int sectionTitle(int x, int y, const std::wstring& title);  // bold title; returns its right edge
     void emptyState(const RECT& r, int icon, const std::wstring& line1, const std::wstring& line2 = L"");
     int segW(const std::vector<std::wstring>& opts);  // the width seg() takes, with the space after it
+    void line(int left, int right, int& y, const std::wstring& s, unsigned style);  // a line of the dense text in details, plans and logs
+    int headButton(int right, int y, const std::wstring& label, std::function<void()> fn, unsigned style = 0, const std::wstring& tip = L"");  // of a view's head, right to left
     void hline(int x0, int x1, int y);
     void region(const RECT& r, std::function<void(int)> wheel);  // a scroll area: the wheel arrives in pixels
     void placeEdit(Edit e, const RECT& r, bool frame = true);
@@ -237,6 +240,8 @@ private:
     // A short mid-ink note at the end of an options row, when there is room for it.
     void rowNote(int x, int y, int right, const std::wstring& note);
     int fieldW(const std::wstring& caption, const std::wstring& value);
+    // Opens a dropdown of `names` and hands the one picked to `set`.
+    std::function<void()> list(std::vector<std::wstring> names, int checked, std::function<void(int)> set);
     int popup(const std::vector<std::wstring>& items, int checked);  // the app's own dropdown, under the clicked control
     int popup(const std::vector<std::wstring>& items, const std::vector<int>& checked);  // sectioned: one check per section
     // The PRESET row of Convert (built-in and saved presets) and Remux (saved ones): the dropdown, then buttons
@@ -246,14 +251,11 @@ private:
         int builtinOn = -1;
         std::vector<std::wstring> names;  // every saved preset
         std::vector<bool> same;           // whose options are the current ones
-        std::wstring last;                // the saved preset picked last
-        std::wstring startup;             // the preset the app starts with
+        std::wstring Settings::*last;     // the saved preset picked last
+        std::wstring Settings::*startup;  // the preset the app starts with ("" = the options last used)
         std::function<void(int)> useBuiltin;
-        std::function<void(const std::wstring&)> use;
-        std::function<void(const std::wstring&)> save;  // create or overwrite with the current options; becomes the one in use
+        std::function<void(const std::wstring&)> use, save, remove;  // save: create or overwrite with the current options
         std::function<void(const std::wstring&, const std::wstring&)> rename;
-        std::function<void(const std::wstring&)> remove;
-        std::function<void(const std::wstring&)> setStartup;  // "" = the options last used
     };
     void presetRow(int& y, const RECT& a, PresetRow row);
     void presetMenu(const PresetRow& row, int savedOn);
@@ -266,6 +268,8 @@ private:
     // actions
     void setTab(int t);
     void setOverlay(Overlay o);
+    void toggleOverlay(Overlay o);
+    void readHistory();
     void flash(const std::wstring& msg, UINT ms = 4000);
     void select(int tab, const RowId& id);  // also loads the segment boxes of a pending download
     // Pending items by key, nullptr once they are gone. Look them up again after anything modal.
@@ -333,14 +337,18 @@ private:
     void saveSettingsNow();
     Settings settingsCopy();
     void updateSetting(const std::function<void(Settings&)>& f);
+    void setOption(const std::function<void(Settings&)>& f);  // the same, and the layout that shows it
+    EncoderCaps capsCopy();
+    bool ask(const std::wstring& title, const std::wstring& text, const std::wstring& yes, const std::wstring& no);
     void onQueueNotify();
     void applyResults();
     void detectEncodersIfNeeded();
+    void shell(const std::wstring& what, const std::wstring& args = L"");  // opens it as Explorer does
     void openFolder(const std::wstring& path);
     void copyText(const std::wstring& t);
     bool editFocused() const;
-    int hitTest(POINT p) const;
-    int rowAt(POINT p) const;       // the list row (S_Row) there, whatever is drawn on it
+    int hitTest(POINT p, unsigned style = S_Click) const;  // S_Row: the list row there, whatever is drawn on it
+    void click(int item);
     void setHover(POINT p);         // the mouse is there: repaints what lights up or goes out
     HCURSOR cursor() const;
     void rowMenu();                 // right click: the row's own buttons, by name
@@ -359,7 +367,7 @@ private:
     Theme theme_;
     Fonts fonts_;
     HDC measureDc_ = nullptr;
-    HBITMAP backBmp_ = nullptr;
+    Picture backBmp_;
     HDC backDc_ = nullptr;
     SIZE backSize_{};
     std::vector<Item> items_, prev_;

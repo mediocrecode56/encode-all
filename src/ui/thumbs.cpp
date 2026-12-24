@@ -3,66 +3,48 @@
 #include <shlwapi.h>
 #include <shobjidl.h>
 #include <wincodec.h>
+#include <wrl/client.h>
 
 #include "../core/net.h"
 #include "../core/util.h"
 
 namespace ea::ui {
 
-static HBITMAP decode(const std::string& data, int w, int h) {
-    IWICImagingFactory* f = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f)))) return nullptr;
-    HBITMAP out = nullptr;
-    IStream* s = SHCreateMemStream((const BYTE*)data.data(), (UINT)data.size());
-    IWICBitmapDecoder* dec = nullptr;
-    IWICBitmapFrameDecode* frame = nullptr;
-    IWICBitmapClipper* clip = nullptr;
-    IWICBitmapScaler* sc = nullptr;
-    IWICFormatConverter* cv = nullptr;
-    do {
-        if (!s || FAILED(f->CreateDecoderFromStream(s, nullptr, WICDecodeMetadataCacheOnDemand, &dec))) break;
-        if (FAILED(dec->GetFrame(0, &frame))) break;
-        UINT sw, sh;
-        frame->GetSize(&sw, &sh);
-        if (!sw || !sh) break;
-        // Crop to 16:9 (YouTube's 4:3 thumbnails carry black bars).
-        WICRect rc{0, 0, (INT)sw, (INT)sh};
-        double target = (double)w / h;
-        if ((double)sw / sh < target) {
-            rc.Height = (INT)(sw / target);
-            rc.Y = (INT)(sh - rc.Height) / 2;
-        } else {
-            rc.Width = (INT)(sh * target);
-            rc.X = (INT)(sw - rc.Width) / 2;
-        }
-        if (FAILED(f->CreateBitmapClipper(&clip)) || FAILED(clip->Initialize(frame, &rc))) break;
-        if (FAILED(f->CreateBitmapScaler(&sc)) || FAILED(sc->Initialize(clip, w, h, WICBitmapInterpolationModeFant))) break;
-        if (FAILED(f->CreateFormatConverter(&cv)) ||
-            FAILED(cv->Initialize(sc, GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)))
-            break;
-        BITMAPINFO bi{};
-        bi.bmiHeader.biSize = sizeof bi.bmiHeader;
-        bi.bmiHeader.biWidth = w;
-        bi.bmiHeader.biHeight = -h;
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        void* bits = nullptr;
-        HBITMAP b = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (!b) break;
-        if (FAILED(cv->CopyPixels(nullptr, w * 4, w * h * 4, (BYTE*)bits))) {
-            DeleteObject(b);
-            break;
-        }
-        out = b;
-    } while (false);
-    if (cv) cv->Release();
-    if (sc) sc->Release();
-    if (clip) clip->Release();
-    if (frame) frame->Release();
-    if (dec) dec->Release();
-    if (s) s->Release();
-    f->Release();
-    return out;
+using Microsoft::WRL::ComPtr;
+
+static Picture decode(const std::string& data, int w, int h) {
+    ComPtr<IWICImagingFactory> f;
+    ComPtr<IStream> s;
+    ComPtr<IWICBitmapDecoder> dec;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICBitmapClipper> clip;
+    ComPtr<IWICBitmapScaler> sc;
+    ComPtr<IWICFormatConverter> cv;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(f.GetAddressOf())))) return {};
+    s.Attach(SHCreateMemStream((const BYTE*)data.data(), (UINT)data.size()));
+    if (!s || FAILED(f->CreateDecoderFromStream(s.Get(), nullptr, WICDecodeMetadataCacheOnDemand, dec.GetAddressOf())) ||
+        FAILED(dec->GetFrame(0, frame.GetAddressOf())))
+        return {};
+    UINT sw = 0, sh = 0;
+    frame->GetSize(&sw, &sh);
+    if (!sw || !sh) return {};
+    // Crop to 16:9 (YouTube's 4:3 thumbnails carry black bars).
+    WICRect rc{0, 0, (INT)sw, (INT)sh};
+    double target = (double)w / h;
+    if ((double)sw / sh < target) {
+        rc.Height = (INT)(sw / target);
+        rc.Y = (INT)(sh - rc.Height) / 2;
+    } else {
+        rc.Width = (INT)(sh * target);
+        rc.X = (INT)(sw - rc.Width) / 2;
+    }
+    std::vector<BYTE> pixels((size_t)w * h * 4);
+    if (FAILED(f->CreateBitmapClipper(clip.GetAddressOf())) || FAILED(clip->Initialize(frame.Get(), &rc)) || FAILED(f->CreateBitmapScaler(sc.GetAddressOf())) ||
+        FAILED(sc->Initialize(clip.Get(), w, h, WICBitmapInterpolationModeFant)) || FAILED(f->CreateFormatConverter(cv.GetAddressOf())) ||
+        FAILED(cv->Initialize(sc.Get(), GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) ||
+        FAILED(cv->CopyPixels(nullptr, w * 4, (UINT)pixels.size(), pixels.data())))
+        return {};
+    return bitmapFromBgra(pixels.data(), w, h);
 }
 
 void Thumbs::start(std::function<void()> onReady) {
@@ -75,8 +57,6 @@ void Thumbs::stop() {
     cv_.notify_all();
     for (auto& t : threads_) t.join();
     threads_.clear();
-    for (auto& kv : cache_)
-        if (kv.second) DeleteObject(kv.second);
     cache_.clear();
 }
 
@@ -85,8 +65,6 @@ void Thumbs::setSize(int w, int h) {
     if (w == w_ && h == h_) return;
     w_ = w;
     h_ = h;
-    for (auto& kv : cache_)
-        if (kv.second) DeleteObject(kv.second);
     cache_.clear();
     order_.clear();
 }
@@ -95,7 +73,7 @@ HBITMAP Thumbs::get(const std::string& url) {
     if (url.empty()) return nullptr;
     std::lock_guard<std::mutex> lk(mu_);
     auto it = cache_.find(url);
-    if (it != cache_.end()) return it->second;
+    if (it != cache_.end()) return it->second.get();
     if (!pending_[url]) {
         pending_[url] = true;
         todo_.push_front(url);  // newest first: the rows on screen now
@@ -123,13 +101,14 @@ void Thumbs::worker() {
             h = h_;
         }
         std::string body;
-        HBITMAP b = nullptr;
+        bool loaded = false;
+        Picture b;
         if (url.compare(0, 6, "local:") == 0) {
-            IShellItemImageFactory* factory = nullptr;
-            if (SUCCEEDED(SHCreateItemFromParsingName(widen(url.substr(6)).c_str(), nullptr, IID_PPV_ARGS(&factory)))) {
-                factory->GetImage({w,h}, SIIGBF_THUMBNAILONLY, &b);
-                factory->Release();
-            }
+            ComPtr<IShellItemImageFactory> factory;
+            HBITMAP image = nullptr;
+            if (SUCCEEDED(SHCreateItemFromParsingName(widen(url.substr(6)).c_str(), nullptr, IID_PPV_ARGS(factory.GetAddressOf()))) &&
+                SUCCEEDED(factory->GetImage({w, h}, SIIGBF_THUMBNAILONLY, &image)))
+                b.reset(image);
         } else {
             auto r = httpGet(widen(url), &body, L"", nullptr, &stop_, 4u << 20);
             if (r.ok) b = decode(body, w, h);
@@ -138,23 +117,19 @@ void Thumbs::worker() {
             std::lock_guard<std::mutex> lk(mu_);
             pending_.erase(url);
             if (w != w_ || h != h_) {  // the window moved to another scale meanwhile: load it again at the new size
-                if (b) DeleteObject(b);
                 pending_[url] = true;
                 todo_.push_front(url);
                 continue;
             }
-            cache_[url] = b;  // a failed load is cached as nullptr: no retry storm
+            loaded = !!b;
+            cache_[url] = std::move(b);  // a failed load is cached as empty: no retry storm
             order_.push_back(url);
             while (order_.size() > 400) {
-                auto old = cache_.find(order_.front());
-                if (old != cache_.end()) {
-                    if (old->second) DeleteObject(old->second);
-                    cache_.erase(old);
-                }
+                cache_.erase(order_.front());
                 order_.pop_front();
             }
         }
-        if (b && onReady_) onReady_();
+        if (loaded && onReady_) onReady_();
     }
     CoUninitialize();
 }

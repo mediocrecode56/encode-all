@@ -288,26 +288,21 @@ AudioCut pickAudioPackets(const std::vector<CutPacket>& pk, double placed, doubl
 
 namespace {
 struct OutFormat {
-    const wchar_t* ext;
+    const wchar_t *from, *ext;
     const char* muxer;
-    bool mov;          // MP4 family: hvc1 tag, faststart
-    bool attachments;  // Matroska
+    bool mov = false;          // MP4 family: hvc1 tag, faststart
+    bool attachments = false;  // Matroska
 };
-OutFormat formatFor(const std::wstring& path) {
-    std::wstring e = extension(path);
-    if (e == L".mp4" || e == L".m4v") return {e == L".m4v" ? L".m4v" : L".mp4", "mp4", true, false};
-    if (e == L".mov") return {L".mov", "mov", true, false};
-    if (e == L".m4a") return {L".m4a", "ipod", true, false};
-    if (e == L".mkv") return {L".mkv", "matroska", false, true};
-    if (e == L".mka") return {L".mka", "matroska", false, true};
-    if (e == L".webm") return {L".webm", "webm", false, false};
-    if (e == L".mp3") return {L".mp3", "mp3", false, false};
-    if (e == L".flac") return {L".flac", "flac", false, false};
-    if (e == L".wav") return {L".wav", "wav", false, false};
-    if (e == L".ogg") return {L".ogg", "ogg", false, false};
-    if (e == L".opus") return {L".opus", "opus", false, false};
-    if (e == L".ts" || e == L".m2ts" || e == L".mts") return {L".ts", "mpegts", false, false};
-    return {nullptr, "matroska", false, true};
+const OutFormat& formatFor(const std::wstring& path) {
+    static const OutFormat t[] = {
+        {L".mp4", L".mp4", "mp4", true}, {L".m4v", L".m4v", "mp4", true}, {L".mov", L".mov", "mov", true}, {L".m4a", L".m4a", "ipod", true},
+        {L".mkv", L".mkv", "matroska", false, true}, {L".mka", L".mka", "matroska", false, true}, {L".webm", L".webm", "webm"}, {L".mp3", L".mp3", "mp3"},
+        {L".flac", L".flac", "flac"}, {L".wav", L".wav", "wav"}, {L".ogg", L".ogg", "ogg"}, {L".opus", L".opus", "opus"},
+        {L".ts", L".ts", "mpegts"}, {L".m2ts", L".ts", "mpegts"}, {L".mts", L".ts", "mpegts"}, {nullptr, nullptr, "matroska", false, true}};
+    const std::wstring e = extension(path);
+    const OutFormat* f = t;
+    while (f->from && e != f->from) f++;
+    return *f;
 }
 std::wstring W(const std::string& s) { return widen(s); }
 std::wstring I(int n) { return std::to_wstring(n); }
@@ -315,16 +310,10 @@ std::wstring I(int n) { return std::to_wstring(n); }
 
 Plan planLosslessCut(const MediaInfo& m, const CutList& c) {
     Plan p;
-    if (!m.ok) {
-        p.error = m.error.empty() ? L"File not analysed" : m.error;
-        return p;
-    }
+    if (!m.ok) return p.fail(m.error.empty() ? L"File not analysed" : m.error);
     auto keep = c.keep(m.duration);
-    if (keep.empty()) {
-        p.error = L"Every part is removed: keep at least one.";
-        return p;
-    }
-    OutFormat f = formatFor(m.path);
+    if (keep.empty()) return p.fail(L"Every part is removed: keep at least one.");
+    const OutFormat& f = formatFor(m.path);
     p.ext = f.ext ? f.ext : L".mkv";
     p.cls = QualityClass::Copy;
     p.cut.keep = keep;
@@ -374,18 +363,18 @@ Plan planLosslessCut(const MediaInfo& m, const CutList& c) {
     // The join: input i is track i's parts, then the source (metadata, covers, attachments).
     int src = (int)p.cut.tracks.size(), o = 0;
     auto meta = [&](const StreamInfo& st) {
-        p.args.insert(p.args.end(), {L"-map_metadata:s:" + I(o), I(src) + L":s:" + I(st.index)});
+        p.add({L"-map_metadata:s:" + I(o), I(src) + L":s:" + I(st.index)});
         std::wstring d = st.isDefault ? L"default" : L"";
         if (st.forced) d += d.empty() ? L"forced" : L"+forced";
-        p.args.insert(p.args.end(), {L"-disposition:" + I(o), d.empty() ? L"0" : d});
+        p.add({L"-disposition:" + I(o), d.empty() ? L"0" : d});
     };
     for (size_t i = 0; i < p.cut.tracks.size(); i++) {
         const CutTrack& t = p.cut.tracks[i];
         const StreamInfo* st = nullptr;
         for (auto& s : m.streams)
             if (s.index == t.index) st = &s;
-        p.args.insert(p.args.end(), {L"-map", I((int)i) + L":0"});
-        if (t.mode == CutTrack::Video && st->codec == "hevc" && f.mov) p.args.insert(p.args.end(), {L"-tag:" + I(o), L"hvc1"});
+        p.add({L"-map", I((int)i) + L":0"});
+        if (t.mode == CutTrack::Video && st->codec == "hevc" && f.mov) p.add({L"-tag:" + I(o), L"hvc1"});
         meta(*st);
         OutExpect e;
         e.type = st->type;
@@ -398,18 +387,18 @@ Plan planLosslessCut(const MediaInfo& m, const CutList& c) {
         o++;
     }
     for (auto* st : fromSource) {
-        p.args.insert(p.args.end(), {L"-map", I(src) + L":" + I(st->index)});
-        if (st->attachedPic) p.args.insert(p.args.end(), {L"-disposition:" + I(o), L"attached_pic"});
+        p.add({L"-map", I(src) + L":" + I(st->index)});
+        if (st->attachedPic) p.add({L"-disposition:" + I(o), L"attached_pic"});
         OutExpect e;
         e.type = st->type;
         if (st->type != "attachment") e.codec = st->codec;
         p.expect.push_back(e);
         o++;
     }
-    p.args.insert(p.args.end(), {L"-c", L"copy", L"-map_metadata", I(src), L"-map_chapters", L"-1"});
-    if (f.mov) p.args.insert(p.args.end(), {L"-movflags", L"+faststart"});
-    if (std::string(f.muxer) == "wav") p.args.insert(p.args.end(), {L"-rf64", L"auto"});  // past 4 GiB
-    p.args.insert(p.args.end(), {L"-max_muxing_queue_size", L"4096", L"-f", W(f.muxer)});
+    p.add({L"-c", L"copy", L"-map_metadata", I(src), L"-map_chapters", L"-1"});
+    if (f.mov) p.add({L"-movflags", L"+faststart"});
+    if (std::string(f.muxer) == "wav") p.add({L"-rf64", L"auto"});  // past 4 GiB
+    p.add({L"-max_muxing_queue_size", L"4096", L"-f", W(f.muxer)});
     p.estBytes = m.duration > 0 ? (double)m.size * kept / m.duration : 0;
     p.estText = p.estBytes > 0 ? L"~" + fmtBytes(p.estBytes) : L"unknown";
     p.ok = true;

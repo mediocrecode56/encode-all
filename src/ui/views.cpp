@@ -30,48 +30,42 @@ double downloadBytes(const Selection& s, const DlGroup& g) {
     return s.outputBytes * std::clamp((std::min(end, duration) - start) / duration, 0., 1.);
 }
 
-const std::vector<std::wstring> kTargets = {L"H.265 MP4", L"H.264 MP4", L"H.265 MOV", L"H.264 MOV", L"DNxHR LB MOV", L"DNxHR SQ MOV", L"DNxHR HQ MOV",
-                                            L"DNxHR HQX MOV", L"DNxHR 444 MOV", L"copy video MP4", L"copy video MOV", L"FLAC", L"MP3", L"WAV"};
+struct Target {
+    std::wstring name;
+    AudioTarget audio;
+    VCodec video;
+    Container box;
+};
+const Target kTargets[] = {{L"H.265 MP4", AudioTarget::None, VCodec::H265, Container::MP4},        {L"H.264 MP4", AudioTarget::None, VCodec::H264, Container::MP4},
+                           {L"H.265 MOV", AudioTarget::None, VCodec::H265, Container::MOV},        {L"H.264 MOV", AudioTarget::None, VCodec::H264, Container::MOV},
+                           {L"DNxHR LB MOV", AudioTarget::None, VCodec::DNxHR_LB, Container::MOV}, {L"DNxHR SQ MOV", AudioTarget::None, VCodec::DNxHR_SQ, Container::MOV},
+                           {L"DNxHR HQ MOV", AudioTarget::None, VCodec::DNxHR_HQ, Container::MOV}, {L"DNxHR HQX MOV", AudioTarget::None, VCodec::DNxHR_HQX, Container::MOV},
+                           {L"DNxHR 444 MOV", AudioTarget::None, VCodec::DNxHR_444, Container::MOV}, {L"copy video MP4", AudioTarget::None, VCodec::Copy, Container::MP4},
+                           {L"copy video MOV", AudioTarget::None, VCodec::Copy, Container::MOV},   {L"FLAC", AudioTarget::FLAC, VCodec::Copy, Container::MP4},
+                           {L"MP3", AudioTarget::MP3, VCodec::Copy, Container::MP4},               {L"WAV", AudioTarget::WAV, VCodec::Copy, Container::MP4}};
 
 int targetIndex(const ConvertSpec& s) {
-    if (s.audio == AudioTarget::FLAC) return 11;
-    if (s.audio == AudioTarget::MP3) return 12;
-    if (s.audio == AudioTarget::WAV) return 13;
-    bool mov = s.container == Container::MOV;
-    switch (s.vcodec) {
-        case VCodec::H265: return mov ? 2 : 0;
-        case VCodec::H264: return mov ? 3 : 1;
-        case VCodec::DNxHR_LB: return 4;
-        case VCodec::DNxHR_SQ: return 5;
-        case VCodec::DNxHR_HQ: return 6;
-        case VCodec::DNxHR_HQX: return 7;
-        case VCodec::DNxHR_444: return 8;
-        case VCodec::Copy: return mov ? 10 : 9;
+    for (int i = 0; i < (int)std::size(kTargets); i++) {
+        const Target& t = kTargets[i];
+        if (t.audio == s.audio && (s.audio != AudioTarget::None || (t.video == s.vcodec && (t.box == s.container || isDnxhr(t.video))))) return i;
     }
     return 0;
 }
 
 void setTarget(ConvertSpec& s, int i) {
-    s.audio = AudioTarget::None;
-    s.container = Container::MP4;
-    switch (i) {
-        case 0: s.vcodec = VCodec::H265; break;
-        case 1: s.vcodec = VCodec::H264; break;
-        case 2: s.vcodec = VCodec::H265; s.container = Container::MOV; break;
-        case 3: s.vcodec = VCodec::H264; s.container = Container::MOV; break;
-        case 4: s.vcodec = VCodec::DNxHR_LB; s.container = Container::MOV; break;
-        case 5: s.vcodec = VCodec::DNxHR_SQ; s.container = Container::MOV; break;
-        case 6: s.vcodec = VCodec::DNxHR_HQ; s.container = Container::MOV; break;
-        case 7: s.vcodec = VCodec::DNxHR_HQX; s.container = Container::MOV; break;
-        case 8: s.vcodec = VCodec::DNxHR_444; s.container = Container::MOV; break;
-        case 9: s.vcodec = VCodec::Copy; break;
-        case 10: s.vcodec = VCodec::Copy; s.container = Container::MOV; break;
-        case 11: s.audio = AudioTarget::FLAC; break;
-        case 12: s.audio = AudioTarget::MP3; break;
-        case 13: s.audio = AudioTarget::WAV; break;
-    }
+    const Target& t = kTargets[i];
+    s.audio = t.audio;
+    s.container = t.box;
+    if (t.audio == AudioTarget::None) s.vcodec = t.video;
     if (s.rate == RateMode::Lossless && isDnxhr(s.vcodec)) s.rate = RateMode::Quality;
     if (s.container == Container::MP4 && s.acodec == ACodec::PCM) s.acodec = ACodec::Copy;  // MP4 holds no PCM; copy, AAC where it must
+}
+
+// Where `v` is in `list`, -1 when it is not.
+template <class List, class T>
+int indexOf(const List& list, const T& v) {
+    auto it = std::find(std::begin(list), std::end(list), v);
+    return it == std::end(list) ? -1 : (int)(it - std::begin(list));
 }
 
 // The SIZE dropdown's value: "source", "1080p", "1920x1080" or "1280w".
@@ -112,6 +106,7 @@ DlPrefs dlPrefs(const Settings& s) {
     return p;
 }
 
+const int kDepths[] = {0, 16, 24, 32};    // the DEPTH list: exact, or bits
 const int kChannelValues[] = {0, 2, 1};  // the CHANNELS list: source, stereo, mono
 const char* const kPixFmts[] = {"", "yuv420p", "yuv420p10le", "yuv422p", "yuv422p10le", "yuv444p", "yuv444p10le"};  // the PIXELS list
 
@@ -193,8 +188,7 @@ int MainWindow::saveToField(int x, int y, int maxW, std::wstring Settings::*dir)
     return choice(x, y, L"", now.empty() ? L"next to the source" : now, [this, dir, now] {
         int r = popup({L"next to the source", L"choose folder..."}, now.empty() ? 0 : 1);
         std::wstring d = r == 1 ? pickFolder(now) : L"";
-        if (r == 0 || !d.empty()) updateSetting([&](Settings& st) { st.*dir = d; });
-        relayout();
+        if (r == 0 || !d.empty()) setOption([&](Settings& st) { st.*dir = d; });
     }, nullptr, maxW, S_Path);
 }
 
@@ -214,6 +208,7 @@ void MainWindow::build() {
     int pad = S(20);
     RECT area{pad, 0, client_.right - pad, client_.bottom - S(14)};
     if (area.right - area.left < S(200)) return;
+    view_ = settingsCopy();
     buildHeader(area);
     switch (overlay_) {
         case Overlay::Log: buildLog(area); break;
@@ -258,10 +253,7 @@ void MainWindow::buildHeader(RECT& a) {
         rx -= w;
         Item& it = add(K_Button, RECT{rx, y + S(3), rx + w, y + rh - S(3)}, label, S_Bold | S_Click);
         it.click = [this] {
-            if (queue_.running() > 0) {
-                flash(L"Tasks are in progress: the update applies by itself once they end.", 5000);
-                return;
-            }
+            if (queue_.running() > 0) return flash(L"Tasks are in progress: the update applies by itself once they end.", 5000);
             if (AppUpdater::relaunch()) DestroyWindow(hwnd_);
         };
     }
@@ -283,14 +275,10 @@ void MainWindow::buildHeader(RECT& a) {
         if (active[i]) it.tip = std::to_wstring(active[i]) + (active[i] == 1 ? L" task" : L" tasks") + L" running, waiting or paused";
         x += w + S(2);
     }
-    auto toggleView = [this](Overlay o) { setOverlay(overlay_ == o ? Overlay::None : o); };
     int ix = a.right;
-    ix = iconButton(ix, y, I_Settings, overlay_ == Overlay::Settings, [toggleView] { toggleView(Overlay::Settings); }) - S(4);
-    items_.back().tip = L"settings (Ctrl+,)";
-    ix = iconButton(ix, y, I_Log, overlay_ == Overlay::Log, [toggleView] { toggleView(Overlay::Log); }) - S(4);
-    items_.back().tip = L"log (Ctrl+L)";
-    ix = iconButton(ix, y, I_History, overlay_ == Overlay::History, [toggleView] { toggleView(Overlay::History); });
-    items_.back().tip = L"download history";
+    ix = iconButton(ix, y, I_Settings, overlay_ == Overlay::Settings, [this] { toggleOverlay(Overlay::Settings); }, L"settings (Ctrl+,)") - S(4);
+    ix = iconButton(ix, y, I_Log, overlay_ == Overlay::Log, [this] { toggleOverlay(Overlay::Log); }, L"log (Ctrl+L)") - S(4);
+    ix = iconButton(ix, y, I_History, overlay_ == Overlay::History, [this] { toggleOverlay(Overlay::History); }, L"download history");
     // One hint line: what the hovered control does, else the last notice or update error.
     hintDefault_ = !flash_.empty() ? flash_ : us.error;
     hintIdx_ = items_.size();
@@ -362,16 +350,12 @@ std::vector<ListRow> MainWindow::collectRows(int tab) {
 void MainWindow::withRow(const RowId& id, const std::function<void(const ListRow&)>& fn) {
     // Actions look their row up again when they run: the list may have changed since it was drawn.
     for (auto& r : collectRows(tab_))
-        if (r.id == id) {
-            fn(r);
-            return;
-        }
+        if (r.id == id) return fn(r);
 }
 
 void MainWindow::buildSection(RECT a) {
     int rh = rowH();
     int y = a.top;
-    view_ = settingsCopy();
     // Plans and format choices last until the options they were made with change.
     std::string options = tab_ == 0   ? std::to_string((int)view_.dlOut) + ":" + std::to_string(view_.dlCrf) + ":" + std::to_string(view_.dlHevc) + ":" + std::to_string(view_.dlChannels)
                           : tab_ == 1 ? json::dump(view_.convert.toJson()) + ":" + std::to_string((int)view_.convertEncoder())
@@ -468,9 +452,8 @@ void MainWindow::buildSection(RECT a) {
             updateSetting([](Settings& st) { st.autoClear = !st.autoClear; });
             clearFinishedPlaylists();
             relayout();
-        });
-        items_.back().tip = view_.autoClear ? L"on: a playlist leaves the list once it is downloaded, with the entries left unchecked (files and History stay)"
-                                            : L"off: finished videos and unchecked entries stay in the list";
+        }, view_.autoClear ? L"on: a playlist leaves the list once it is downloaded, with the entries left unchecked (files and History stay)"
+                           : L"off: finished videos and unchecked entries stay in the list");
     }
     std::wstring sum;
     auto part = [&](int n, const std::wstring& what) {
@@ -487,9 +470,8 @@ void MainWindow::buildSection(RECT a) {
     part(done, L"finished");
     std::wstring go = tab_ == 0 ? L"download all" : tab_ == 1 ? L"convert all" : L"remux all";
     if (ready) go += L"  " + std::to_wstring(ready);
-    int rx = iconButtonText(a.right, y, go, tab_ == 0 ? I_Download : I_Go, [this] { startAll(tab_); }, S_Bold | (ready ? S_Invert : S_Disabled));
-    items_.back().tip = tab_ == 0 ? L"download every link that is ready (Ctrl+Enter)" : L"start every file that is ready (Ctrl+Enter)";
-    rx -= S(10);
+    int rx = iconButtonText(a.right, y, go, tab_ == 0 ? I_Download : I_Go, [this] { startAll(tab_); }, S_Bold | (ready ? S_Invert : S_Disabled),
+                            tab_ == 0 ? L"download every link that is ready (Ctrl+Enter)" : L"start every file that is ready (Ctrl+Enter)") - S(10);
     struct Action {
         std::wstring label, tip;
         std::function<void()> fn;
@@ -510,13 +492,11 @@ void MainWindow::buildSection(RECT a) {
         rx = iconButtonText(rx, y, L"list", I_Chevron, [this, labels, actions] {
             int r = popup(labels, -1);
             if (r >= 0) actions[r].fn();
-        }) - S(10);
-        items_.back().tip = L"pause, resume, retry or clear what is in the list";
+        }, 0, L"pause, resume, retry or clear what is in the list") - S(10);
     } else {
         for (auto& b : actions) {
             rx -= tw(b.label) + S(20);
-            button(rx, y, b.label, b.fn);
-            items_.back().tip = b.tip;
+            button(rx, y, b.label, b.fn, 0, b.tip);
             rx -= S(10);
         }
     }
@@ -531,10 +511,8 @@ void MainWindow::buildSection(RECT a) {
         int lx = text(a.left, fy, L"ESTIMATED OUTPUT", S_Bold) + S(14);
         int right = a.right;
         int hx = bar.right - S(12) - tw(L"preview", S_Bold) - S(20);  // inside the bar's frame
-        if (!previewRow.empty()) {
-            button(hx, bar.top + (bh - rh) / 2, L"preview", [this, previewRow] { previewFile(previewRow); }, S_Bold);
-            items_.back().tip = L"preview the selected video (or the newest ready video) with the filters above";
-        }
+        if (!previewRow.empty())
+            button(hx, bar.top + (bh - rh) / 2, L"preview", [this, previewRow] { previewFile(previewRow); }, S_Bold, L"preview the selected video (or the newest ready video) with the filters above");
         std::wstring label = estimated ? L"~" + fmtBytes(est) + (capped ? L" at cap" : L"") + (approximate ? L" · content-dependent" : L"") : L"—";
         if (unknown) label += L" · " + std::to_wstring(unknown) + L" unknown";
         if (estimated > 1 || (estimated && unknown)) label += L" · " + std::to_wstring(estimated) + L" estimated";
@@ -599,10 +577,7 @@ void MainWindow::buildSection(RECT a) {
         total = pass(scroll, selTop, selBottom);
     }
     region(list, [this, total, viewH](int n) { scrollBy(listScroll_[tab_], n, total - viewH); });
-    scrollbar(RECT{list.left, list.top + 1, list.right, list.bottom}, scroll, total, [this](int to) {
-        listScroll_[tab_] = to;
-        relayout();
-    });
+    scrollbar(RECT{list.left, list.top + 1, list.right, list.bottom}, scroll, total, [this](int to) { listScroll_[tab_] = to; });
 }
 
 void MainWindow::buildDownloadOptions(int& y, const RECT& a) {
@@ -613,8 +588,7 @@ void MainWindow::buildDownloadOptions(int& y, const RECT& a) {
     bool audio = dlOutIsAudio(s.dlOut);
     int x = fieldLabel(a.left, y, L"VIDEO", audio ? S_Mid : 0);
     x = seg(x, y, {L"MP4", L"MOV", L"Original (lossless copy)"}, audio ? -1 : (int)s.dlOut, [this](int i) {
-        updateSetting([i](Settings& st) { st.dlOut = (DlOut)i; });
-        relayout();
+        setOption([i](Settings& st) { st.dlOut = (DlOut)i; });
     });
     if (s.dlOut == DlOut::MP4 || s.dlOut == DlOut::MOV) {
         const std::vector<std::wstring> codecs = {L"H.264", L"H.265"}, levels = {L"extreme", L"high", L"normal"};
@@ -623,22 +597,19 @@ void MainWindow::buildDownloadOptions(int& y, const RECT& a) {
             x = a.left + labelW();
         }
         x = seg(x, y, codecs, s.dlHevc ? 1 : 0, [this](int i) {
-            updateSetting([i](Settings& st) { st.dlHevc = i == 1; });
-            relayout();
+            setOption([i](Settings& st) { st.dlHevc = i == 1; });
         });
         x = text(x, y, L"QUALITY", S_Mid) + S(10);
         int qi = s.dlCrf <= 12 ? 0 : s.dlCrf <= 14 ? 1 : 2;
         x = seg(x, y, levels, qi, [this](int i) {
             const int crf[] = {12, 14, 16};
-            updateSetting([&](Settings& st) { st.dlCrf = crf[i]; });
-            relayout();
+            setOption([&](Settings& st) { st.dlCrf = crf[i]; });
         });
     }
     y += rh;
     x = fieldLabel(a.left, y, L"AUDIO ONLY", audio ? 0 : S_Mid);
     seg(x, y, {L"MP3 320", L"WAV", L"Original"}, audio ? (int)s.dlOut - (int)DlOut::AudioMP3 : -1, [this](int i) {
-        updateSetting([i](Settings& st) { st.dlOut = (DlOut)((int)DlOut::AudioMP3 + i); });
-        relayout();
+        setOption([i](Settings& st) { st.dlOut = (DlOut)((int)DlOut::AudioMP3 + i); });
     });
     y += rh;
     // SOUND: the channels of MP4, MOV, MP3 and WAV outputs; Original keeps the audio as it comes.
@@ -646,8 +617,7 @@ void MainWindow::buildDownloadOptions(int& y, const RECT& a) {
     bool original = s.dlOut == DlOut::Original || s.dlOut == DlOut::AudioOriginal;
     int ch = original ? 0 : s.dlChannels;
     channelsField(x, y, a.left + labelW(), a.right, ch, sourceLayouts(0), !original, [this](int v) {
-        updateSetting([v](Settings& st) { st.dlChannels = v; });
-        relayout();
+        setOption([v](Settings& st) { st.dlChannels = v; });
     });
     rowNote(x, y, a.right, original ? L"Original keeps the audio as it comes"
                            : ch ? (s.dlOut == DlOut::MOV ? L"audio with other channels becomes exact PCM" : L"audio with other channels is converted")
@@ -665,36 +635,26 @@ void MainWindow::buildDownloadOptions(int& y, const RECT& a) {
         relayout();
     }, nullptr, pathMax, S_Path);
     const bool encodes = s.dlOut == DlOut::MP4 || s.dlOut == DlOut::MOV;
-    int togglesW = 0;
-    for (auto* l : {L"metadata", L"chapters", L"thumbnail", L"subtitles", L"CPU only"})
-        if (encodes || l != std::wstring(L"CPU only")) togglesW += checkBox() + S(7) + tw(l) + S(16);
+    const std::pair<const wchar_t*, bool Settings::*> extras[] = {{L"metadata", &Settings::metadata}, {L"chapters", &Settings::chapters},
+                                                                  {L"thumbnail", &Settings::thumbnail}, {L"subtitles", &Settings::subs}};
+    auto toggleW = [&](const wchar_t* label) { return checkBox() + S(7) + tw(label) + S(16); };
+    int togglesW = encodes ? toggleW(L"CPU only") : 0;
+    for (auto& e : extras) togglesW += toggleW(e.first);
     if (x + togglesW > a.right) {
         y += rh;
         x = a.left + labelW();
     }
-    x = toggle(x, y, L"metadata", s.metadata, [this] { updateSetting([](Settings& st) { st.metadata = !st.metadata; }); relayout(); });
-    x = toggle(x, y, L"chapters", s.chapters, [this] { updateSetting([](Settings& st) { st.chapters = !st.chapters; }); relayout(); });
-    x = toggle(x, y, L"thumbnail", s.thumbnail, [this] { updateSetting([](Settings& st) { st.thumbnail = !st.thumbnail; }); relayout(); });
-    x = toggle(x, y, L"subtitles", s.subs, [this] { updateSetting([](Settings& st) { st.subs = !st.subs; }); relayout(); });
+    for (auto& [label, option] : extras) x = toggle(x, y, label, option);
     if (encodes) cpuToggle(x, y, a.right, &Settings::dlCpu, s.dlHevc ? VCodec::H265 : VCodec::H264, RateMode::Quality);
     y += rh;
 }
 
 int MainWindow::cpuToggle(int x, int y, int right, bool Settings::*cpu, VCodec codec, RateMode rate) {
     const bool on = view_.*cpu;
-    if (!isDnxhr(codec)) {
-        x = toggle(x, y, L"CPU only", on, [this, cpu] {
-            updateSetting([cpu](Settings& st) { st.*cpu = !(st.*cpu); });
-            relayout();
-        });
-        items_.back().tip = on ? L"on, for this section only: x264 / x265 on the processor, much slower, with smaller files"
-                               : L"off: the graphics card encodes, many times faster (this section only)";
-    }
-    EncoderCaps caps;
-    {
-        std::lock_guard<std::mutex> lk(capsMu_);
-        caps = caps_;
-    }
+    if (!isDnxhr(codec))
+        x = toggle(x, y, L"CPU only", cpu, on ? L"on, for this section only: x264 / x265 on the processor, much slower, with smaller files"
+                                              : L"off: the graphics card encodes, many times faster (this section only)");
+    const EncoderCaps caps = capsCopy();
     std::string enc = pickEncoder(codec, on ? Accel::Software : view_.gpu, rate, caps);
     std::wstring ev = encoderLabel(enc) + (!caps.probed && capsRunning_ ? L" (looking for graphics encoders...)" : isHwEncoder(enc) ? L" (graphics card)" : L" (processor)");
     int capW = tw(L"ENCODER", S_Mid) + S(10), ex = right - tw(ev);
@@ -715,11 +675,10 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
     const ConvertSpec& cs = s.convert;
     int rh = rowH();
     auto change = [this](const std::function<void(ConvertSpec&)>& f) {
-        updateSetting([&](Settings& st) {
+        setOption([&](Settings& st) {
             f(st.convert);
             st.convertPreset = Preset::Custom;
         });
-        relayout();
     };
     PresetRow row;
     row.builtin = {L"lossless", L"max quality", L"balanced", L"compact"};
@@ -729,13 +688,12 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
         row.names.push_back(p.name);
         row.same.push_back(json::dump(p.spec.toJson()) == now);
     }
-    row.last = s.convertPresetName;
-    row.startup = s.convertDefault;
+    row.last = &Settings::convertPresetName;
+    row.startup = &Settings::convertDefault;
     row.useBuiltin = [this](int i) {
         updateSetting([i](Settings& st) {
             applyPreset(st.convert, (Preset)i);
             st.convertPreset = (Preset)i;
-            st.convertPresetName.clear();
         });
     };
     row.use = [this](const std::wstring& name) {
@@ -743,7 +701,6 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
             if (p.name == name) updateSetting([&](Settings& st) {
                 st.convert = p.spec;
                 st.convertPreset = Preset::Custom;
-                st.convertPresetName = name;
             });
     };
     row.save = [this](const std::wstring& name) {
@@ -752,28 +709,16 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
         if (it != presets_.end()) it->spec = cur;
         else presets_.push_back({name, cur});
         savePresets(presets_);
-        updateSetting([&](Settings& st) { st.convertPresetName = name; });
-        relayout();
     };
     row.rename = [this](const std::wstring& from, const std::wstring& to) {
         for (auto& p : presets_)
             if (p.name == from) p.name = to;
         savePresets(presets_);
-        updateSetting([&](Settings& st) {
-            if (st.convertDefault == from) st.convertDefault = to;
-            if (st.convertPresetName == from) st.convertPresetName = to;
-        });
-        relayout();
     };
     row.remove = [this](const std::wstring& name) {
-        presets_.erase(std::remove_if(presets_.begin(), presets_.end(), [&](const CustomPreset& p) { return p.name == name; }), presets_.end());
+        std::erase_if(presets_, [&](const CustomPreset& p) { return p.name == name; });
         savePresets(presets_);
-        updateSetting([&](Settings& st) {
-            if (st.convertDefault == name) st.convertDefault.clear();
-            if (st.convertPresetName == name) st.convertPresetName.clear();
-        });
     };
-    row.setStartup = [this](const std::wstring& name) { updateSetting([&](Settings& st) { st.convertDefault = name; }); };
     presetRow(y, a, std::move(row));
     // TARGET: everything about the output in one row, the same dropdown control throughout; it wraps
     // to the control column on narrow windows. The encoder is automatic (Settings can pin one).
@@ -782,37 +727,19 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
     int ti = targetIndex(cs);
     int left = a.left + labelW();
     int x = fieldLabel(a.left, y, L"TARGET");
-    field(x, y, left, a.right, L"", kTargets[ti], [this, ti] {
+    field(x, y, left, a.right, L"", kTargets[ti].name, [this, ti, change] {
         // Grouped: video, intermediate, copy, audio only.
         std::vector<std::wstring> o;
         std::vector<int> map;
         const std::pair<int, const wchar_t*> groups[] = {{0, L"#VIDEO"}, {4, L"#INTERMEDIATE (DNxHR)"}, {9, L"#COPY VIDEO"}, {11, L"#AUDIO ONLY"}};
-        for (int i = 0; i < (int)kTargets.size(); i++) {
+        for (int i = 0; i < (int)std::size(kTargets); i++) {
             for (auto& g : groups)
-                if (g.first == i) {
-                    o.push_back(g.second);
-                    map.push_back(-1);
-                }
-            o.push_back(kTargets[i]);
-            map.push_back(i);
+                if (g.first == i) o.push_back(g.second), map.push_back(-1);
+            o.push_back(kTargets[i].name), map.push_back(i);
         }
-        int checked = (int)(std::find(map.begin(), map.end(), ti) - map.begin());
-        int r = popup(o, checked);
-        if (r < 0 || map[r] < 0) return;
-        int t = map[r];
-        updateSetting([t](Settings& st) {
-            setTarget(st.convert, t);
-            st.convertPreset = Preset::Custom;
-        });
-        relayout();
-    }, [this, ti](int n) {
-        int r = std::clamp(ti - n, 0, (int)kTargets.size() - 1);
-        updateSetting([r](Settings& st) {
-            setTarget(st.convert, r);
-            st.convertPreset = Preset::Custom;
-        });
-        relayout();
-    });
+        int r = popup(o, indexOf(map, ti));
+        if (r >= 0 && map[r] >= 0) change([&](ConvertSpec& c) { setTarget(c, map[r]); });
+    }, [ti, change](int n) { change([&](ConvertSpec& c) { setTarget(c, std::clamp(ti - n, 0, (int)std::size(kTargets) - 1)); }); });
     if (encodesVideo && !isDnxhr(cs.vcodec)) {
         bool bitrate = cs.rate == RateMode::Bitrate;
         field(x, y, left, a.right, L"CRF", bitrate ? L"off" : cs.rate == RateMode::Lossless ? L"lossless" : std::to_wstring(cs.quality), [this, change] {
@@ -863,14 +790,10 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
                 else flash(L"Enter a bitrate between 0.10 and 2000 Mb/s.");
             });
         });
-        field(x, y, left, a.right, L"SPEED", widen(cs.speed), [this, change] {
-            std::vector<std::wstring> o = {L"ultrafast", L"superfast", L"veryfast", L"faster", L"fast", L"medium", L"slow", L"slower", L"veryslow"};
-            int cur = 5;
-            for (size_t i = 0; i < o.size(); i++)
-                if (narrow(o[i]) == settingsCopy().convert.speed) cur = (int)i;
-            int r = popup(o, cur);
-            if (r >= 0) change([&](ConvertSpec& c) { c.speed = narrow(o[r]); });
-        });
+        const std::vector<std::wstring> speeds = {L"ultrafast", L"superfast", L"veryfast", L"faster", L"fast", L"medium", L"slow", L"slower", L"veryslow"};
+        const int speed = indexOf(speeds, widen(cs.speed));
+        field(x, y, left, a.right, L"SPEED", widen(cs.speed),
+              list(speeds, speed < 0 ? 5 : speed, [change, speeds](int i) { change([&](ConvertSpec& c) { c.speed = narrow(speeds[i]); }); }));
     }
     if (!audioTarget) {
         field(x, y, left, a.right, L"AUDIO", audioText(cs), [this, change] {
@@ -879,9 +802,8 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
             std::vector<std::wstring> o = {L"copy (bit-for-bit)", L"-", L"AAC 128k", L"AAC 160k", L"AAC 192k", L"AAC 256k", L"AAC 320k", L"-",
                                            std::wstring(L"PCM exact (lossless)") + mov, std::wstring(L"PCM 16-bit") + mov, std::wstring(L"PCM 24-bit") + mov};
             const int k[] = {128, 160, 192, 256, 320};
-            int checked = cur.acodec == ACodec::Copy ? 0 : cur.acodec == ACodec::PCM ? (cur.pcmBits == 16 ? 9 : cur.pcmBits == 24 ? 10 : 8) : -1;
-            for (int i = 0; i < 5; i++)
-                if (cur.acodec == ACodec::AAC && cur.aacKbps == k[i]) checked = 2 + i;
+            const int aac = indexOf(k, cur.aacKbps);
+            int checked = cur.acodec == ACodec::Copy ? 0 : cur.acodec == ACodec::PCM ? (cur.pcmBits == 16 ? 9 : cur.pcmBits == 24 ? 10 : 8) : aac < 0 ? -1 : 2 + aac;
             int r = popup(o, checked);
             if (r == 0) change([](ConvertSpec& c) { c.acodec = ACodec::Copy; });
             else if (r >= 2 && r <= 6) change([&](ConvertSpec& c) { c.acodec = ACodec::AAC; c.aacKbps = k[r - 2]; });
@@ -899,10 +821,10 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
         else if (cs.vcodec == VCodec::Copy) rowNote(x, y, a.right, L"video copied bit-for-bit");
     } else {
         if (cs.audio == AudioTarget::FLAC)
-            field(x, y, left, a.right, L"LEVEL", std::to_wstring(cs.flacLevel), [this, change] {
+            field(x, y, left, a.right, L"LEVEL", std::to_wstring(cs.flacLevel), [this, change, level = cs.flacLevel] {
                 std::vector<std::wstring> o;
                 for (int i = 0; i <= 12; i++) o.push_back(std::to_wstring(i) + (i == 0 ? L" (fastest)" : i == 8 ? L" (default)" : i == 12 ? L" (smallest)" : L""));
-                int r = popup(o, settingsCopy().convert.flacLevel);
+                int r = popup(o, level);
                 if (r >= 0) change([r](ConvertSpec& c) { c.flacLevel = r; });
             }, [change](int n) { change([n](ConvertSpec& c) { c.flacLevel = std::clamp(c.flacLevel + n, 0, 12); }); });
         if (cs.audio == AudioTarget::MP3)
@@ -912,12 +834,8 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
                 const int k[] = {320, 256, 192, 128};
                 const int v[] = {0, 2, 4};
                 ConvertSpec cur = settingsCopy().convert;
-                int checked = -1;
-                for (int i = 0; i < 4; i++)
-                    if (!cur.mp3Vbr && cur.mp3Kbps == k[i]) checked = 1 + i;
-                for (int i = 0; i < 3; i++)
-                    if (cur.mp3Vbr && cur.mp3Quality == v[i]) checked = 6 + i;
-                int r = popup(o, checked);
+                const int at = cur.mp3Vbr ? indexOf(v, cur.mp3Quality) : indexOf(k, cur.mp3Kbps);
+                int r = popup(o, at < 0 ? -1 : at + (cur.mp3Vbr ? 6 : 1));
                 if (r >= 1 && r <= 4) change([&](ConvertSpec& c) { c.mp3Vbr = false; c.mp3Kbps = k[r - 1]; });
                 else if (r >= 6) change([&](ConvertSpec& c) { c.mp3Vbr = true; c.mp3Quality = v[r - 6]; });
             });
@@ -927,10 +845,8 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
                 std::vector<std::wstring> o = {L"source (exact)", L"16", L"24"};
                 if (cur.audio == AudioTarget::WAV) o.push_back(L"32 float");
                 const int b[] = {0, 16, 24, 32};
-                int checked = -1;
-                for (int i = 0; i < (int)o.size(); i++)
-                    if (cur.bitDepth == b[i]) checked = i;
-                int r = popup(o, checked);
+                int checked = indexOf(b, cur.bitDepth);
+                int r = popup(o, checked < (int)o.size() ? checked : -1);
                 if (r >= 0) change([&](ConvertSpec& c) { c.bitDepth = b[r]; });
             });
     }
@@ -940,13 +856,10 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
     // A dropdown over a fixed list of values: the box shows the short name, the wheel steps through them.
     auto pick = [&](const std::wstring& cap, const std::vector<std::wstring>& names, const std::vector<int>& vals, int cur,
                     std::function<void(ConvertSpec&, int)> set, unsigned style = 0) {
-        int ci = -1;
-        for (size_t i = 0; i < vals.size(); i++)
-            if (vals[i] == cur) ci = (int)i;
-        field(x, y, left, a.right, cap, ci >= 0 ? names[ci] : std::to_wstring(cur), [this, names, vals, ci, set, change] {
-            int r = popup(names, ci);
-            if (r >= 0 && r < (int)vals.size()) change([&](ConvertSpec& c) { set(c, vals[r]); });
-        }, [ci, vals, set, change](int n) {
+        const int ci = indexOf(vals, cur);
+        field(x, y, left, a.right, cap, ci >= 0 ? names[ci] : std::to_wstring(cur), list(names, ci, [vals, set, change](int r) {
+            change([&](ConvertSpec& c) { set(c, vals[r]); });
+        }), [ci, vals, set, change](int n) {
             int r = std::clamp((ci < 0 ? 0 : ci) - n, 0, (int)vals.size() - 1);
             change([&](ConvertSpec& c) { set(c, vals[r]); });
         }, style);
@@ -957,8 +870,7 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
             y += rh;
             x = left;
         }
-        button(x, y, L"clear", [change, reset] { change(reset); });
-        items_.back().tip = L"back to source / off";
+        button(x, y, L"clear", [change, reset] { change(reset); }, 0, L"back to source / off");
     };
     // PICTURE keeps its two lines for every target (greyed when the video is not encoded), so the list
     // below does not jump when the target changes.
@@ -998,10 +910,9 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
         }, nullptr, pst);
         if (cs.width && cs.height) {
             const wchar_t* names[] = {L"fit", L"fill", L"stretch", L"centered"};
-            field(x, y, left, a.right, L"FRAMING", names[(int)cs.framing], [this, change] {
-                int r = popup({L"fit (whole frame, add bars)", L"fill (crop to fill the canvas)", L"stretch (change proportions)", L"centered (no zoom, crop or pad)"}, (int)settingsCopy().convert.framing);
-                if (r >= 0) change([&](ConvertSpec& c) { c.framing = (Framing)r; });
-            }, nullptr, pst);
+            field(x, y, left, a.right, L"FRAMING", names[(int)cs.framing],
+                  list({L"fit (whole frame, add bars)", L"fill (crop to fill the canvas)", L"stretch (change proportions)", L"centered (no zoom, crop or pad)"}, (int)cs.framing,
+                       [change](int r) { change([r](ConvertSpec& c) { c.framing = (Framing)r; }); }), nullptr, pst);
         }
         field(x, y, left, a.right, L"FRAME RATE", cs.fps > 0 ? fmtFps(cs.fps) : L"source", [this, change] {
             RECT at = anchor_;
@@ -1030,20 +941,14 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
         x = button(x, y, more, [this] {
             morePicture_ = !morePicture_;
             relayout();
-        }, hidden && !morePicture_ ? S_Bold : 0);
-        items_.back().tip = L"pixel format, deinterlace, rotate, denoise and sharpen";
+        }, hidden && !morePicture_ ? S_Bold : 0, L"pixel format, deinterlace, rotate, denoise and sharpen");
         if (morePicture_) {
             y += rh;
             x = left;
             if (!isDnxhr(cs.vcodec)) {
                 std::vector<std::wstring> pn = {L"source", L"8-bit 4:2:0", L"10-bit 4:2:0", L"8-bit 4:2:2", L"10-bit 4:2:2", L"8-bit 4:4:4", L"10-bit 4:4:4"};
-                int pi = -1;
-                for (int i = 0; i < 7; i++)
-                    if (cs.pixFmt == kPixFmts[i]) pi = i;
-                field(x, y, left, a.right, L"PIXELS", pi >= 0 ? pn[pi] : widen(cs.pixFmt), [this, change, pn, pi] {
-                    int r = popup(pn, pi);
-                    if (r >= 0) change([&](ConvertSpec& c) { c.pixFmt = kPixFmts[r]; });
-                }, nullptr, pst);
+                const int pi = indexOf(kPixFmts, cs.pixFmt);
+                field(x, y, left, a.right, L"PIXELS", pi >= 0 ? pn[pi] : widen(cs.pixFmt), list(pn, pi, [change](int r) { change([r](ConvertSpec& c) { c.pixFmt = kPixFmts[r]; }); }), nullptr, pst);
             }
             pick(L"DEINTERLACE", {L"off", L"auto (interlaced frames)", L"every frame", L"double rate (every field)"}, {0, 1, 2, 3}, cs.deinterlace,
                  [](ConvertSpec& c, int v) { c.deinterlace = v; }, pst);
@@ -1086,9 +991,7 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
     // SAVE TO, with the stream options on the same row (as on Download), and the encoder at the right.
     x = fieldLabel(a.left, y, L"SAVE TO");
     x = saveToField(x, y, (a.right - x) / 3, &Settings::convertDir);
-    if (!audioTarget) {
-        x = toggle(x, y, L"subtitles", cs.keepSubs, [change] { change([](ConvertSpec& c) { c.keepSubs = !c.keepSubs; }); });
-    }
+    if (!audioTarget) x = toggle(x, y, L"subtitles", cs.keepSubs, [change] { change([](ConvertSpec& c) { c.keepSubs = !c.keepSubs; }); });
     if (encodesVideo) cpuToggle(x, y, a.right, &Settings::convertCpu, cs.vcodec, cs.rate);
     y += rh;
 }
@@ -1103,40 +1006,22 @@ void MainWindow::buildRemuxOptions(int& y, const RECT& a) {
         row.names.push_back(widen(kv.first));
         row.same.push_back(json::dump(kv.second) == now);
     }
-    row.last = s.remuxPresetName;
-    row.startup = s.remuxDefault;
+    row.last = &Settings::remuxPresetName;
+    row.startup = &Settings::remuxDefault;
     row.use = [this](const std::wstring& name) {
-        updateSetting([&](Settings& st) {
-            st.applyRemux(RemuxSpec::fromJson(st.remuxPresets[narrow(name)]));
-            st.remuxPresetName = name;
-        });
+        updateSetting([&](Settings& st) { st.applyRemux(RemuxSpec::fromJson(st.remuxPresets[narrow(name)])); });
         clearTrackChoices();  // the defaults follow the container and audio mode
     };
-    row.save = [this](const std::wstring& name) {
-        updateSetting([&](Settings& st) {
-            st.remuxPresets.set(narrow(name), st.remuxSpec({}).toJson());
-            st.remuxPresetName = name;
-        });
-        relayout();
-    };
+    row.save = [this](const std::wstring& name) { updateSetting([&](Settings& st) { st.remuxPresets.set(narrow(name), st.remuxSpec({}).toJson()); }); };
     row.rename = [this](const std::wstring& from, const std::wstring& to) {
         updateSetting([&](Settings& st) {
             for (auto& kv : st.remuxPresets.o)
                 if (kv.first == narrow(from)) kv.first = narrow(to);
-            if (st.remuxDefault == from) st.remuxDefault = to;
-            if (st.remuxPresetName == from) st.remuxPresetName = to;
         });
-        relayout();
     };
     row.remove = [this](const std::wstring& name) {
-        updateSetting([&](Settings& st) {
-            auto& o = st.remuxPresets.o;
-            o.erase(std::remove_if(o.begin(), o.end(), [&](const auto& kv) { return kv.first == narrow(name); }), o.end());
-            if (st.remuxDefault == name) st.remuxDefault.clear();
-            if (st.remuxPresetName == name) st.remuxPresetName.clear();
-        });
+        updateSetting([&](Settings& st) { std::erase_if(st.remuxPresets.o, [&](const auto& kv) { return kv.first == narrow(name); }); });
     };
-    row.setStartup = [this](const std::wstring& name) { updateSetting([&](Settings& st) { st.remuxDefault = name; }); };
     presetRow(y, a, std::move(row));
     // One row, as on Convert: container, then audio kept as it is or decoded to linear PCM
     // (exact by default; a fixed depth is optional).
@@ -1181,37 +1066,22 @@ void MainWindow::buildRemuxOptions(int& y, const RECT& a) {
                         : s.remuxContainer == Container::MP4 ? L"audio copied bit-for-bit; AAC only where MP4 cannot hold a track"
                                                           : L"audio copied bit-for-bit; exact PCM only where MOV cannot hold a track";
     if (s.remuxAudio == RemuxAudio::PCM) {
-        field(x, y, a.left + labelW(), a.right, L"DEPTH", std::wstring(pcmBitsName(s.remuxPcmBits)) + (s.remuxPcmBits == 0 ? L" (lossless)" : L""), [this] {
-            std::vector<std::wstring> o = {L"exact (lossless: source depth, float for lossy sources)", L"16-bit", L"24-bit", L"32-bit float"};
-            const int b[] = {0, 16, 24, 32};
-            int cur = settingsCopy().remuxPcmBits, checked = 0;
-            for (int i = 0; i < 4; i++)
-                if (cur == b[i]) checked = i;
-            int r = popup(o, checked);
-            if (r >= 0) updateSetting([&](Settings& st) { st.remuxPcmBits = b[r]; });
-            relayout();
-        });
+        field(x, y, a.left + labelW(), a.right, L"DEPTH", std::wstring(pcmBitsName(s.remuxPcmBits)) + (s.remuxPcmBits == 0 ? L" (lossless)" : L""),
+              list({L"exact (lossless: source depth, float for lossy sources)", L"16-bit", L"24-bit", L"32-bit float"}, std::max(0, indexOf(kDepths, s.remuxPcmBits)),
+                   [this](int r) { setOption([r](Settings& st) { st.remuxPcmBits = kDepths[r]; }); }));
     } else if (s.remuxAudio == RemuxAudio::AAC) {
         static const int kq[] = {128, 192, 256, 320};
-        auto setQ = [this](int q) {
-            updateSetting([q](Settings& st) { st.remuxAacKbps = q; });
-            relayout();
-        };
-        int qi = 2;
-        for (int i = 0; i < 4; i++)
-            if (s.remuxAacKbps == kq[i]) qi = i;
-        field(x, y, a.left + labelW(), a.right, L"QUALITY", std::to_wstring(s.remuxAacKbps) + L"k", [this, qi, setQ] {
-            int r = popup({L"128k (compact)", L"192k (good)", L"256k (high)", L"320k (maximum)"}, qi);
-            if (r >= 0 && r < 4) setQ(kq[r]);
-        }, [qi, setQ](int n) { setQ(kq[std::clamp(qi - n, 0, 3)]); });
+        auto setQ = [this](int i) { setOption([i](Settings& st) { st.remuxAacKbps = kq[i]; }); };
+        const int at = indexOf(kq, s.remuxAacKbps), qi = at < 0 ? 2 : at;
+        field(x, y, a.left + labelW(), a.right, L"QUALITY", std::to_wstring(s.remuxAacKbps) + L"k", list({L"128k (compact)", L"192k (good)", L"256k (high)", L"320k (maximum)"}, qi, setQ),
+              [qi, setQ](int n) { setQ(std::clamp(qi - n, 0, 3)); });
     }
     rowNote(x, y, a.right, note);
     y += rh;
     // SOUND: the channels of every audio track (a track set to COPY in its details stays bit-for-bit).
     x = fieldLabel(a.left, y, L"SOUND");
     channelsField(x, y, a.left + labelW(), a.right, s.remuxChannels, sourceLayouts(2), true, [this](int v) {
-        updateSetting([v](Settings& st) { st.remuxChannels = v; });
-        relayout();
+        setOption([v](Settings& st) { st.remuxChannels = v; });
     });
     const wchar_t* becomes = s.remuxAudio == RemuxAudio::PCM ? L"exact PCM"
                              : s.remuxAudio == RemuxAudio::AAC || s.remuxContainer == Container::MP4 ? L"AAC" : L"exact PCM";
@@ -1292,8 +1162,7 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
         if (g.loading) {
             x = button(x, ty, L"stop reading", [this, key] {
                 if (DlGroup* gg = group(key)) *gg->cancel = true;
-            });
-            items_.back().tip = L"keep the entries read so far and stop reading the playlist";
+            }, 0, L"keep the entries read so far and stop reading the playlist");
             x += S(4);
         }
         std::wstring state = g.loading ? L"  \u00b7  reading\u2026" : g.note.empty() ? L"" : L"  \u00b7  " + g.note;
@@ -1565,8 +1434,8 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
 }
 
 void MainWindow::cutLine(int left, int right, int y, const RowId& id, const CutList& cuts, double length, bool lossless) {
-    int x = button(left, y, cuts.active() ? L"edit cut" : L"cut", [this, id] { cutRow(id); }, S_Bold);
-    items_.back().tip = L"open the cut editor: play it, set In and Out, then go on to the next one (Ctrl+K)";
+    int x = button(left, y, cuts.active() ? L"edit cut" : L"cut", [this, id] { cutRow(id); }, S_Bold,
+                   L"open the cut editor: play it, set In and Out, then go on to the next one (Ctrl+K)");
     if (!cuts.active()) {
         text(x + S(6), y, L"play it, set In and Out or remove parts; Ctrl+K", S_Mid, right - x - S(6));
         return;
@@ -1589,22 +1458,14 @@ int MainWindow::buildRowDetail(const ListRow& r, int left, int right, int y0) {
     if (r.type == ListRow::Task) {
         const TaskView& t = *r.task;
         if (t.state == TaskState::Failed) {  // the whole error (the row shows only its start)
-            add(K_Text, RECT{left, y, right, y + dh}, t.error, S_Bold | S_Mono);
-            y += dh;
-            if (!t.hint.empty()) {
-                add(K_Text, RECT{left, y, right, y + dh}, t.hint, S_Mono);
-                y += dh;
-            }
+            line(left, right, y, t.error, S_Bold | S_Mono);
+            if (!t.hint.empty()) line(left, right, y, t.hint, S_Mono);
         }
         if (!t.source.empty()) {
-            add(K_Text, RECT{left, y, right, y + dh}, (t.kind == TaskKind::Download ? L"from  " : L"source  ") + t.source,
+            line(left, right, y, (t.kind == TaskKind::Download ? L"from  " : L"source  ") + t.source,
                 S_Mid | S_Mono | (t.kind == TaskKind::Download ? 0u : (unsigned)S_Path));
-            y += dh;
         }
-        if (!t.output.empty()) {
-            add(K_Text, RECT{left, y, right, y + dh}, L"to  " + t.output, S_Mid | S_Mono | S_Path);
-            y += dh;
-        }
+        if (!t.output.empty()) line(left, right, y, L"to  " + t.output, S_Mid | S_Mono | S_Path);
         y += S(4);
         int x = button(left, y, L"log", [this, tid = t.id] {
             selTask_ = tid;
@@ -1628,12 +1489,8 @@ int MainWindow::buildRowDetail(const ListRow& r, int left, int right, int y0) {
         DlGroup& g = groups_[r.idx];
         if (g.busy) return 0;
         if (!g.error.empty()) {
-            add(K_Text, RECT{left, y, right, y + dh}, g.error, S_Bold | S_Mono);
-            y += dh;
-            if (!g.hint.empty()) {
-                add(K_Text, RECT{left, y, right, y + dh}, g.hint, S_Mid | S_Mono);
-                y += dh;
-            }
+            line(left, right, y, g.error, S_Bold | S_Mono);
+            if (!g.hint.empty()) line(left, right, y, g.hint, S_Mid | S_Mono);
             return y + S(8) - y0;
         }
         const DlItem& it = g.items[std::max(r.entry, 0)];
@@ -1656,12 +1513,8 @@ int MainWindow::buildRowDetail(const ListRow& r, int left, int right, int y0) {
             y += rh;
         }
         std::wstring url = g.playlist ? widen(g.items[r.entry].e.url) : g.url;
-        add(K_Text, RECT{left, y, right, y + dh}, url, S_Mid | S_Mono);
-        y += dh;
-        if (!g.playlist && !g.info.uploader.empty()) {
-            add(K_Text, RECT{left, y, right, y + dh}, L"by " + widen(g.info.uploader), S_Mid | S_Mono);
-            y += dh;
-        }
+        line(left, right, y, url, S_Mid | S_Mono);
+        if (!g.playlist && !g.info.uploader.empty()) line(left, right, y, L"by " + widen(g.info.uploader), S_Mid | S_Mono);
         return y + S(8) - y0;
     }
     const FileRow& f = files(tab_)[r.idx];
@@ -1700,10 +1553,7 @@ int MainWindow::buildRowDetail(const ListRow& r, int left, int right, int y0) {
         y += S(6);
         text(left, y, L"SOURCE  " + describeMedia(f.info), S_Bold, right - left);
         y += rh;
-        for (auto& st : f.info.streams) {
-            add(K_Text, RECT{left + S(16), y, right, y + dh}, describeStream(st), S_Mid | S_Mono);
-            y += dh;
-        }
+        for (auto& st : f.info.streams) line(left + S(16), right, y, describeStream(st), S_Mid | S_Mono);
         return y + S(10) - y0;
     }
     // Remux: container advice, then every track with what happens to it.
@@ -1787,16 +1637,9 @@ void MainWindow::buildPlan(RECT& area, const Plan& p, int& y) {
     int x = text(left, y, className(p.cls), S_Bold, right - left - S(200));
     text(x + S(16), y, L"size " + p.estText, S_Mid, right - x - S(16));
     y += rh;
-    int dh = denseH();
-    for (auto& l : p.lines) {
-        add(K_Text, RECT{left + S(16), y, right, y + dh}, l, S_Mono);
-        y += dh;
-    }
+    for (auto& l : p.lines) line(left + S(16), right, y, l, S_Mono);
     y += S(4);
-    for (auto& w : p.warnings) {
-        add(K_Text, RECT{left + S(16), y, right, y + dh}, L"! " + w, S_Bold);
-        y += dh;
-    }
+    for (auto& w : p.warnings) line(left + S(16), right, y, L"! " + w, S_Bold);
 }
 
 
@@ -1819,13 +1662,8 @@ void MainWindow::buildLog(RECT a) {
     });
     std::vector<std::wstring> lines = app ? recentLog(2000) : queue_.taskLog(selTask_);
     int rx = iconButton(a.right, y, I_Close, false, [this] { setOverlay(Overlay::None); }) - S(12);
-    auto rb = [&](const std::wstring& l, std::function<void()> fn, unsigned st = 0) {
-        rx -= tw(l) + S(20);
-        button(rx, y, l, std::move(fn), st);
-        rx -= S(8);
-    };
-    rb(L"open log file", [this] { ShellExecuteW(hwnd_, nullptr, joinPath(dataDir(), L"encodeall.log").c_str(), nullptr, nullptr, SW_SHOWNORMAL); });
-    rb(L"copy", [this, app] {
+    rx = headButton(rx, y, L"open log file", [this] { shell(joinPath(dataDir(), L"encodeall.log")); });
+    rx = headButton(rx, y, L"copy", [this, app] {
         std::wstring all;
         for (auto& l : app ? recentLog(2000) : queue_.taskLog(selTask_)) all += l + L"\r\n";
         copyText(all);
@@ -1873,10 +1711,7 @@ void MainWindow::buildLog(RECT a) {
         yy += dh;
     }
     endClip();
-    scrollbar(RECT{list.left, list.top, panel.right - S(4), list.bottom}, top, total, [this, maxOff](int to) {
-        logScroll_ = maxOff - to;
-        relayout();
-    });
+    scrollbar(RECT{list.left, list.top, panel.right - S(4), list.bottom}, top, total, [this, maxOff](int to) { logScroll_ = maxOff - to; });
 }
 
 void MainWindow::buildHistory(RECT a) {
@@ -1884,23 +1719,14 @@ void MainWindow::buildHistory(RECT a) {
     int y = a.top;
     int x = sectionTitle(a.left, y, L"HISTORY") + S(16);
     int rx = iconButton(a.right, y, I_Close, false, [this] { setOverlay(Overlay::None); }) - S(12);
-    auto rb = [&](const std::wstring& l, std::function<void()> fn, unsigned st = 0) {
-        rx -= tw(l) + S(20);
-        button(rx, y, l, std::move(fn), st);
-        rx -= S(8);
-    };
-    rb(L"open downloads folder", [this] { openFolder(settingsCopy().dlDir); });
-    rb(L"clear history", [this] {
-        if (!runConfirm(hwnd_, L"Clear the download history?", L"Forget every entry in this list. The downloaded files stay where they are.",
-                        L"clear history", L"keep it", theme_, fonts_, dpi_))
+    rx = headButton(rx, y, L"open downloads folder", [this] { openFolder(settingsCopy().dlDir); });
+    rx = headButton(rx, y, L"clear history", [this] {
+        if (!ask(L"Clear the download history?", L"Forget every entry in this list. The downloaded files stay where they are.", L"clear history", L"keep it"))
             return;
         if (!clearHistory()) flash(L"Could not clear the history file");
-        history_ = loadHistory(500);
-        historyFile_.assign(history_.size(), 0);
-        historyScroll_ = 0;
+        readHistory();
         relayout(true);
-    }, history_.empty() ? S_Disabled : 0);
-    items_.back().tip = L"forget every entry (the files stay)";
+    }, history_.empty() ? S_Disabled : 0, L"forget every entry (the files stay)");
     text(x, y, history_.empty() ? L"" : std::to_wstring(history_.size()) + (history_.size() == 1 ? L" download" : L" downloads") + L", newest first. Click one for its actions.", S_Mid, rx - x - S(12));
     y += rh + S(8);
     if (history_.empty()) {
@@ -1949,15 +1775,12 @@ void MainWindow::buildHistory(RECT a) {
         y += rh;
     }
     endClip();
-    scrollbar(list, historyScroll_, total, [this](int to) {
-        historyScroll_ = to;
-        relayout();
-    });
+    scrollbar(list, historyScroll_, total, [this](int to) { historyScroll_ = to; });
 }
 
 void MainWindow::buildSettings(RECT a) {
     int rh = rowH();
-    Settings s = settingsCopy();
+    const Settings& s = view_;
     int y = a.top;
     sectionTitle(a.left, y, L"SETTINGS");
     text(a.left + tw(L"SETTINGS", S_Bold) + S(16), y, L"saved as you change them", S_Mid);
@@ -1993,14 +1816,11 @@ void MainWindow::buildSettings(RECT a) {
         queue_.kick();
         relayout();
     };
-    auto num = [&](const std::wstring& label, int v, int lo, int hi, std::function<void(Settings&, int)> set) {
-        int x = row(label);
-        choice(x, y, L"", std::to_wstring(v), [this, lo, hi, v, upd, set] {
-            std::vector<std::wstring> o;
-            for (int i = lo; i <= hi; i++) o.push_back(std::to_wstring(i));
-            int r = popup(o, v - lo);
-            if (r >= 0) upd([&](Settings& st) { set(st, lo + r); });
-        });  // no wheel: this page scrolls, and a number under the mouse must not change on the way
+    // 1 to `hi`. No wheel: this page scrolls, and a number under the mouse must not change on the way.
+    auto num = [&](const std::wstring& label, int hi, int Settings::*option) {
+        std::vector<std::wstring> o;
+        for (int i = 1; i <= hi; i++) o.push_back(std::to_wstring(i));
+        choice(row(label), y, L"", std::to_wstring(s.*option), list(o, s.*option - 1, [upd, option](int r) { upd([&](Settings& st) { st.*option = r + 1; }); }));
         y += rh;
     };
 
@@ -2048,18 +1868,14 @@ void MainWindow::buildSettings(RECT a) {
                         : d == Dep::FFmpeg ? L"FFmpeg or FFprobe is missing." : std::wstring(depName(d)) + L" is missing.";
                     details += L"\n\nTool location: " + st.path;
                     details += L"\n\nRun Auto Repair to check the installation and fetch a verified replacement when needed. If the download fails, check your connection and retry.";
-                    if (runConfirm(hwnd_, depName(d), details, L"auto repair", L"close", theme_, fonts_, dpi_)) repairTools(false);
+                    if (ask(depName(d), details, L"auto repair", L"close")) repairTools(false);
                 };
             }
             y += rh;
         }
     }
 
-    EncoderCaps caps;
-    {
-        std::lock_guard<std::mutex> lk(capsMu_);
-        caps = caps_;
-    }
+    const EncoderCaps caps = capsCopy();
     section(L"ENCODING");
     {
         int x = row(L"Graphics encoder");
@@ -2097,25 +1913,19 @@ void MainWindow::buildSettings(RECT a) {
         }, capsRunning_ ? S_Disabled : 0);
         y += rh;
         x = row(L"Priority");
-        toggle(x, y, L"run encoders at low priority (the PC stays responsive)", s.lowPriority, [upd] { upd([](Settings& st) { st.lowPriority = !st.lowPriority; }); });
+        toggle(x, y, L"run encoders at low priority (the PC stays responsive)", &Settings::lowPriority);
         y += rh;
     }
     section(L"TASKS");
-    num(L"Parallel downloads", s.maxDownloads, 1, 8, [](Settings& st, int v) { st.maxDownloads = v; });
-    num(L"Parallel conversions", s.maxEncodes, 1, 4, [](Settings& st, int v) { st.maxEncodes = v; });
-    num(L"Parallel remuxes", s.maxRemux, 1, 8, [](Settings& st, int v) { st.maxRemux = v; });
+    num(L"Parallel downloads", 8, &Settings::maxDownloads);
+    num(L"Parallel conversions", 4, &Settings::maxEncodes);
+    num(L"Parallel remuxes", 8, &Settings::maxRemux);
     section(L"DOWNLOADS");
     {
         int x = row(L"Fragments per download");
-        choice(x, y, L"", std::to_wstring(s.fragments), [this, upd] {
-            std::vector<std::wstring> o = {L"1", L"4", L"8", L"16", L"32"};
-            const int v[] = {1, 4, 8, 16, 32};
-            int cur = settingsCopy().fragments, checked = -1;
-            for (int i = 0; i < 5; i++)
-                if (cur == v[i]) checked = i;
-            int r = popup(o, checked);
-            if (r >= 0) upd([&](Settings& st) { st.fragments = v[r]; });
-        });
+        const std::vector<int> counts = {1, 4, 8, 16, 32};
+        choice(x, y, L"", std::to_wstring(s.fragments), list({L"1", L"4", L"8", L"16", L"32"}, indexOf(counts, s.fragments),
+                                                             [this, counts](int r) { setOption([&](Settings& st) { st.fragments = counts[r]; }); }));
         y += rh;
         x = row(L"Sign-in cookies");
         std::wstring ck = s.cookiesFile.empty() ? (s.cookiesBrowser.empty() ? L"none" : s.cookiesBrowser) : L"file: " + fileName(s.cookiesFile);
@@ -2136,7 +1946,7 @@ void MainWindow::buildSettings(RECT a) {
         y += rh;
         note(L"Lets yt-dlp use a browser's sign-in for private, members-only or age-restricted videos.");
         x = row(L"Original download");
-        toggle(x, y, L"keep it next to the converted file (MP4, MOV, MP3, WAV)", s.keepAudioSource, [upd] { upd([](Settings& st) { st.keepAudioSource = !st.keepAudioSource; }); });
+        toggle(x, y, L"keep it next to the converted file (MP4, MOV, MP3, WAV)", &Settings::keepAudioSource);
         y += rh;
     }
     section(L"WINDOWS");
@@ -2176,11 +1986,11 @@ void MainWindow::buildSettings(RECT a) {
         text(x + S(4), y, checking ? L"checking..." : us.error.empty() ? us.status : us.error, us.error.empty() ? S_Mid : S_Bold, maxR - x);
         y += rh;
         x = row(L"Automatic updates");
-        toggle(x, y, L"update Encode All (applies once nothing is running)", s.autoUpdateApp, [upd] { upd([](Settings& st) { st.autoUpdateApp = !st.autoUpdateApp; }); });
+        toggle(x, y, L"update Encode All (applies once nothing is running)", &Settings::autoUpdateApp);
         y += rh;
-        toggle(row(L""), y, L"update yt-dlp, FFmpeg and Deno (never while they are working)", s.autoUpdateDeps, [upd] { upd([](Settings& st) { st.autoUpdateDeps = !st.autoUpdateDeps; }); });
+        toggle(row(L""), y, L"update yt-dlp, FFmpeg and Deno (never while they are working)", &Settings::autoUpdateDeps);
         y += rh;
-        toggle(row(L""), y, L"try the yt-dlp nightly build after an extraction failure", s.nightlyFallback, [upd] { upd([](Settings& st) { st.nightlyFallback = !st.nightlyFallback; }); });
+        toggle(row(L""), y, L"try the yt-dlp nightly build after an extraction failure", &Settings::nightlyFallback);
         y += rh;
     }
     section(L"DATA");
@@ -2199,10 +2009,7 @@ void MainWindow::buildSettings(RECT a) {
     int contentH = y - y0;
     int maxOff = std::max<int>(0, contentH - (view.bottom - view.top));
     settingsScroll_ = std::clamp(settingsScroll_, 0, maxOff);
-    scrollbar(view, settingsScroll_, contentH, [this](int to) {
-        settingsScroll_ = to;
-        relayout();
-    });
+    scrollbar(view, settingsScroll_, contentH, [this](int to) { settingsScroll_ = to; });
     // The region goes first in hit order for wheel only (items above take clicks).
     Item r;
     r.kind = K_Region;

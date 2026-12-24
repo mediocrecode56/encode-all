@@ -345,6 +345,12 @@ bool parse(const std::string& text, Value& out, std::string* err) {
     return ok;
 }
 
+Value load(const std::wstring& path) {
+    std::string text;
+    Value v;
+    return readFile(path, text) && parse(text, v) ? v : Value();
+}
+
 std::string dump(const Value& v, bool pretty) {
     std::string o;
     write(o, v, pretty, 0);

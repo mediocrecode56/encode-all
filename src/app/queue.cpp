@@ -9,18 +9,26 @@
 namespace ea {
 
 const wchar_t* stateName(TaskState s) {
-    switch (s) {
-        case TaskState::Waiting: return L"waiting";
-        case TaskState::Running: return L"running";
-        case TaskState::Paused: return L"paused";
-        case TaskState::Done: return L"done";
-        case TaskState::Failed: return L"failed";
-        case TaskState::Canceled: return L"canceled";
-    }
-    return L"";
+    static const wchar_t* names[] = {L"waiting", L"running", L"paused", L"done", L"failed", L"canceled"};
+    return names[(int)s];
 }
 
 static std::wstring queuePath() { return joinPath(dataDir(), L"queue.json"); }
+static const wchar_t* kPausedStage = L"paused (resume continues)";
+
+// What queue.json keeps of a task (see json::Save and json::Load).
+template <class T, class F> static void fields(T& t, F&& f) {
+    f("kind", t.kind, 0, 2);
+    f("state", t.state, 0, 5);
+    f("title", t.title);
+    f("spec", t.spec);
+    f("output", t.output);
+    f("error", t.error);
+    f("hint", t.hint);
+    f("result", t.result);
+    f("attempts", t.attempts);
+    f("cls", t.cls, 0, 2);
+}
 
 // ---------- RunCtx ----------
 
@@ -118,25 +126,14 @@ void Queue::shutdown() {
 }
 
 void Queue::load() {
-    std::string text;
-    json::Value v;
-    if (!readFile(queuePath(), text) || !json::parse(text, v)) return;
+    const json::Value v = json::load(queuePath());
     for (auto& o : v["tasks"].a) {
         if (o["spec"]["_remove"].boolean()) continue;  // 1.0.13 and earlier: removed while the app was closing
         auto t = std::make_unique<Task>();
         t->id = nextId_++;
-        t->kind = (TaskKind)std::clamp((int)o["kind"].num(0), 0, 2);
-        t->state = (TaskState)std::clamp((int)o["state"].num(0), 0, 5);
+        fields(*t, json::Load{o});
         if (t->state == TaskState::Running) t->state = TaskState::Waiting;  // interrupted: resume
-        t->title = o["title"].wstr();
-        t->spec = o["spec"];
-        t->output = o["output"].wstr();
-        t->error = o["error"].wstr();
-        t->hint = o["hint"].wstr();
-        t->result = o["result"].wstr();
-        t->attempts = (int)o["attempts"].num(0);
-        t->cls = (QualityClass)std::clamp((int)o["cls"].num(0), 0, 2);
-        if (t->state == TaskState::Paused) t->stage = L"paused (resume continues)";
+        if (t->state == TaskState::Paused) t->stage = kPausedStage;
         tasks_.push_back(std::move(t));
     }
 }
@@ -150,19 +147,10 @@ void Queue::persist() {
         dirty_ = false;  // a change made while this is written saves again
         for (auto& t : tasks_) {
             if (t->state == TaskState::Canceled || t->removeWanted) continue;
-            json::Value o = json::Value::object();
-            o.set("kind", (int)t->kind);
-            TaskState s = t->state == TaskState::Running ? TaskState::Waiting : t->state;
-            o.set("state", (int)s);
-            o.set("title", t->title);
-            o.set("spec", t->spec);
-            o.set("output", t->output);
-            o.set("error", t->error);
-            o.set("hint", t->hint);
-            o.set("result", t->result);
-            o.set("attempts", t->attempts);
-            o.set("cls", (int)t->cls);
-            arr.push(std::move(o));
+            json::Save o;
+            fields(*t, o);
+            if (t->state == TaskState::Running) o("state", TaskState::Waiting);
+            arr.push(std::move(o.v));
         }
     }
     root.set("version", 1);
@@ -180,11 +168,21 @@ void Queue::change(const std::function<void()>& f) {
     if (notify_) notify_();
 }
 
+void Queue::changeOne(uint64_t id, const std::function<void(Task&)>& f) {
+    change([&] {
+        if (Task* t = find(id)) f(*t);
+    });
+}
+
 void Queue::changeAll(TaskKind kind, const std::function<void(Task&)>& f) {
     change([&] {
         for (auto& t : tasks_)
             if (t->kind == kind) f(*t);
     });
+}
+
+void Queue::eraseIf(const std::function<bool(Task&)>& f) {
+    change([&] { tasks_.remove_if([&](const std::unique_ptr<Task>& t) { return f(*t); }); });
 }
 
 uint64_t Queue::addOne(NewTask&& n) {
@@ -197,11 +195,7 @@ uint64_t Queue::addOne(NewTask&& n) {
     return tasks_.back()->id;
 }
 
-uint64_t Queue::add(TaskKind kind, const std::wstring& title, const json::Value& spec) {
-    uint64_t id = 0;
-    change([&] { id = addOne({kind, title, spec}); });
-    return id;
-}
+uint64_t Queue::add(TaskKind kind, const std::wstring& title, const json::Value& spec) { return add(std::vector<NewTask>{{kind, title, spec}}); }
 
 uint64_t Queue::add(std::vector<NewTask> tasks) {
     uint64_t first = 0;
@@ -298,46 +292,32 @@ bool Queue::removeOne(Task& t) {
 }
 
 void Queue::pause(uint64_t id) {
-    change([&] {
-        if (Task* t = find(id)) pauseOne(*t);
-    });
+    changeOne(id, [this](Task& t) { pauseOne(t); });
 }
 
 void Queue::resume(uint64_t id) {
-    change([&] {
-        if (Task* t = find(id)) resumeOne(*t);
-    });
+    changeOne(id, [this](Task& t) { resumeOne(t); });
+}
+
+void Queue::retry(uint64_t id) {
+    changeOne(id, [this](Task& t) { retryOne(t); });
 }
 
 void Queue::cancel(uint64_t id) {
-    change([&] {
-        Task* t = find(id);
-        if (!t) return;
-        if (t->live() && (t->state == TaskState::Running || t->state == TaskState::Paused)) {
-            t->cancel = true;
-            if (t->proc) t->proc->kill();
-        } else if (t->state == TaskState::Waiting || t->state == TaskState::Paused || t->state == TaskState::Failed) {
-            t->state = TaskState::Canceled;
-            t->stage = L"canceled";
-            discardLater(*t, true);
+    changeOne(id, [this](Task& t) {
+        if (t.live() && (t.state == TaskState::Running || t.state == TaskState::Paused)) {
+            t.cancel = true;
+            if (t.proc) t.proc->kill();
+        } else if (t.state == TaskState::Waiting || t.state == TaskState::Paused || t.state == TaskState::Failed) {
+            t.state = TaskState::Canceled;
+            t.stage = L"canceled";
+            discardLater(t, true);
         }
     });
 }
 
-void Queue::retry(uint64_t id) {
-    change([&] {
-        if (Task* t = find(id)) retryOne(*t);
-    });
-}
-
 void Queue::remove(uint64_t id) {
-    change([&] {
-        for (auto it = tasks_.begin(); it != tasks_.end(); ++it)
-            if ((*it)->id == id) {
-                if (removeOne(**it)) tasks_.erase(it);
-                return;
-            }
-    });
+    eraseIf([&](Task& t) { return t.id == id && removeOne(t); });
 }
 
 // A task that ended a moment ago may still wait for the scheduler to join its thread: it goes then.
@@ -348,11 +328,11 @@ bool Queue::clearOne(Task& t) {
 }
 
 void Queue::clearFinished(TaskKind kind) {
-    change([&] { tasks_.remove_if([&](const std::unique_ptr<Task>& t) { return t->kind == kind && clearOne(*t); }); });
+    eraseIf([&](Task& t) { return t.kind == kind && clearOne(t); });
 }
 
 void Queue::clearFinished(const std::vector<uint64_t>& ids) {
-    change([&] { tasks_.remove_if([&](const std::unique_ptr<Task>& t) { return std::find(ids.begin(), ids.end(), t->id) != ids.end() && clearOne(*t); }); });
+    eraseIf([&](Task& t) { return std::find(ids.begin(), ids.end(), t.id) != ids.end() && clearOne(t); });
 }
 
 void Queue::pauseAll(TaskKind kind) {
@@ -370,7 +350,7 @@ int Queue::retryFailed(TaskKind kind) {
 }
 
 void Queue::removeAll(TaskKind kind) {
-    change([&] { tasks_.remove_if([&](const std::unique_ptr<Task>& t) { return t->kind == kind && removeOne(*t); }); });
+    eraseIf([&](Task& t) { return t.kind == kind && removeOne(t); });
 }
 
 std::vector<TaskView> Queue::snapshot() {
@@ -413,10 +393,8 @@ bool Queue::busy() const {
 }
 
 void Queue::kick() {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        wake_ = true;
-    }
+    std::lock_guard<std::mutex> lk(mu_);
+    wake_ = true;
     cv_.notify_all();
 }
 
@@ -496,47 +474,38 @@ void Queue::runTask(Task* t) {
         t->ended = true;
         t->speed.clear();
         t->eta = -1;
+        auto end = [&](TaskState s, const std::wstring& stage) {
+            t->state = s;
+            t->stage = stage;
+            t->progress = s == TaskState::Done ? 1 : -1;
+        };
         if (r.ok) {  // finished, even if a cancel or the app's end came in its last moments
-            t->state = TaskState::Done;
-            t->stage = L"done";
-            t->progress = 1;
+            end(TaskState::Done, L"done");
             t->result = r.result;
         } else if (t->interrupted) {
             // App shutdown: keep the task (a paused one stays paused) so the next start continues it.
-            t->state = t->state == TaskState::Paused || t->pauseWanted ? TaskState::Paused : TaskState::Waiting;
-            t->stage = t->state == TaskState::Paused ? L"paused (resume continues)" : L"interrupted, resumes";
-            t->progress = -1;
+            if (t->state == TaskState::Paused) t->pauseWanted = true;
+            end(TaskState::Waiting, L"interrupted, resumes");
         } else if (t->cancel) {
-            t->state = TaskState::Canceled;
-            t->stage = L"canceled";
-            t->progress = -1;
+            end(TaskState::Canceled, L"canceled");
             discardLater(*t, true);
         } else if (r.retryNow) {
-            t->state = TaskState::Waiting;
+            end(TaskState::Waiting, L"retrying");
             t->attempts++;
-            t->stage = L"retrying";
-            t->progress = -1;
             t->error = r.error;
         } else if (r.retryAfterMs > 0 && t->autoRetries < 2) {
+            end(TaskState::Waiting, L"retrying in " + std::to_wstring(r.retryAfterMs / 1000) + L" s");
             t->autoRetries++;
             t->attempts++;
-            t->state = TaskState::Waiting;
             t->retryAt = (int64_t)GetTickCount64() + r.retryAfterMs;
-            t->stage = L"retrying in " + std::to_wstring(r.retryAfterMs / 1000) + L" s";
-            t->progress = -1;
             t->error = r.error;
             t->hint = r.hint;
         } else {
-            t->state = TaskState::Failed;
-            t->stage = L"failed";
+            end(TaskState::Failed, L"failed");
             t->error = r.error.empty() ? L"Failed" : r.error;
             t->hint = r.hint;
-            t->progress = -1;
         }
-        if (t->state == TaskState::Waiting && t->pauseWanted) {  // a pause asked for before the retry holds it
-            t->state = TaskState::Paused;
-            t->stage = L"paused (resume continues)";
-        }
+        if (t->state == TaskState::Waiting && t->pauseWanted) end(TaskState::Paused, kPausedStage);  // a pause asked for before the retry holds it
         if (t->state == TaskState::Done && !t->result.empty()) t->log.push_back(L"done: " + t->result);
         if (t->state == TaskState::Failed) t->log.push_back(L"failed: " + t->error + (t->hint.empty() ? L"" : L"  (" + t->hint + L")"));
         dirty_ = wake_ = true;

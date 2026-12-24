@@ -97,14 +97,7 @@ struct Menu {
         done = true;
     }
 
-    void paint(HDC dc) {
-        RECT rc;
-        GetClientRect(hwnd, &rc);
-        HDC m = CreateCompatibleDC(dc);
-        HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
-        HGDIOBJ oldBmp = SelectObject(m, bmp);
-        Painter p(m, *theme, *fonts);
-        p.fill(rc, theme->bg);
+    void paint(Painter& p, const RECT& rc) const {
         bool scrollable = contentH > viewH;
         int right = rc.right - 1 - (scrollable ? S(6) : 0);
         for (size_t i = 0; i < items->size(); i++) {
@@ -132,31 +125,18 @@ struct Menu {
             int ty = S(4) + (track - th) * scroll / std::max(1, contentH - viewH);
             p.fill(RECT{rc.right - S(5), ty, rc.right - S(2), ty + th}, theme->line);
         }
-        p.frame(rc, theme->line);
-        BitBlt(dc, 0, 0, rc.right, rc.bottom, m, 0, 0, SRCCOPY);
-        SelectObject(m, oldBmp);
-        DeleteObject(bmp);
-        DeleteDC(m);
     }
 };
 
 LRESULT CALLBACK menuProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     Menu* mn = (Menu*)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (!mn) return DefWindowProcW(h, msg, w, l);
     switch (msg) {
-        case WM_NCCREATE:
-            SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW*)l)->lpCreateParams);
-            break;
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
         case WM_ERASEBKGND: return 1;
-        case WM_PAINT: {
-            PAINTSTRUCT ps;
-            HDC dc = BeginPaint(h, &ps);
-            if (mn) mn->paint(dc);
-            EndPaint(h, &ps);
-            return 0;
-        }
+        case WM_PAINT: paintBuffered(h, *mn->theme, *mn->fonts, [mn](Painter& p, HDC, const RECT& rc) { mn->paint(p, rc); }); return 0;
         case WM_CAPTURECHANGED:
-            if (mn && !mn->done && (HWND)l != h) mn->finish(-1);
+            if (!mn->done && (HWND)l != h) mn->finish(-1);
             return 0;
         case WM_SETCURSOR:
             SetCursor(LoadCursor(nullptr, IDC_ARROW));
@@ -174,17 +154,6 @@ int runMenu(HWND owner, const RECT& anchor, const std::vector<std::wstring>& ite
 int runMenu(HWND owner, const RECT& anchor, const std::vector<std::wstring>& items, const std::vector<int>& checked, const Theme& theme, const Fonts& fonts,
             int dpi) {
     if (items.empty()) return -1;
-    static bool registered = false;
-    HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(owner, GWLP_HINSTANCE);
-    if (!registered) {
-        WNDCLASSEXW wc{sizeof wc};
-        wc.lpfnWndProc = menuProc;
-        wc.hInstance = inst;
-        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-        wc.lpszClassName = kMenuClass;
-        RegisterClassExW(&wc);
-        registered = true;
-    }
     Menu mn;
     mn.items = &items;
     mn.theme = &theme;
@@ -202,13 +171,7 @@ int runMenu(HWND owner, const RECT& anchor, const std::vector<std::wstring>& ite
     // Width: the widest label (bold for the checked one), at least the control's width.
     HDC dc = GetDC(owner);
     int textW = 0;
-    for (size_t i = 0; i < items.size(); i++) {
-        HGDIOBJ old = SelectObject(dc, mn.isChecked((int)i) || mn.head((int)i) ? fonts.bold : fonts.normal);
-        SIZE sz{};
-        GetTextExtentPoint32W(dc, items[i].c_str(), (int)items[i].size(), &sz);
-        SelectObject(dc, old);
-        textW = std::max<int>(textW, sz.cx);
-    }
+    for (int i = 0; i < (int)items.size(); i++) textW = std::max(textW, textWidth(dc, mn.isChecked(i) || mn.head(i) ? fonts.bold : fonts.normal, items[i]));
     ReleaseDC(owner, dc);
     MONITORINFO mi{sizeof mi};
     GetMonitorInfoW(MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST), &mi);
@@ -231,7 +194,7 @@ int runMenu(HWND owner, const RECT& anchor, const std::vector<std::wstring>& ite
     mn.width = w;
     mn.viewH = h;
     mn.reveal(mn.firstCheck());
-    HWND hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kMenuClass, L"", WS_POPUP, x, y, w, h, owner, nullptr, inst, &mn);
+    HWND hw = openPopup(owner, kMenuClass, L"", menuProc, WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, RECT{x, y, x + w, y + h}, &mn);
     if (!hw) return -1;
     mn.hwnd = hw;
     ShowWindow(hw, SW_SHOWNOACTIVATE);
@@ -239,11 +202,7 @@ int runMenu(HWND owner, const RECT& anchor, const std::vector<std::wstring>& ite
     SetCapture(hw);
     WheelTravel wheel;
     MSG m;
-    while (!mn.done) {
-        if (!GetMessageW(&m, nullptr, 0, 0)) {
-            PostQuitMessage((int)m.wParam);
-            break;
-        }
+    while (!mn.done && nextMessage(m)) {
         switch (m.message) {
             case WM_KEYDOWN:
             case WM_SYSKEYDOWN:
@@ -346,7 +305,7 @@ struct Confirm {
     int focus = 0, hover = -1, pressed = -1;  // 0 cancel, 1 confirm
     RECT btn[2] = {};
     RECT msgRect{}, picture{};
-    HBITMAP frame = nullptr;
+    Picture frame;
     std::wstring frameError;
     bool preview = false, loading = false;
     bool done = false, result = false, next = false;
@@ -361,34 +320,22 @@ struct Confirm {
             if (PtInRect(&btn[i], p)) return i;
         return -1;
     }
-    void paint(HWND h, HDC dc) {
-        RECT rc;
-        GetClientRect(h, &rc);
-        HDC m = CreateCompatibleDC(dc);
-        HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
-        HGDIOBJ old = SelectObject(m, bmp);
-        Painter p(m, *theme, *fonts);
-        p.fill(rc, theme->bg);
+    void paint(Painter& p, HDC m, const RECT& rc) const {
         int pad = S(20);
+        auto wrapped = [&](const std::wstring& s, RECT r, COLORREF c, UINT align) {
+            HGDIOBJ old = SelectObject(m, fonts->normal);
+            SetTextColor(m, c);
+            DrawTextW(m, s.c_str(), (int)s.size(), &r, DT_WORDBREAK | DT_NOPREFIX | align);
+            SelectObject(m, old);
+        };
         p.text(RECT{pad, pad, rc.right - pad, pad + fonts->lineH}, *title, theme->ink, fonts->big);
-        HGDIOBJ of = SelectObject(m, fonts->normal);
-        SetTextColor(m, theme->ink);
-        RECT mr = msgRect;
-        DrawTextW(m, message->c_str(), (int)message->size(), &mr, DT_WORDBREAK | DT_NOPREFIX);
-        SelectObject(m, of);
+        wrapped(*message, msgRect, theme->ink, DT_LEFT);
         if (preview) {
             p.frame(picture, theme->line);
-            if (frame) {
-                RECT inner{picture.left + 1, picture.top + 1, picture.right - 1, picture.bottom - 1};
-                p.bitmap(frame, inner);
-            } else {
-                RECT inner{picture.left + pad, picture.top + pad, picture.right - pad, picture.bottom - pad};
-                HGDIOBJ oldFont = SelectObject(m, fonts->normal);
-                SetTextColor(m, theme->mid);
-                const std::wstring label = loading ? L"Rendering a frame…" : frameError;
-                DrawTextW(m, label.c_str(), (int)label.size(), &inner, DT_WORDBREAK | DT_NOPREFIX | DT_CENTER);
-                SelectObject(m, oldFont);
-            }
+            const int in = frame ? 1 : pad;
+            const RECT inner{picture.left + in, picture.top + in, picture.right - in, picture.bottom - in};
+            if (frame) p.bitmap(frame.get(), inner);
+            else wrapped(loading ? L"Rendering a frame…" : frameError, inner, theme->mid, DT_CENTER);
         }
         for (int i = 0; i < 2; i++) {
             // The focused button is inverted; the other is a framed box that fills on hover.
@@ -399,79 +346,49 @@ struct Confirm {
             p.frame(btn[i], filled ? theme->ink : disabled ? theme->rule : hover == i ? theme->mid : theme->line);
             p.text(btn[i], *labels[i], filled ? theme->bg : disabled ? theme->dim : theme->ink, fonts->bold, DT_CENTER);
         }
-        p.frame(rc, theme->line);
-        BitBlt(dc, 0, 0, rc.right, rc.bottom, m, 0, 0, SRCCOPY);
-        SelectObject(m, old);
-        DeleteObject(bmp);
-        DeleteDC(m);
     }
 };
 
 LRESULT CALLBACK confirmProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     Confirm* c = (Confirm*)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (!c) return DefWindowProcW(h, msg, w, l);
+    POINT p{(short)LOWORD(l), (short)HIWORD(l)};
+    auto change = [h](int& v, int to) {
+        if (std::exchange(v, to) != to) InvalidateRect(h, nullptr, FALSE);
+    };
     switch (msg) {
-        case WM_NCCREATE: SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW*)l)->lpCreateParams); break;
         case WM_ERASEBKGND: return 1;
-        case WM_PAINT: {
-            PAINTSTRUCT ps;
-            HDC dc = BeginPaint(h, &ps);
-            if (c) c->paint(h, dc);
-            EndPaint(h, &ps);
-            return 0;
-        }
+        case WM_PAINT: paintBuffered(h, *c->theme, *c->fonts, [c](Painter& p, HDC m, const RECT& rc) { c->paint(p, m, rc); }); return 0;
         case WM_NCHITTEST: {  // drag anywhere outside the buttons
             LRESULT r = DefWindowProcW(h, msg, w, l);
-            POINT p{(short)LOWORD(l), (short)HIWORD(l)};
             ScreenToClient(h, &p);
-            return r == HTCLIENT && c && c->at(p) < 0 ? HTCAPTION : r;
+            return r == HTCLIENT && c->at(p) < 0 ? HTCAPTION : r;
         }
         case WM_MOUSEMOVE: {
-            if (!c) break;
-            int i = c->at(POINT{(short)LOWORD(l), (short)HIWORD(l)});
-            if (i != c->hover) {
-                c->hover = i;
-                InvalidateRect(h, nullptr, FALSE);
-            }
+            change(c->hover, c->at(p));
             TRACKMOUSEEVENT te{sizeof te, TME_LEAVE, h, 0};
             TrackMouseEvent(&te);
-            SetCursor(LoadCursor(nullptr, i >= 0 ? IDC_HAND : IDC_ARROW));
+            SetCursor(LoadCursor(nullptr, c->hover >= 0 ? IDC_HAND : IDC_ARROW));
             return 0;
         }
-        case WM_MOUSELEAVE:
-            if (c && c->hover >= 0) {
-                c->hover = -1;
-                InvalidateRect(h, nullptr, FALSE);
-            }
-            return 0;
+        case WM_MOUSELEAVE: change(c->hover, -1); return 0;
         case WM_LBUTTONDOWN:
-            if (c) {
-                c->pressed = c->at(POINT{(short)LOWORD(l), (short)HIWORD(l)});
-                if (c->pressed >= 0) SetCapture(h);
-                InvalidateRect(h, nullptr, FALSE);
-            }
+            change(c->pressed, c->at(p));
+            if (c->pressed >= 0) SetCapture(h);
             return 0;
-        case WM_LBUTTONUP:
-            if (c) {
-                int i = c->at(POINT{(short)LOWORD(l), (short)HIWORD(l)});
-                int was = c->pressed;
-                c->pressed = -1;
-                ReleaseCapture();
-                InvalidateRect(h, nullptr, FALSE);
-                if (i >= 0 && i == was) c->choose(i);
-            }
+        case WM_LBUTTONUP: {
+            const int was = c->pressed;
+            change(c->pressed, -1);
+            ReleaseCapture();
+            if (was >= 0 && c->at(p) == was) c->choose(was);
             return 0;
+        }
         case WM_KEYDOWN:
-            if (!c) break;
             if (w == VK_ESCAPE) c->done = true;
             else if (w == VK_RETURN || w == VK_SPACE) c->choose(c->focus);
-            else if (w == VK_LEFT || w == VK_RIGHT || w == VK_TAB) {
-                c->focus = 1 - c->focus;
-                InvalidateRect(h, nullptr, FALSE);
-            }
+            else if (w == VK_LEFT || w == VK_RIGHT || w == VK_TAB) change(c->focus, 1 - c->focus);
             return 0;
-        case WM_CLOSE:
-            if (c) c->done = true;
-            return 0;
+        case WM_CLOSE: c->done = true; return 0;
         case WM_SETCURSOR:
             if (LOWORD(l) == HTCLIENT) return TRUE;
             break;
@@ -479,21 +396,8 @@ LRESULT CALLBACK confirmProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, msg, w, l);
 }
 
-using RenderFrame = std::function<std::pair<HBITMAP, std::wstring>(const std::atomic<bool>&)>;
-
 bool runDialog(HWND owner, const std::wstring& title, const std::wstring& message, const std::wstring& confirm, const std::wstring& cancel,
                const Theme& theme, const Fonts& fonts, int dpi, int pictureW = 0, int pictureH = 0, const RenderFrame& render = {}) {
-    static bool registered = false;
-    HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(owner, GWLP_HINSTANCE);
-    if (!registered) {
-        WNDCLASSEXW wc{sizeof wc};
-        wc.lpfnWndProc = confirmProc;
-        wc.hInstance = inst;
-        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-        wc.lpszClassName = kConfirmClass;
-        RegisterClassExW(&wc);
-        registered = true;
-    }
     Confirm c;
     c.title = &title;
     c.message = &message;
@@ -503,9 +407,7 @@ bool runDialog(HWND owner, const std::wstring& title, const std::wstring& messag
     c.fonts = &fonts;
     c.dpi = dpi;
     c.preview = c.loading = (bool)render;
-    MONITORINFO mi{sizeof mi};
-    GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &mi);
-    RECT work = mi.rcWork;
+    const RECT work = workArea(owner);
     int pad = c.S(20), w = c.S(c.preview ? 920 : 440);
     w = std::min<int>(w, work.right - work.left);
     int imageW = 0, imageH = 0;
@@ -522,14 +424,8 @@ bool runDialog(HWND owner, const std::wstring& title, const std::wstring& messag
     HGDIOBJ old = SelectObject(dc, fonts.normal);
     RECT mr{pad, 0, w - pad, 0};
     DrawTextW(dc, message.c_str(), (int)message.size(), &mr, DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
-    int bw = 0;
-    SelectObject(dc, fonts.bold);
-    for (auto* s : {&confirm, &cancel}) {
-        SIZE sz{};
-        GetTextExtentPoint32W(dc, s->c_str(), (int)s->size(), &sz);
-        bw = std::max<int>(bw, sz.cx + c.S(32));
-    }
     SelectObject(dc, old);
+    const int bw = std::max(textWidth(dc, fonts.bold, confirm), textWidth(dc, fonts.bold, cancel)) + c.S(32);
     ReleaseDC(owner, dc);
     int msgTop = pad + fonts.lineH + c.S(6);
     int msgH = mr.bottom - mr.top;
@@ -542,20 +438,11 @@ bool runDialog(HWND owner, const std::wstring& title, const std::wstring& messag
     int bh = fonts.lineH;
     c.btn[1] = RECT{w - pad - bw, by, w - pad, by + bh};
     c.btn[0] = RECT{c.btn[1].left - c.S(8) - bw, by, c.btn[1].left - c.S(8), by + bh};
-    int h = by + bh + pad;
-    RECT orc;
-    GetWindowRect(owner, &orc);
-    int x = (orc.left + orc.right - w) / 2, y = (orc.top + orc.bottom - h) / 2;
-    x = std::clamp<int>(x, work.left, std::max<int>(work.left, work.right - w));
-    y = std::clamp<int>(y, work.top, std::max<int>(work.top, work.bottom - h));
-    HWND hw = CreateWindowExW(WS_EX_TOOLWINDOW, kConfirmClass, title.c_str(), WS_POPUP, x, y, w, h, owner, nullptr, inst, &c);
+    HWND hw = openPopup(owner, kConfirmClass, title, confirmProc, WS_EX_TOOLWINDOW, centredOver(owner, w, by + bh + pad), &c);
     if (!hw) return false;
-    EnableWindow(owner, FALSE);
-    ShowWindow(hw, SW_SHOW);
-    SetForegroundWindow(hw);
-    SetFocus(hw);
+    beginModal(owner, hw);
     std::atomic<bool> stop{false};
-    std::pair<HBITMAP, std::wstring> frame;
+    RenderFrame::result_type frame;
     std::mutex frameMu;
     std::thread worker;
     auto renderNext = [&] {
@@ -574,16 +461,10 @@ bool runDialog(HWND owner, const std::wstring& title, const std::wstring& messag
     };
     if (render) renderNext();
     MSG m;
-    while (!c.done) {
-        BOOL got = GetMessageW(&m, nullptr, 0, 0);
-        if (got <= 0) {
-            if (!got) PostQuitMessage((int)m.wParam);
-            break;
-        }
+    while (!c.done && nextMessage(m)) {
         if (m.hwnd == hw && m.message == kFrameReady) {
             std::lock_guard<std::mutex> lk(frameMu);
-            if (c.frame) DeleteObject(c.frame);
-            c.frame = std::exchange(frame.first, nullptr);
+            c.frame = std::move(frame.first);
             c.frameError = std::move(frame.second);
             c.loading = false;
             InvalidateRect(hw, nullptr, FALSE);
@@ -594,12 +475,8 @@ bool runDialog(HWND owner, const std::wstring& title, const std::wstring& messag
         if (c.next && !c.done) renderNext();
     }
     stop = true;
-    EnableWindow(owner, TRUE);  // before the dialog goes: Windows then activates the owner, not another program
-    DestroyWindow(hw);
+    endModal(owner, hw);
     if (worker.joinable()) worker.join();
-    if (frame.first) DeleteObject(frame.first);
-    if (c.frame) DeleteObject(c.frame);
-    SetForegroundWindow(owner);
     return c.result;
 }
 

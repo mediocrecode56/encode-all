@@ -17,6 +17,7 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#include <tuple>
 
 #include "../core/process.h"
 #include "../core/util.h"
@@ -50,9 +51,12 @@ std::wstring clockText(double t, int decimals) {
 // Keyframes read in this editor session, by file: coming back to a clip is instant, and the next clip's are
 // read ahead while you work on this one.
 struct KeyCache {
+    struct Entry {
+        std::vector<double> at;
+        std::wstring err;  // why there are none
+    };
     std::mutex mu;
-    std::map<std::wstring, std::vector<double>> keys;
-    std::map<std::wstring, std::wstring> errs;
+    std::map<std::wstring, Entry> keys;
 };
 
 struct KeyJob {
@@ -78,37 +82,32 @@ struct Workers {
     bool frameWanted = false;
     double frameAt = 0;
     long long frameSeq = 0, frameDoneSeq = 0;  // requests made, and the one the last picture answered
-    HBITMAP frameBmp = nullptr;
+    Picture frameBmp;
     std::wstring frameErr;
     bool frameReady = false;
     // filmstrip (keys in ms)
     std::vector<long long> thumbWant;
     std::set<long long> thumbTried;
-    std::vector<std::pair<long long, HBITMAP>> thumbDone;
-    // keyframes
-    std::vector<double> keys;
-    std::wstring keysErr;
-    bool keysDone = false;
+    std::vector<std::pair<long long, Picture>> thumbDone;
+    bool keysDone = false;  // this clip's keyframes are in the cache
     std::vector<std::thread> threads;
 
-    std::pair<HBITMAP, std::wstring> grab(double at, int w, int h, bool accurate) {
+    std::pair<Picture, std::wstring> grab(double at, int w, int h, bool accurate) {
         std::vector<std::wstring> a{L"-hide_banner", L"-nostdin", L"-v", L"error"};
         if (!accurate) a.push_back(L"-noaccurate_seek");
         a.insert(a.end(), {L"-ss", fmtFixed(std::max(0.0, at), 4), L"-i", path, L"-map", L"0:" + std::to_wstring(vidx), L"-frames:v", L"1", L"-vf",
                            L"scale=" + std::to_wstring(w) + L":" + std::to_wstring(h) + L":flags=bicubic,setsar=1", L"-pix_fmt", L"bgra", L"-f",
                            L"rawvideo", L"pipe:1"});
-        ProcOpts opts;
-        opts.lowPriority = true;
-        deps->acquire(Dep::FFmpeg);
-        Capture c = runCapture(deps->ffmpeg(), a, opts, 30000, &stop);
-        deps->release(Dep::FFmpeg);
+        Hold hold(*deps, {Dep::FFmpeg});
+        Capture c = runCapture(deps->ffmpeg(), a, {.lowPriority = true}, 30000, &stop);
         if (stop) return {};
         if (c.code == 0 && c.out.empty()) return {nullptr, L"No picture here (past the last frame)."};
         if (c.code != 0 || c.out.size() != (size_t)w * h * 4)
             return {nullptr, c.timedOut ? L"The frame took too long to decode." : !c.startError.empty() ? c.startError
                                          : !c.err.empty() ? widen(trim(c.err).substr(0, 200)) : L"No frame could be decoded."};
-        HBITMAP b = bitmapFromBgra(c.out.data(), w, h);
-        return {b, b ? L"" : L"Could not allocate the picture."};
+        Picture b = bitmapFromBgra(c.out.data(), w, h);
+        const wchar_t* error = b ? L"" : L"Could not allocate the picture.";
+        return {std::move(b), error};
     }
 
     void frameLoop() {
@@ -124,15 +123,10 @@ struct Workers {
                 frameWanted = false;
             }
             auto r = grab(t, picW, picH, true);
-            if (stop) {
-                if (r.first) DeleteObject(r.first);
-                return;
-            }
+            if (stop) return;
             {
                 std::lock_guard<std::mutex> lk(mu);
-                if (frameBmp) DeleteObject(frameBmp);
-                frameBmp = r.first;
-                frameErr = r.second;
+                std::tie(frameBmp, frameErr) = std::move(r);
                 frameDoneSeq = seq;
                 frameReady = true;
             }
@@ -157,13 +151,10 @@ struct Workers {
             }
             // The keyframe at or before the key: a fast seek lands on it without decoding a whole GOP.
             auto r = grab(key / 1000.0 + 0.0008, thumbW, thumbH, false);
-            if (stop) {
-                if (r.first) DeleteObject(r.first);
-                return;
-            }
+            if (stop) return;
             {
                 std::lock_guard<std::mutex> lk(mu);
-                thumbDone.push_back({key, r.first});
+                thumbDone.push_back({key, std::move(r.first)});
             }
             PostMessageW(hwnd, kThumbMsg, 0, 0);
         }
@@ -175,30 +166,22 @@ struct Workers {
             std::lock_guard<std::mutex> lk(cache->mu);
             if (cache->keys.count(j.path)) return true;
         }
-        ProcOpts opts;
-        opts.lowPriority = true;
-        deps->acquire(Dep::FFmpeg);
+        Hold hold(*deps, {Dep::FFmpeg});
         Capture c = runCapture(deps->ffprobe(), {L"-v", L"error", L"-select_streams", std::to_wstring(j.vidx), L"-show_entries", L"packet=pts_time,flags", L"-of",
-                                                 L"csv=p=0", j.path}, opts, 900000, &stop);
-        deps->release(Dep::FFmpeg);
+                                                 L"csv=p=0", j.path}, {.lowPriority = true}, 900000, &stop);
         if (stop) return false;
-        std::vector<double> k = parseKeyframes(c.out, j.startTime);
-        std::wstring e;
-        if (c.code != 0 || k.empty())
-            e = c.timedOut ? L"reading the keyframes took too long" : !c.err.empty() ? widen(trim(c.err).substr(0, 160)) : L"no keyframes were found";
+        KeyCache::Entry k{parseKeyframes(c.out, j.startTime), L""};
+        if (c.code != 0 || k.at.empty())
+            k.err = c.timedOut ? L"reading the keyframes took too long" : !c.err.empty() ? widen(trim(c.err).substr(0, 160)) : L"no keyframes were found";
         std::lock_guard<std::mutex> lk(cache->mu);
         cache->keys[j.path] = std::move(k);
-        cache->errs[j.path] = e;
         return true;
     }
 
     void keyLoop() {
         if (!readKeys({path, vidx, startTime})) return;
         {
-            std::lock_guard<std::mutex> lk(cache->mu);
-            std::lock_guard<std::mutex> lk2(mu);
-            keys = cache->keys[path];
-            keysErr = cache->errs[path];
+            std::lock_guard<std::mutex> lk(mu);
             keysDone = true;
         }
         PostMessageW(hwnd, kKeysMsg, 0, 0);
@@ -221,11 +204,6 @@ struct Workers {
         for (auto& t : threads)
             if (t.joinable()) t.join();
         threads.clear();
-        if (frameBmp) DeleteObject(frameBmp);
-        frameBmp = nullptr;
-        for (auto& d : thumbDone)
-            if (d.second) DeleteObject(d.second);
-        thumbDone.clear();
     }
     ~Workers() { finish(); }
 };
@@ -247,7 +225,7 @@ struct Player {
     Process vp, ap;
     // the frame to show next
     std::mutex mu;
-    HBITMAP pending = nullptr;
+    Picture pending;
     double pendingT = 0;
     std::wstring err;
     // clock
@@ -349,11 +327,10 @@ struct Player {
             double e = elapsed();
             bool show = e - due < 1.5 / fps || e - lastShown > 0.12;  // a late frame is skipped, unless none was shown lately
             if (show && !stop) {
-                HBITMAP b = bitmapFromBgra(acc.data() + off, w, h);
+                Picture b = bitmapFromBgra(acc.data() + off, w, h);
                 {
                     std::lock_guard<std::mutex> lk(mu);
-                    if (pending) DeleteObject(pending);
-                    pending = b;
+                    pending = std::move(b);
                     pendingT = t;
                 }
                 lastShown = e;
@@ -367,9 +344,8 @@ struct Player {
     void run() {
         timeBeginPeriod(1);
         QueryPerformanceFrequency(&freq);
-        deps->acquire(Dep::FFmpeg);
-        ProcOpts o;
-        o.lowPriority = true;
+        Hold hold(*deps, {Dep::FFmpeg});
+        const ProcOpts o{.lowPriority = true};
         auto onErr = [this](const std::string& l, bool isErr) {
             if (!isErr) return;
             std::lock_guard<std::mutex> lk(mu);
@@ -410,7 +386,6 @@ struct Player {
                 Sleep(40);
             }
         }
-        deps->release(Dep::FFmpeg);
         timeEndPeriod(1);
         if (!stop) PostMessageW(hwnd, kPlayEndMsg, id, 0);
     }
@@ -433,8 +408,6 @@ struct Player {
         }
         if (ev) CloseHandle(ev);
         ev = nullptr;
-        if (pending) DeleteObject(pending);
-        pending = nullptr;
     }
     ~Player() { halt(); }
 };
@@ -480,17 +453,17 @@ struct Editor {
     RECT titleR{}, counterR{}, nameR{}, boxR{}, picR{}, infoR{}, rulerR{}, stripR{}, barR{}, kfR{}, ovR{}, btnRow{}, modeR{}, hintR{};
     std::vector<Button> buttons;
     // state
-    HBITMAP frame = nullptr;
+    Picture frame;
     std::wstring frameErr;
     bool frameLoading = false;
-    std::map<long long, HBITMAP> thumbs;
+    std::map<long long, Picture> thumbs;
     std::wstring message;
     int hoverBtn = -1, pressBtn = -1, hoverCut = -1, hoverPart = -1;
     enum Drag { None, Scrub, MoveCut, Overview, BarPress } drag = None;
     int dragCut = -1, pressPart = -1, pressX = 0;
     int ghostX = -1;  // the mouse over the ruler or the filmstrip: a thin line and its time, before a click goes there
     bool done = false, tracking = false;
-    HBITMAP back = nullptr;  // the paint buffer, kept between paints
+    Picture back;  // the paint buffer, kept between paints
     int backW = 0, backH = 0;
 
     int S(int v) const { return scale(v, dpi); }
@@ -500,10 +473,9 @@ struct Editor {
     int xAt(double t) const { return barR.left + (int)std::lround((t - v0) / span() * (barR.right - barR.left)); }
     double ovT(int x) const { return std::clamp((double)(x - ovR.left) * duration / std::max(1L, ovR.right - ovR.left), 0.0, duration); }
     int ovX(double t) const { return ovR.left + (int)std::lround(t / std::max(1e-6, duration) * (ovR.right - ovR.left)); }
-    bool lossless() const { return cuts.lossless; }
     const CutClip& cur() const { return (*clips)[clip]; }
     bool preview() const { return cur().preview; }
-    bool needKeys() const { return lossless() && video && !preview(); }  // lossless cuts with video land on keyframes
+    bool needKeys() const { return cuts.lossless && video && !preview(); }  // lossless cuts with video land on keyframes
     bool lastClip() const { return clip + 1 >= (int)clips->size(); }
     Button& btn(int id) { return buttons[id]; }  // buttons are pushed in BtnId order
     double inPt() const { return cuts.inPoint(duration); }
@@ -527,15 +499,17 @@ struct Editor {
         inval(titleR);
     }
 
+    // Why something was not done, at the end of the time line.
+    void say(const std::wstring& why) {
+        message = why;
+        changed();
+    }
+
     // ---- clips ----
     void loadClip(int i) {
         stopPlay();
-        if (w) w->finish();
         w.reset();
-        if (frame) DeleteObject(frame);
-        frame = nullptr;
-        for (auto& t : thumbs)
-            if (t.second) DeleteObject(t.second);
+        frame.reset();
         thumbs.clear();
         undo.clear();
         message.clear();
@@ -603,20 +577,10 @@ struct Editor {
                 const StreamInfo* nv = (*clips)[k].info.video();
                 if (nv) w->ahead.push_back({(*clips)[k].path, nv->index, (*clips)[k].info.startTime});
             }
-            bool cached = false;
-            {
-                std::lock_guard<std::mutex> lk(cache.mu);
-                auto it = cache.keys.find(c.path);
-                if (it != cache.keys.end()) {
-                    keys = it->second;
-                    keysErr = cache.errs[c.path];
-                    cached = true;
-                }
-            }
-            keysReady = cached;
+            keysReady = takeKeys();
             w->begin();
             requestFrame();
-            if (cached) {
+            if (keysReady) {
                 snapToKeys();
                 requestThumbs();
             }
@@ -625,6 +589,14 @@ struct Editor {
         }
         refreshButtons();
         InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    bool takeKeys() {  // this clip's keyframes, if they have been read
+        std::lock_guard<std::mutex> lk(cache.mu);
+        auto it = cache.keys.find(cur().path);
+        if (it == cache.keys.end()) return false;
+        keys = it->second.at;
+        keysErr = it->second.err;
+        return true;
     }
     // Keeps this clip's cuts in the list (nothing removed: no cut, the mode remembered).
     void commitClip() {
@@ -640,8 +612,7 @@ struct Editor {
     }
     bool canLeave() {
         if (cuts.active() && cuts.keep(duration).empty()) {
-            message = L"Every part is removed: keep at least one (Ctrl+Z undoes).";
-            changed();
+            say(L"Every part is removed: keep at least one (Ctrl+Z undoes).");
             return false;
         }
         return true;
@@ -740,16 +711,15 @@ struct Editor {
     }
     void onPlayFrame() {
         if (!player) return;
-        HBITMAP b = nullptr;
+        Picture b;
         double t = 0;
         {
             std::lock_guard<std::mutex> lk(player->mu);
-            b = std::exchange(player->pending, nullptr);
+            b = std::move(player->pending);
             t = player->pendingT;
         }
         if (!b) return;
-        if (frame) DeleteObject(frame);
-        frame = b;
+        frame = std::move(b);
         frameErr.clear();
         inval(picR);
         follow(t);
@@ -809,15 +779,11 @@ struct Editor {
             std::set<long long> keep;
             for (auto& s : sl) keep.insert(s.key);
             std::lock_guard<std::mutex> lk(w->mu);
-            for (auto it = thumbs.begin(); it != thumbs.end();) {
-                if (keep.count(it->first)) {
-                    ++it;
-                    continue;
-                }
-                if (it->second) DeleteObject(it->second);
-                w->thumbTried.erase(it->first);
-                it = thumbs.erase(it);
-            }
+            std::erase_if(thumbs, [&](const auto& t) {
+                if (keep.count(t.first)) return false;
+                w->thumbTried.erase(t.first);
+                return true;
+            });
         }
         {
             std::lock_guard<std::mutex> lk(w->mu);
@@ -850,10 +816,7 @@ struct Editor {
     }
     void reveal() {
         if (playhead >= v0 && playhead <= v1) return;
-        double s = span();
-        v0 = playhead - s / 2;
-        v1 = v0 + s;
-        viewChanged();
+        centerOn(playhead);
     }
     void setPlayhead(double t, bool show = true) {
         if (playing) stopPlay();
@@ -913,14 +876,9 @@ struct Editor {
     void split() {
         message.clear();
         double t = landing(playhead);
-        if (t <= 1e-3 || t >= duration - 1e-3) {
-            message = needKeys() ? L"The nearest keyframe is the start of the file: no cut there." : L"A cut cannot sit at the very start or end.";
-            return changed();
-        }
-        if (hasPointNear(t)) {
-            message = L"There is already a cut here.";
-            return changed();
-        }
+        if (t <= 1e-3 || t >= duration - 1e-3)
+            return say(needKeys() ? L"The nearest keyframe is the start of the file: no cut there." : L"A cut cannot sit at the very start or end.");
+        if (hasPointNear(t)) return say(L"There is already a cut here.");
         edit([&] { cuts.split(t, duration); });
         landedNote(t);
         changed();
@@ -929,14 +887,8 @@ struct Editor {
         message.clear();
         double t = landing(playhead);
         if (!in && video && !needKeys()) t = std::min(duration, t + step);  // EXACT: Out keeps the frame under the playhead
-        if (in && t >= duration - 1e-3) {
-            message = L"In cannot be at the very end.";
-            return changed();
-        }
-        if (!in && t <= 1e-3) {
-            message = L"Out cannot be at the very start.";
-            return changed();
-        }
+        if (in && t >= duration - 1e-3) return say(L"In cannot be at the very end.");
+        if (!in && t <= 1e-3) return say(L"Out cannot be at the very start.");
         edit([&] {
             if (in) cuts.setIn(t, duration);
             else cuts.setOut(t, duration);
@@ -954,16 +906,10 @@ struct Editor {
     void togglePart(int i) {
         if (i < 0 || i >= cuts.parts()) return;
         edit([&] { cuts.removed[i] = !cuts.removed[i]; });
-        if (cuts.active() && cuts.keep(duration).empty()) {
-            message = L"Every part is removed: keep at least one.";
-            changed();
-        }
+        if (cuts.active() && cuts.keep(duration).empty()) say(L"Every part is removed: keep at least one.");
     }
     void deleteNearest() {
-        if (cuts.points.empty()) {
-            message = L"There are no cuts to delete.";
-            return changed();
-        }
+        if (cuts.points.empty()) return say(L"There are no cuts to delete.");
         int best = 0;
         for (int i = 1; i < (int)cuts.points.size(); i++)
             if (std::fabs(cuts.points[i] - playhead) < std::fabs(cuts.points[best] - playhead)) best = i;
@@ -1181,7 +1127,7 @@ struct Editor {
                 if (it != thumbs.end() && it->second) {
                     int saved = SaveDC(dc);
                     IntersectClipRect(dc, in.left, in.top, in.right, in.bottom);
-                    p.bitmap(it->second, RECT{in.left, in.top, in.left + thumbW - 2, in.bottom});
+                    p.bitmap(it->second.get(), RECT{in.left, in.top, in.left + thumbW - 2, in.bottom});
                     RestoreDC(dc, saved);
                 }
             }
@@ -1240,10 +1186,11 @@ struct Editor {
                 int ax0 = in ? x : x - arm, ax1 = in ? x + arm : x;
                 p.fill(RECT{ax0, stripR.top, ax1, stripR.top + thick}, theme->ink);
                 p.fill(RECT{ax0, kfR.bottom - thick, ax1, kfR.bottom}, theme->ink);
-                RECT tag{in ? x + S(3) : x - S(3) - p.measure(in ? L"IN" : L"OUT", fonts->bold) - S(8), stripR.top + S(3), 0, stripR.top + S(3) + fonts->textH};
-                tag.right = tag.left + p.measure(in ? L"IN" : L"OUT", fonts->bold) + S(8);
+                const wchar_t* name = in ? L"IN" : L"OUT";
+                const int tagW = p.measure(name, fonts->bold) + S(8), tagX = in ? x + S(3) : x - S(3) - tagW;
+                const RECT tag{tagX, stripR.top + S(3), tagX + tagW, stripR.top + S(3) + fonts->textH};
                 p.fill(tag, theme->ink);
-                p.text(tag, in ? L"IN" : L"OUT", theme->bg, fonts->bold, DT_CENTER);
+                p.text(tag, name, theme->bg, fonts->bold, DT_CENTER);
             } else {
                 p.vline(x, stripR.top, barR.bottom, theme->ink);
                 if (hot) p.vline(x + 1, stripR.top, barR.bottom, theme->ink);
@@ -1281,13 +1228,12 @@ struct Editor {
         RECT rc;
         GetClientRect(hwnd, &rc);
         if (!back || backW != rc.right || backH != rc.bottom) {
-            if (back) DeleteObject(back);
-            back = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+            back.reset(CreateCompatibleBitmap(dc, rc.right, rc.bottom));
             backW = rc.right;
             backH = rc.bottom;
         }
         HDC m = CreateCompatibleDC(dc);
-        HGDIOBJ old = SelectObject(m, back);
+        HGDIOBJ old = SelectObject(m, back.get());
         if (rgn) SelectClipRgn(m, rgn);  // only what changed is drawn (the playback repaints thin strips)
         Painter p(m, *theme, *fonts);
         p.fill(rc, theme->bg);
@@ -1300,7 +1246,7 @@ struct Editor {
         if (video) {
             p.frame(picR, theme->line);
             RECT in{picR.left + 1, picR.top + 1, picR.right - 1, picR.bottom - 1};
-            if (frame) p.bitmap(frame, in);
+            if (frame) p.bitmap(frame.get(), in);
             else p.text(in, frameLoading ? L"Rendering the frame..." : frameErr, theme->mid, fonts->normal, DT_CENTER);
         } else {
             p.text(boxR, aidx >= 0 ? L"Sound only: Space plays it" : L"", theme->mid, fonts->normal, DT_CENTER);
@@ -1517,14 +1463,12 @@ struct Editor {
         if (!w->frameReady) return;
         w->frameReady = false;
         if (playing) {  // the playback shows its own frames
-            if (w->frameBmp) DeleteObject(w->frameBmp);
-            w->frameBmp = nullptr;
+            w->frameBmp.reset();
             frameLoading = false;
             return;
         }
         if (w->frameBmp || !w->frameErr.empty()) {
-            if (frame) DeleteObject(frame);
-            frame = std::exchange(w->frameBmp, nullptr);
+            frame = std::move(w->frameBmp);
             frameErr = w->frameErr;
         }
         frameLoading = w->frameDoneSeq != w->frameSeq;
@@ -1533,15 +1477,9 @@ struct Editor {
     }
     void onThumbs() {
         if (!w) return;
-        std::vector<std::pair<long long, HBITMAP>> got;
         {
             std::lock_guard<std::mutex> lk(w->mu);
-            got.swap(w->thumbDone);
-        }
-        for (auto& g : got) {
-            auto& slot = thumbs[g.first];
-            if (slot) DeleteObject(slot);
-            slot = g.second;
+            for (auto& [key, picture] : std::exchange(w->thumbDone, {})) thumbs[key] = std::move(picture);
         }
         inval(stripR);
     }
@@ -1550,10 +1488,8 @@ struct Editor {
         {
             std::lock_guard<std::mutex> lk(w->mu);
             if (!w->keysDone) return;  // a late message from the clip before
-            keys = w->keys;
-            keysErr = w->keysErr;
         }
-        keysReady = true;
+        keysReady = takeKeys();
         snapToKeys();
         requestThumbs();
         changed();
@@ -1563,29 +1499,29 @@ struct Editor {
 
 LRESULT CALLBACK cutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     Editor* e = (Editor*)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (!e) return DefWindowProcW(h, msg, wp, lp);
     auto pt = [&] { return POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}; };
     switch (msg) {
-        case WM_NCCREATE: SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW*)lp)->lpCreateParams); break;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: {
             HRGN rgn = CreateRectRgn(0, 0, 0, 0);
             bool got = GetUpdateRgn(h, rgn, FALSE) > NULLREGION;
             PAINTSTRUCT ps;
             HDC dc = BeginPaint(h, &ps);
-            if (e) e->paint(dc, got ? rgn : nullptr);
+            e->paint(dc, got ? rgn : nullptr);
             EndPaint(h, &ps);
             DeleteObject(rgn);
             return 0;
         }
         case WM_NCHITTEST: {  // the title row moves the window
             LRESULT r = DefWindowProcW(h, msg, wp, lp);
-            if (!e || r != HTCLIENT) return r;
-            POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (r != HTCLIENT) return r;
+            POINT p = pt();
             ScreenToClient(h, &p);
             return PtInRect(&e->titleR, p) && e->buttonAt(p) < 0 ? HTCAPTION : r;
         }
         case WM_SETCURSOR:
-            if (e && LOWORD(lp) == HTCLIENT) {
+            if (LOWORD(lp) == HTCLIENT) {
                 POINT p;
                 GetCursorPos(&p);
                 ScreenToClient(h, &p);
@@ -1594,62 +1530,33 @@ LRESULT CALLBACK cutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 return TRUE;
             }
             break;
-        case WM_MOUSEMOVE:
-            if (e) e->mouseMove(pt());
-            return 0;
+        case WM_MOUSEMOVE: e->mouseMove(pt()); return 0;
         case WM_MOUSELEAVE:
-            if (e && e->drag == Editor::None) {
+            if (e->drag == Editor::None) {
                 e->tracking = false;  // set again by the next move inside
                 e->updateHover(POINT{-10000, -10000}, false);
             }
             return 0;
         case WM_LBUTTONDOWN:
-        case WM_LBUTTONDBLCLK:
-            if (e) e->mouseDown(pt());
+        case WM_LBUTTONDBLCLK: e->mouseDown(pt()); return 0;
+        case WM_LBUTTONUP: e->mouseUp(pt()); return 0;
+        case WM_RBUTTONUP: e->rightUp(pt()); return 0;
+        case WM_MOUSEWHEEL: {
+            POINT p = pt();
+            ScreenToClient(h, &p);
+            e->wheel(p, GET_WHEEL_DELTA_WPARAM(wp) / (double)WHEEL_DELTA, (GET_KEYSTATE_WPARAM(wp) & MK_SHIFT) != 0);
             return 0;
-        case WM_LBUTTONUP:
-            if (e) e->mouseUp(pt());
-            return 0;
-        case WM_RBUTTONUP:
-            if (e) e->rightUp(pt());
-            return 0;
-        case WM_MOUSEWHEEL:
-            if (e) {
-                POINT p = pt();
-                ScreenToClient(h, &p);
-                e->wheel(p, GET_WHEEL_DELTA_WPARAM(wp) / (double)WHEEL_DELTA, (GET_KEYSTATE_WPARAM(wp) & MK_SHIFT) != 0);
-            }
-            return 0;
-        case WM_MOUSEHWHEEL:
-            if (e) e->wheel(pt(), -GET_WHEEL_DELTA_WPARAM(wp) / (double)WHEEL_DELTA, true);
-            return 0;
-        case WM_KEYDOWN:
-            if (e) e->key(wp);
-            return 0;
-        case WM_CHAR:
-            if (e) e->character(wp);
-            return 0;
-        case WM_CLOSE:
-            if (e) e->close();
-            return 0;
-        case kFrameMsg:
-            if (e) e->onFrame();
-            return 0;
-        case kThumbMsg:
-            if (e) e->onThumbs();
-            return 0;
-        case kKeysMsg:
-            if (e) e->onKeys();
-            return 0;
-        case kPlayMsg:
-            if (e) e->onPlayFrame();
-            return 0;
-        case kPlayTickMsg:
-            if (e) e->onPlayTick();
-            return 0;
-        case kPlayEndMsg:
-            if (e) e->onPlayEnd(wp);
-            return 0;
+        }
+        case WM_MOUSEHWHEEL: e->wheel(pt(), -GET_WHEEL_DELTA_WPARAM(wp) / (double)WHEEL_DELTA, true); return 0;
+        case WM_KEYDOWN: e->key(wp); return 0;
+        case WM_CHAR: e->character(wp); return 0;
+        case WM_CLOSE: e->close(); return 0;
+        case kFrameMsg: e->onFrame(); return 0;
+        case kThumbMsg: e->onThumbs(); return 0;
+        case kKeysMsg: e->onKeys(); return 0;
+        case kPlayMsg: e->onPlayFrame(); return 0;
+        case kPlayTickMsg: e->onPlayTick(); return 0;
+        case kPlayEndMsg: e->onPlayEnd(wp); return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
@@ -1659,17 +1566,6 @@ LRESULT CALLBACK cutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 void runCutEditor(HWND owner, std::vector<CutClip>& clips, int start, Deps& deps, const Theme& theme, const Fonts& fonts, int dpi) {
     if (clips.empty()) return;
     start = std::clamp(start, 0, (int)clips.size() - 1);
-    static bool registered = false;
-    HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(owner, GWLP_HINSTANCE);
-    if (!registered) {
-        WNDCLASSEXW wc{sizeof wc};
-        wc.lpfnWndProc = cutProc;
-        wc.hInstance = inst;
-        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-        wc.lpszClassName = kCutClass;
-        RegisterClassExW(&wc);
-        registered = true;
-    }
     Editor e;
     e.theme = &theme;
     e.fonts = &fonts;
@@ -1680,9 +1576,7 @@ void runCutEditor(HWND owner, std::vector<CutClip>& clips, int start, Deps& deps
 
     // Layout: a fixed 16:9 picture box (every clip fits in it, so the window keeps its size from clip to clip)
     // over a compact timeline.
-    MONITORINFO mi{sizeof mi};
-    GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &mi);
-    RECT work = mi.rcWork;
+    const RECT work = workArea(owner);
     int workW = work.right - work.left, workH = work.bottom - work.top;
     int W = std::min<int>(workW - e.S(24), std::max<int>(e.S(1150), workW * 72 / 100));
     W = std::min<int>(W, e.S(2400));
@@ -1695,42 +1589,30 @@ void runCutEditor(HWND owner, std::vector<CutClip>& clips, int start, Deps& deps
     int boxH = std::min<int>((int)std::lround(boxW * 9.0 / 16), std::max(e.S(160), workH - e.S(24) - fixed));
     int H = fixed + boxH;
     int y = pad;
-    e.titleR = RECT{pad, y, W - pad, y + titleH};
-    y += titleH + e.S(10);
-    e.boxR = RECT{pad, y, W - pad, y + boxH};
-    y += boxH + e.S(8);
-    e.infoR = RECT{pad, y, W - pad, y + infoH};
-    y += infoH + e.S(6);
-    e.rulerR = RECT{pad, y, W - pad, y + rulerH};
-    y += rulerH;
-    e.stripR = RECT{pad, y, W - pad, y + e.stripH};
-    y += e.stripH;
-    e.barR = RECT{pad, y, W - pad, y + barH};
-    y += barH;
-    e.kfR = RECT{pad, y, W - pad, y + kfH};
-    y += kfH + e.S(8);
-    e.ovR = RECT{pad, y, W - pad, y + ovH};
-    y += ovH + e.S(14);
-    e.btnRow = RECT{0, y - e.S(2), W, y + btnH + e.S(2)};
-    int btnY = y;
+    auto row = [&](RECT& r, int height, int gap) {
+        r = RECT{pad, y, W - pad, y + height};
+        y += height + gap;
+    };
+    row(e.titleR, titleH, e.S(10));
+    row(e.boxR, boxH, e.S(8));
+    row(e.infoR, infoH, e.S(6));
+    row(e.rulerR, rulerH, 0);
+    row(e.stripR, e.stripH, 0);
+    row(e.barR, barH, 0);
+    row(e.kfR, kfH, e.S(8));
+    row(e.ovR, ovH, e.S(14));
+    const int btnY = y;
+    e.btnRow = RECT{0, btnY - e.S(2), W, btnY + btnH + e.S(2)};
     y += btnH + e.S(8);
-    e.modeR = RECT{pad, y, W - pad, y + lineH};
-    y += lineH;
-    e.hintR = RECT{pad, y, W - pad, y + lineH};
+    row(e.modeR, lineH, 0);
+    row(e.hintR, lineH, 0);
 
     // Buttons, in BtnId order: the clip arrows and the mode at the top; play beside the time; the edits at the
     // bottom left; close and next clip at the bottom right.
     HDC sdc = GetDC(owner);  // measure before the window exists
-    auto mw = [&](const std::wstring& s, HFONT f) {
-        HGDIOBJ o = SelectObject(sdc, f);
-        SIZE sz{};
-        GetTextExtentPoint32W(sdc, s.c_str(), (int)s.size(), &sz);
-        SelectObject(sdc, o);
-        return (int)sz.cx;
-    };
-    auto bw = [&](const std::wstring& s) { return mw(s, fonts.bold) + e.S(26); };
+    auto bw = [&](const std::wstring& s) { return textWidth(sdc, fonts.bold, s) + e.S(26); };
     int arrow = fonts.lineH + e.S(4);
-    int counterW = mw(std::to_wstring(clips.size()) + L" / " + std::to_wstring(clips.size()), fonts.monoBold) + e.S(16);
+    int counterW = textWidth(sdc, fonts.monoBold, std::to_wstring(clips.size()) + L" / " + std::to_wstring(clips.size())) + e.S(16);
     e.buttons.push_back({B_Prev, RECT{pad, pad, pad + arrow, pad + titleH}, L"‹", true, false, -1, true});
     e.counterR = RECT{pad + arrow, pad, pad + arrow + counterW, pad + titleH};
     e.buttons.push_back({B_Next, RECT{e.counterR.right, pad, e.counterR.right + arrow, pad + titleH}, L"›", true, false, -1, true});
@@ -1757,42 +1639,21 @@ void runCutEditor(HWND owner, std::vector<CutClip>& clips, int start, Deps& deps
     e.buttons.push_back({B_NextClip, RECT{W - pad - nw, btnY, W - pad, btnY + btnH}, L"next clip  Enter"});
     ReleaseDC(owner, sdc);
 
-    RECT orc;
-    GetWindowRect(owner, &orc);
-    int wx = std::clamp<int>((orc.left + orc.right - W) / 2, work.left, std::max<int>(work.left, work.right - W));
-    int wy = std::clamp<int>((orc.top + orc.bottom - H) / 2, work.top, std::max<int>(work.top, work.bottom - H));
-    HWND hw = CreateWindowExW(WS_EX_TOOLWINDOW, kCutClass, L"Cut", WS_POPUP, wx, wy, W, H, owner, nullptr, inst, &e);
+    HWND hw = openPopup(owner, kCutClass, L"Cut", cutProc, WS_EX_TOOLWINDOW, centredOver(owner, W, H), &e);
     if (!hw) return;
     e.hwnd = hw;
     e.loadClip(start);
-
-    EnableWindow(owner, FALSE);
-    ShowWindow(hw, SW_SHOW);
-    SetForegroundWindow(hw);
-    SetFocus(hw);
+    beginModal(owner, hw);
     MSG m;
-    while (!e.done) {
-        BOOL got = GetMessageW(&m, nullptr, 0, 0);
-        if (got <= 0) {
-            if (!got) PostQuitMessage((int)m.wParam);
-            e.stopPlay();
-            e.commitClip();
-            break;
-        }
+    while (!e.done && nextMessage(m)) {
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
     e.stopPlay();
-    if (e.w) e.w->finish();
+    if (!e.done) e.commitClip();  // the app quits
     e.w.reset();
-    EnableWindow(owner, TRUE);  // before the editor goes: Windows then activates the owner, not another program
-    DestroyWindow(hw);
+    endModal(owner, hw);
     e.hwnd = nullptr;
-    if (e.frame) DeleteObject(e.frame);
-    if (e.back) DeleteObject(e.back);
-    for (auto& t : e.thumbs)
-        if (t.second) DeleteObject(t.second);
-    SetForegroundWindow(owner);
 }
 
 }  // namespace ea::ui

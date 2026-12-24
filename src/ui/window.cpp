@@ -286,12 +286,7 @@ void MainWindow::onCreate() {
     queue_.setRunner(TaskKind::Convert, runConvert);
     queue_.setRunner(TaskKind::Remux, runRemux);
     queue_.setDiscard(discardDownload);
-    queue_.init(&deps_, [this] { return settingsCopy(); },
-                [this] {
-                    std::lock_guard<std::mutex> lk(capsMu_);
-                    return caps_;
-                },
-                [this] { onQueueNotify(); });
+    queue_.init(&deps_, [this] { return settingsCopy(); }, [this] { return capsCopy(); }, [this] { onQueueNotify(); });
     refreshTasks();
     deps_.startMaintenance(settings_.autoUpdateDeps, false);
     detectEncodersIfNeeded();
@@ -432,7 +427,6 @@ void MainWindow::onDestroy() {
         if (!p.second.path.empty()) DeleteFileW(p.second.path.c_str());
     if (updateThread_.joinable()) updateThread_.join();
     if (backDc_) DeleteDC(backDc_);
-    if (backBmp_) DeleteObject(backBmp_);
     if (measureDc_) DeleteDC(measureDc_);
     fonts_.destroy();
     AppUpdater::markHealthy();  // it started, worked and closed: not a failed start
@@ -483,6 +477,20 @@ void MainWindow::updateSetting(const std::function<void(Settings&)>& f) {
     else saveSettingsNow();
 }
 
+void MainWindow::setOption(const std::function<void(Settings&)>& f) {
+    updateSetting(f);
+    relayout();
+}
+
+EncoderCaps MainWindow::capsCopy() {
+    std::lock_guard<std::mutex> lk(capsMu_);
+    return caps_;
+}
+
+bool MainWindow::ask(const std::wstring& title, const std::wstring& text, const std::wstring& yes, const std::wstring& no) {
+    return runConfirm(hwnd_, title, text, yes, no, theme_, fonts_, dpi_);
+}
+
 void MainWindow::saveSettingsNow() {
     static std::mutex one;  // a worker and the window may save together: the later copy is written last
     std::lock_guard<std::mutex> lk(one);
@@ -511,13 +519,7 @@ HFONT MainWindow::fontFor(unsigned style) const {
     return (style & S_Bold) ? fonts_.bold : fonts_.normal;
 }
 
-int MainWindow::tw(const std::wstring& s, unsigned style) {
-    HGDIOBJ old = SelectObject(measureDc_, fontFor(style));
-    SIZE sz{};
-    GetTextExtentPoint32W(measureDc_, s.c_str(), (int)s.size(), &sz);
-    SelectObject(measureDc_, old);
-    return sz.cx;
-}
+int MainWindow::tw(const std::wstring& s, unsigned style) { return textWidth(measureDc_, fontFor(style), s); }
 
 int MainWindow::text(int x, int y, const std::wstring& s, unsigned style, int maxW) {
     int w = tw(s, style);
@@ -527,27 +529,45 @@ int MainWindow::text(int x, int y, const std::wstring& s, unsigned style, int ma
 }
 
 // Controls are drawn as boxes inside the row, with a small vertical inset.
-int MainWindow::button(int x, int y, const std::wstring& label, std::function<void()> fn, unsigned style) {
+int MainWindow::button(int x, int y, const std::wstring& label, std::function<void()> fn, unsigned style, const std::wstring& tip) {
     int w = tw(label, style) + S(20);
     Item& it = add(K_Button, RECT{x, y + S(3), x + w, y + rowH() - S(3)}, label, style | (style & S_Disabled ? 0u : S_Click));
+    it.tip = tip;
     if (!(style & S_Disabled)) it.click = std::move(fn);
     return x + w + S(8);
 }
 
-int MainWindow::iconButtonText(int right, int y, const std::wstring& label, int icon, std::function<void()> fn, unsigned style) {
+int MainWindow::iconButtonText(int right, int y, const std::wstring& label, int icon, std::function<void()> fn, unsigned style, const std::wstring& tip) {
     int w = S(14) + tw(label, style) + S(10) + iconW() + S(10);
     Item& it = add(K_Button, RECT{right - w, y + S(3), right, y + rowH() - S(3)}, label, style | (style & S_Disabled ? 0u : S_Click));
     it.value = icon + 1;
+    it.tip = tip;
     if (!(style & S_Disabled)) it.click = std::move(fn);
     return right - w;
 }
 
-int MainWindow::toggle(int x, int y, const std::wstring& label, bool on, std::function<void()> fn) {
+int MainWindow::toggle(int x, int y, const std::wstring& label, bool on, std::function<void()> fn, const std::wstring& tip) {
     int w = checkBox() + S(7) + tw(label);
     Item& it = add(K_Check, RECT{x, y, x + w, y + rowH()}, label, S_Click);
     it.value = on ? 1 : 0;
+    it.tip = tip;
     it.click = std::move(fn);
     return x + w + S(16);
+}
+
+int MainWindow::toggle(int x, int y, const std::wstring& label, bool Settings::*option, const std::wstring& tip) {
+    return toggle(x, y, label, view_.*option, [this, option] { setOption([option](Settings& s) { s.*option = !(s.*option); }); }, tip);
+}
+
+void MainWindow::line(int left, int right, int& y, const std::wstring& s, unsigned style) {
+    add(K_Text, RECT{left, y, right, y + denseH()}, s, style);
+    y += denseH();
+}
+
+int MainWindow::headButton(int right, int y, const std::wstring& label, std::function<void()> fn, unsigned style, const std::wstring& tip) {
+    const int x = right - tw(label) - S(20);
+    button(x, y, label, std::move(fn), style, tip);
+    return x - S(8);
 }
 
 int MainWindow::check(int x, int y, bool on, std::function<void()> fn) {
@@ -611,6 +631,13 @@ int MainWindow::rowIcon(int right, int top, int size, int icon, const std::wstri
     it.tip = tip;
     it.click = std::move(fn);
     return right - size;
+}
+
+std::function<void()> MainWindow::list(std::vector<std::wstring> names, int checked, std::function<void(int)> set) {
+    return [this, names = std::move(names), checked, set = std::move(set)] {
+        const int r = popup(names, checked);
+        if (r >= 0) set(r);
+    };
 }
 
 int MainWindow::popup(const std::vector<std::wstring>& opts, int checked) {
@@ -692,19 +719,21 @@ void MainWindow::presetMenu(const PresetRow& row, int savedOn) {
     int r = popup(o, checks);
     if (r < 0) return;
     if (r == (int)o.size() - 1) return savePresetAs(row, L"my preset");
-    if (r >= saved0) row.use(row.names[r - saved0]);
+    const bool saved = r >= saved0;
+    if (saved) row.use(row.names[r - saved0]);
     else row.useBuiltin(r - builtin0);
-    relayout();
+    setOption([&](Settings& s) { s.*row.last = saved ? row.names[r - saved0] : L""; });
 }
 
 void MainWindow::savePresetAs(const PresetRow& row, const std::wstring& suggested) {
     customValue(suggested, anchor_, [this, row](const std::wstring& name) {
         if (name.empty()) return;
         if (std::find(row.names.begin(), row.names.end(), name) != row.names.end() &&
-            !runConfirm(hwnd_, L"Replace the preset \u201c" + name + L"\u201d?", L"A saved preset has this name. Its options are replaced with the current ones.",
-                        L"replace", L"cancel", theme_, fonts_, dpi_))
+            !ask(L"Replace the preset \u201c" + name + L"\u201d?", L"A saved preset has this name. Its options are replaced with the current ones.",
+                        L"replace", L"cancel"))
             return;
         row.save(name);
+        updateSetting([&](Settings& s) { s.*row.last = name; });
         flash(L"preset saved: " + name, 3000);
     });
 }
@@ -713,10 +742,11 @@ void MainWindow::presetRow(int& y, const RECT& a, PresetRow row) {
     // The preset in use: one whose options are the current ones (the one picked last, if several are),
     // else the one picked last, now edited.
     int savedOn = -1;
+    const std::wstring last = view_.*row.last;
     std::wstring active;
     for (int i = 0; i < (int)row.names.size(); i++) {
-        if (row.same[i] && (savedOn < 0 || row.names[i] == row.last)) savedOn = i;
-        if (row.names[i] == row.last) active = row.last;
+        if (row.same[i] && (savedOn < 0 || row.names[i] == last)) savedOn = i;
+        if (row.names[i] == last) active = last;
     }
     if (savedOn >= 0) active = row.names[savedOn];
     const bool on = !active.empty(), edited = on && savedOn < 0;
@@ -735,43 +765,48 @@ void MainWindow::presetRow(int& y, const RECT& a, PresetRow row) {
     if (on) {
         x = button(x, y, L"save changes", [this, row, active] {
             row.save(active);
+            updateSetting([&](Settings& s) { s.*row.last = active; });
             flash(L"preset updated: " + active, 3000);
         }, edited ? 0u : (unsigned)S_Disabled);
         x = button(x, y, L"rename", [this, row, active] {
             customValue(active, anchor_, [this, row, active](const std::wstring& name) {
                 if (name.empty() || name == active) return;
-                if (std::find(row.names.begin(), row.names.end(), name) != row.names.end()) {
-                    flash(L"A preset named \u201c" + name + L"\u201d already exists. Pick another name.");
-                    return;
-                }
+                if (std::find(row.names.begin(), row.names.end(), name) != row.names.end())
+                    return flash(L"A preset named \u201c" + name + L"\u201d already exists. Pick another name.");
                 row.rename(active, name);
+                updateSetting([&](Settings& s) {
+                    for (auto option : {row.last, row.startup})
+                        if (s.*option == active) s.*option = name;
+                });
                 flash(L"preset renamed: " + name, 3000);
             });
         });
         x = button(x, y, L"delete", [this, row, active] {
-            if (!runConfirm(hwnd_, L"Delete the preset \u201c" + active + L"\u201d?", L"Its saved options are removed. The current options and your files stay as they are.",
-                            L"delete", L"cancel", theme_, fonts_, dpi_))
+            if (!ask(L"Delete the preset \u201c" + active + L"\u201d?", L"Its saved options are removed. The current options and your files stay as they are.",
+                            L"delete", L"cancel"))
                 return;
             row.remove(active);
+            updateSetting([&](Settings& s) {
+                for (auto option : {row.last, row.startup})
+                    if (s.*option == active) (s.*option).clear();
+            });
             flash(L"preset deleted: " + active, 3000);
         });
     }
     x = button(x, y, L"save as new", [this, row, active] { savePresetAs(row, active.empty() ? L"my preset" : active + L" copy"); });
     if (on) {
-        bool startup = row.startup == active;
-        toggle(x, y, L"at startup", startup, [this, row, active, startup] {
-            row.setStartup(startup ? L"" : active);
-            relayout();
-        });
+        bool startup = view_.*row.startup == active;
+        toggle(x, y, L"at startup", startup, [this, option = row.startup, active, startup] { setOption([&](Settings& s) { s.*option = startup ? L"" : active; }); });
     }
     if (customDone_) placeEdit(E_CUSTOM, editRects_[E_CUSTOM]);
     y += rowH();
 }
 
-int MainWindow::iconButton(int x, int y, int icon, bool on, std::function<void()> fn) {
+int MainWindow::iconButton(int x, int y, int icon, bool on, std::function<void()> fn, const std::wstring& tip) {
     int s = rowH() - S(4);
     Item& it = add(K_Icon, RECT{x - s, y + S(2), x, y + S(2) + s}, L"", S_Click | (on ? S_Invert : 0));
     it.value = icon;
+    it.tip = tip;
     it.click = std::move(fn);
     return x - s;
 }
@@ -883,7 +918,7 @@ void MainWindow::relayout(bool full) {
     EndDeferWindowPos(dw);
     // Hover follows the mouse through structural changes, and so does the hint it shows.
     hover_ = hitTest(mouse_);
-    hoverRow_ = rowAt(mouse_);
+    hoverRow_ = hitTest(mouse_, S_Row);
     hoverTip_ = hover_ >= 0 ? items_[hover_].tip : L"";
     applyHint();
     if (full || prev_.size() != items_.size()) {
@@ -911,11 +946,10 @@ void MainWindow::onPaint() {
     if (!backDc_ || backSize_.cx < w || backSize_.cy < h) {  // grows in steps, so a resize does not allocate for every pixel
         if (!backDc_) backDc_ = CreateCompatibleDC(dc);
         const SIZE want{std::max<LONG>(backSize_.cx, (w + 255) & ~255), std::max<LONG>(backSize_.cy, (h + 255) & ~255)};
-        HBITMAP next = CreateCompatibleBitmap(dc, want.cx, want.cy);
-        if (!next || !backDc_) { if (next) DeleteObject(next); EndPaint(hwnd_, &ps); return; }
-        SelectObject(backDc_, next);
-        if (backBmp_) DeleteObject(backBmp_);
-        backBmp_ = next;
+        Picture next(CreateCompatibleBitmap(dc, want.cx, want.cy));
+        if (!next || !backDc_) return (void)EndPaint(hwnd_, &ps);
+        SelectObject(backDc_, next.get());
+        backBmp_ = std::move(next);
         backSize_ = want;
     }
     HDC m = backDc_;
@@ -1070,25 +1104,17 @@ void MainWindow::refreshQueue() {
     applyUpdateIfIdle();
 }
 
-int MainWindow::hitTest(POINT p) const {
+int MainWindow::hitTest(POINT p, unsigned style) const {
     for (int i = (int)items_.size() - 1; i >= 0; i--) {
         const Item& it = items_[i];
-        if ((it.style & S_Click) && PtInRect(&it.r, p) && (!it.clipped || PtInRect(&it.clip, p))) return i;
-    }
-    return -1;
-}
-
-int MainWindow::rowAt(POINT p) const {
-    for (int i = (int)items_.size() - 1; i >= 0; i--) {
-        const Item& it = items_[i];
-        if ((it.style & S_Row) && PtInRect(&it.r, p) && (!it.clipped || PtInRect(&it.clip, p))) return i;
+        if ((it.style & style) && PtInRect(&it.r, p) && (!it.clipped || PtInRect(&it.clip, p))) return i;
     }
     return -1;
 }
 
 void MainWindow::setHover(POINT p) {
     mouse_ = p;
-    const int h = hitTest(p), row = rowAt(p);
+    const int h = hitTest(p), row = hitTest(p, S_Row);
     auto repaint = [&](int i) {
         if (i < 0 || i >= (int)items_.size()) return;
         RECT r = items_[i].r;
@@ -1152,38 +1178,14 @@ bool MainWindow::preTranslate(MSG& m) {
     if (m.hwnd != hwnd_ && GetParent(m.hwnd) != hwnd_) return false;
     bool ctrl = GetKeyState(VK_CONTROL) & 0x8000;
     WPARAM k = m.wParam;
-    if (ctrl && k >= '1' && k <= '3') {
-        setTab((int)(k - '1'));
-        return true;
-    }
-    if (ctrl && k == VK_TAB) {
-        setTab((tab_ + (GetKeyState(VK_SHIFT) < 0 ? 2 : 1)) % 3);
-        return true;
-    }
-    if (ctrl && k == 'O') {
-        pickFiles(tab_ == 2 ? 2 : 1);
-        return true;
-    }
-    if (ctrl && k == 'L') {
-        setOverlay(overlay_ == Overlay::Log ? Overlay::None : Overlay::Log);
-        return true;
-    }
-    if (ctrl && k == VK_OEM_COMMA) {
-        setOverlay(overlay_ == Overlay::Settings ? Overlay::None : Overlay::Settings);
-        return true;
-    }
-    if (ctrl && k == VK_RETURN) {
-        startAll(tab_);
-        return true;
-    }
-    if (k == VK_F5 && selTask_) {
-        queue_.retry(selTask_);
-        return true;
-    }
-    if (k == VK_ESCAPE && overlay_ != Overlay::None && !editFocused()) {
-        setOverlay(Overlay::None);
-        return true;
-    }
+    if (ctrl && k >= '1' && k <= '3') return setTab((int)(k - '1')), true;
+    if (ctrl && k == VK_TAB) return setTab((tab_ + (GetKeyState(VK_SHIFT) < 0 ? 2 : 1)) % 3), true;
+    if (ctrl && k == 'O') return pickFiles(tab_ == 2 ? 2 : 1), true;
+    if (ctrl && k == 'L') return toggleOverlay(Overlay::Log), true;
+    if (ctrl && k == VK_OEM_COMMA) return toggleOverlay(Overlay::Settings), true;
+    if (ctrl && k == VK_RETURN) return startAll(tab_), true;
+    if (k == VK_F5 && selTask_) return queue_.retry(selTask_), true;
+    if (k == VK_ESCAPE && overlay_ != Overlay::None && !editFocused()) return setOverlay(Overlay::None), true;
     if (editFocused()) return false;
     if (ctrl && k == 'V' && tab_ == 0) {
         SetFocus(edits_[E_URLS]);
@@ -1205,6 +1207,12 @@ bool MainWindow::preTranslate(MSG& m) {
         if (!first.empty()) cutRow(first);
         return true;
     }
+    auto show = [this](const RowId& id) {
+        select(tab_, id);
+        reveal_ = !id.empty();
+        relayout();
+        return true;
+    };
     // The list: arrows select, Space starts, pauses or resumes, Delete removes (or cancels a running task).
     if ((k == VK_UP || k == VK_DOWN || k == VK_PRIOR || k == VK_NEXT) && !rowIds_.empty()) {
         const bool up = k == VK_UP || k == VK_PRIOR;
@@ -1213,18 +1221,9 @@ bool MainWindow::preTranslate(MSG& m) {
         for (; i < (int)rowIds_.size(); i++)
             if (rowIds_[i] == sel_[tab_]) break;
         if (i == (int)rowIds_.size()) i = up ? (int)rowIds_.size() : -1;
-        i = std::clamp(i + (up ? -by : by), 0, (int)rowIds_.size() - 1);
-        select(tab_, rowIds_[i]);
-        reveal_ = true;
-        relayout();
-        return true;
+        return show(rowIds_[std::clamp(i + (up ? -by : by), 0, (int)rowIds_.size() - 1)]);
     }
-    if ((k == VK_HOME || k == VK_END) && !rowIds_.empty()) {
-        select(tab_, k == VK_HOME ? rowIds_.front() : rowIds_.back());
-        reveal_ = true;
-        relayout();
-        return true;
-    }
+    if ((k == VK_HOME || k == VK_END) && !rowIds_.empty()) return show(k == VK_HOME ? rowIds_.front() : rowIds_.back());
     if ((k == VK_SPACE || k == VK_DELETE || k == VK_RETURN) && !sel_[tab_].empty()) {
         for (auto& r : collectRows(tab_)) {
             if (!(r.id == sel_[tab_])) continue;
@@ -1244,9 +1243,7 @@ bool MainWindow::preTranslate(MSG& m) {
                             next = id;
                             break;
                         }
-                    select(tab_, next);
-                    reveal_ = !next.empty();
-                    relayout();
+                    show(next);
                 }
             } else if (k == VK_RETURN) {
                 rowAction(r);
@@ -1264,6 +1261,15 @@ bool MainWindow::preTranslate(MSG& m) {
     return false;
 }
 
+// Runs an item's action; a list it opens goes under it.
+void MainWindow::click(int item) {
+    auto fn = items_[item].click;
+    anchor_ = items_[item].r;
+    anchorValid_ = true;
+    if (fn) fn();
+    anchorValid_ = false;
+}
+
 LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
     switch (m) {
         case WM_CREATE: onCreate(); AddClipboardFormatListener(hwnd_); PostMessageW(hwnd_, WM_CLIPBOARDUPDATE, 0, 0); return 0;
@@ -1279,7 +1285,7 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
                 std::wstring msg = running == 1 ? L"1 task is running. It comes back waiting on the next start: "
                                                 : std::to_wstring(running) + L" tasks are running. They come back waiting on the next start: ";
                 msg += L"downloads resume where they stopped, conversions start again.";
-                if (!runConfirm(hwnd_, L"Quit Encode All?", msg, L"quit", L"keep working", theme_, fonts_, dpi_)) return 0;
+                if (!ask(L"Quit Encode All?", msg, L"quit", L"keep working")) return 0;
             }
             DestroyWindow(hwnd_);
             return 0;
@@ -1398,6 +1404,7 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
                 mouse_ = p;
                 const int travel = std::max<int>(1, bar_.run.bottom - bar_.run.top);
                 bar_.to((int)std::clamp<long long>(std::llround((double)(p.y - bar_.grab - bar_.run.top) * bar_.run.right / travel), 0, bar_.run.right));
+                relayout();
                 UpdateWindow(hwnd_);  // the list keeps up with the hand
                 return 0;
             }
@@ -1434,12 +1441,8 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
                 return 0;
             }
             if (hover_ >= 0 && items_[hover_].kind == K_Box) {  // a list opens on the press: hold, move and let go also picks
-                auto fn = items_[hover_].click;
-                anchor_ = items_[hover_].r;
-                anchorValid_ = true;
                 UpdateWindow(hwnd_);
-                if (fn) fn();
-                anchorValid_ = false;
+                click(hover_);
                 return 0;
             }
             if (m == WM_LBUTTONDBLCLK && hover_ >= 0 && items_[hover_].dbl) {  // the first click already ran
@@ -1465,12 +1468,8 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
             ReleaseCapture();
             POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             if (p >= 0 && p < (int)items_.size() && hitTest(pt) == p) {
-                auto fn = items_[p].click;
                 InvalidateRect(hwnd_, &items_[p].r, FALSE);
-                anchor_ = items_[p].r;
-                anchorValid_ = true;
-                if (fn) fn();
-                anchorValid_ = false;
+                click(p);
             }
             return 0;
         }
@@ -1518,24 +1517,12 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         case WM_TIMER:
-            if (w == T_QUEUE) {
-                KillTimer(hwnd_, T_QUEUE);
-                refreshQueue();
-            } else if (w == T_FLASH) {
-                KillTimer(hwnd_, T_FLASH);
-                flash_.clear();
-                relayout();
-            } else if (w == T_HEALTHY) {
-                KillTimer(hwnd_, T_HEALTHY);
-                AppUpdater::markHealthy();
-            } else if (w == T_SAVE) {
-                KillTimer(hwnd_, T_SAVE);
-                saveSettingsNow();
-            } else if (w == T_OPEN) {
-                KillTimer(hwnd_, T_OPEN);
-                openArgs(std::exchange(openNext_, {}));
-                applyUpdateIfIdle();
-            }
+            KillTimer(hwnd_, w);  // every timer runs once
+            if (w == T_QUEUE) refreshQueue();
+            else if (w == T_FLASH) flash_.clear(), relayout();
+            else if (w == T_HEALTHY) AppUpdater::markHealthy();
+            else if (w == T_SAVE) saveSettingsNow();
+            else if (w == T_OPEN) openArgs(std::exchange(openNext_, {})), applyUpdateIfIdle();
             return 0;
         case WM_APP_QUEUE: {
             // At most ~8 refreshes a second however chatty the processes are (no other message comes until the refresh).
@@ -1597,15 +1584,19 @@ void MainWindow::setTab(int t) {
 void MainWindow::setOverlay(Overlay o) {
     if (o != overlay_) {
         overlay_ = o;
-        if (o == Overlay::History) {
-            history_ = loadHistory(500);
-            historyFile_.assign(history_.size(), 0);
-            historyScroll_ = 0;
-        }
+        if (o == Overlay::History) readHistory();
         if (o == Overlay::Log) logScroll_ = 0, logLines_ = 0;
     }
     relayout(true);
 }
+
+void MainWindow::readHistory() {
+    history_ = loadHistory(500);
+    historyFile_.assign(history_.size(), 0);
+    historyScroll_ = 0;
+}
+
+void MainWindow::toggleOverlay(Overlay o) { setOverlay(overlay_ == o ? Overlay::None : o); }
 
 void MainWindow::flash(const std::wstring& msg, UINT ms) {
     flash_ = msg;
@@ -1684,11 +1675,11 @@ void MainWindow::removeRow(const ListRow& r) {
 
 void MainWindow::openUrl(const std::wstring& url) {
     std::wstring l = lower(url);
-    if (startsWith(l, L"https://") || startsWith(l, L"http://")) ShellExecuteW(hwnd_, nullptr, url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (startsWith(l, L"https://") || startsWith(l, L"http://")) shell(url);
 }
 
 void MainWindow::openPath(const std::wstring& path) {
-    if (fileExists(path)) ShellExecuteW(hwnd_, nullptr, path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (fileExists(path)) shell(path);
     else flash(L"File not found: " + path, 4000);
 }
 
@@ -1761,40 +1752,14 @@ void MainWindow::copyText(const std::wstring& t) {
     CloseClipboard();
 }
 
-void MainWindow::openFolder(const std::wstring& path) {
-    if (fileExists(path)) {
-        std::wstring args = L"/select," + quoteArg(path);
-        ShellExecuteW(hwnd_, nullptr, L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
-    } else if (dirExists(path)) {
-        ShellExecuteW(hwnd_, nullptr, path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    } else if (dirExists(dirName(path))) {
-        ShellExecuteW(hwnd_, nullptr, dirName(path).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    }
+void MainWindow::shell(const std::wstring& what, const std::wstring& args) {
+    ShellExecuteW(hwnd_, nullptr, what.c_str(), args.empty() ? nullptr : args.c_str(), nullptr, SW_SHOWNORMAL);
 }
 
-std::wstring MainWindow::pickFolder(const std::wstring& initial) {
-    std::wstring out;
-    IFileOpenDialog* d = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d)))) return out;
-    DWORD o;
-    d->GetOptions(&o);
-    d->SetOptions(o | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-    IShellItem* init = nullptr;
-    if (!initial.empty() && SUCCEEDED(SHCreateItemFromParsingName(initial.c_str(), nullptr, IID_PPV_ARGS(&init)))) {
-        d->SetFolder(init);
-        init->Release();
-    }
-    if (SUCCEEDED(d->Show(hwnd_))) {
-        IShellItem* it = nullptr;
-        if (SUCCEEDED(d->GetResult(&it))) {
-            PWSTR p = nullptr;
-            if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &p))) out = p;
-            CoTaskMemFree(p);
-            it->Release();
-        }
-    }
-    d->Release();
-    return out;
+void MainWindow::openFolder(const std::wstring& path) {
+    if (fileExists(path)) shell(L"explorer.exe", L"/select," + quoteArg(path));
+    else if (dirExists(path)) shell(path);
+    else if (dirExists(dirName(path))) shell(dirName(path));
 }
 
 void MainWindow::pickFiles(int tab) {
@@ -1805,34 +1770,43 @@ void MainWindow::pickFiles(int tab) {
 }
 
 // The shell's file dialog (the one system dialog the app keeps: it is the file system, not a control).
-std::vector<std::wstring> MainWindow::openFiles(const wchar_t* typeName, const wchar_t* spec, bool multi) {
+static std::vector<std::wstring> fileDialog(HWND owner, DWORD options, const std::wstring& folder, std::initializer_list<COMDLG_FILTERSPEC> types) {
     std::vector<std::wstring> files;
     IFileOpenDialog* d = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d)))) return files;
     DWORD o;
     d->GetOptions(&o);
-    d->SetOptions(o | (multi ? (DWORD)FOS_ALLOWMULTISELECT : 0u) | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
-    COMDLG_FILTERSPEC f[] = {{typeName, spec}, {L"All files", L"*.*"}};
-    d->SetFileTypes(2, f);
-    if (SUCCEEDED(d->Show(hwnd_))) {
-        IShellItemArray* arr = nullptr;
-        if (SUCCEEDED(d->GetResults(&arr))) {
-            DWORD n = 0;
-            arr->GetCount(&n);
-            for (DWORD i = 0; i < n; i++) {
-                IShellItem* it = nullptr;
-                if (SUCCEEDED(arr->GetItemAt(i, &it))) {
-                    PWSTR p = nullptr;
-                    if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &p))) files.push_back(p);
-                    CoTaskMemFree(p);
-                    it->Release();
-                }
-            }
-            arr->Release();
+    d->SetOptions(o | options | FOS_FORCEFILESYSTEM);
+    if (types.size()) d->SetFileTypes((UINT)types.size(), types.begin());
+    IShellItem* it = nullptr;
+    if (!folder.empty() && SUCCEEDED(SHCreateItemFromParsingName(folder.c_str(), nullptr, IID_PPV_ARGS(&it)))) {
+        d->SetFolder(it);
+        it->Release();
+    }
+    IShellItemArray* arr = nullptr;
+    if (SUCCEEDED(d->Show(owner)) && SUCCEEDED(d->GetResults(&arr))) {
+        DWORD n = 0;
+        arr->GetCount(&n);
+        for (DWORD i = 0; i < n; i++) {
+            if (FAILED(arr->GetItemAt(i, &it))) continue;
+            PWSTR p = nullptr;
+            if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &p))) files.push_back(p);
+            CoTaskMemFree(p);
+            it->Release();
         }
+        arr->Release();
     }
     d->Release();
     return files;
+}
+
+std::wstring MainWindow::pickFolder(const std::wstring& initial) {
+    auto picked = fileDialog(hwnd_, FOS_PICKFOLDERS, initial, {});
+    return picked.empty() ? L"" : picked[0];
+}
+
+std::vector<std::wstring> MainWindow::openFiles(const wchar_t* typeName, const wchar_t* spec, bool multi) {
+    return fileDialog(hwnd_, FOS_FILEMUSTEXIST | (multi ? (DWORD)FOS_ALLOWMULTISELECT : 0u), L"", {{typeName, spec}, {L"All files", L"*.*"}});
 }
 
 void MainWindow::addFiles(const std::vector<std::wstring>& in, int tab) {
@@ -1892,11 +1866,10 @@ void MainWindow::readFileInfo(uint64_t key, const std::wstring& path) {
         r.error = L"Source file not found";
     } else if (!deps_.waitReady(Dep::FFmpeg, stop_)) {
         if (stop_) return;
-        r.error = L"FFmpeg is not installed: " + deps_.view(Dep::FFmpeg).error;
+        r.error = deps_.whyMissing(Dep::FFmpeg);
     } else {
-        deps_.acquire(Dep::FFmpeg);  // an update never swaps FFprobe under a running probe
+        Hold hold(deps_, {Dep::FFmpeg});
         if (!probeFile(deps_.ffprobe(), path, r.media, &stop_)) r.error = r.media.error;
-        deps_.release(Dep::FFmpeg);
     }
     post(std::move(r));
 }
@@ -1979,7 +1952,7 @@ void MainWindow::readLink(uint64_t key, const std::wstring& url, const CancelFla
         if (stopped()) return post(std::move(r));  // removed while it waited
         if (deps_.waitReady(d, stop_)) continue;
         if (stop_) return;
-        r.error = std::wstring(depName(d)) + L" is not installed: " + deps_.view(d).error;
+        r.error = deps_.whyMissing(d);
         r.hint = L"retry it in Settings, then add the link again";
         return post(std::move(r));
     }
@@ -1987,13 +1960,10 @@ void MainWindow::readLink(uint64_t key, const std::wstring& url, const CancelFla
     DlOptions auth;
     auth.cookiesBrowser = s.cookiesBrowser;
     auth.cookiesFile = s.cookiesFile;
-    ProcOpts po;
-    po.env = {{L"PYTHONIOENCODING", L"utf-8"}, {L"PYTHONUTF8", L"1"}};
-    deps_.acquire(Dep::YtDlp);
-    deps_.acquire(Dep::Deno);
+    Hold hold(deps_, {Dep::YtDlp, Dep::Deno});
     // Entries go to the list batch by batch as yt-dlp pages through the playlist. The first batch gives the
     // slot back: a long playlist never holds up the other links.
-    AnalyzeResult a = analyzeLink(deps_.ytdlp(), buildInfoArgs(url, true, deps_.deno(), &auth), po, stopped,
+    AnalyzeResult a = analyzeLink(deps_.ytdlp(), buildInfoArgs(url, true, deps_.deno(), &auth), ytdlpOpts(), stopped,
                                   [&](const std::string& title, std::vector<YtEntry>&& batch) {
                                       WorkResult b;
                                       b.type = WorkResult::Entries;
@@ -2003,8 +1973,7 @@ void MainWindow::readLink(uint64_t key, const std::wstring& url, const CancelFla
                                       b.entries = std::move(batch);
                                       post(std::move(b));
                                   });
-    deps_.release(Dep::Deno);
-    deps_.release(Dep::YtDlp);
+    hold.drop();
     if (stop_) return;
     if (a.canceled) {
         r.playlist = true;
@@ -2119,8 +2088,8 @@ bool MainWindow::confirmPlaylist(const DlGroup& g) {
     auto what = count < (int)g.items.size() ? L"Playlist selection: " : g.loading ? L"Every entry read so far: " : L"Entire playlist: ";
     std::wstring more = g.loading ? L"\nThe playlist is still being read; later entries stay in the list." : L"";
     if (settingsCopy().autoClear && count < (int)g.items.size()) more += L"\nThe unchecked entries leave the list (auto-clear).";
-    return runConfirm(hwnd_, L"Download playlist?", what + std::to_wstring(count) + (count == 1 ? L" video\n" : L" videos\n") + g.title.substr(0, 90) + L"\n" + sample + more,
-                      L"download", L"cancel", theme_, fonts_, dpi_);
+    return ask(L"Download playlist?", what + std::to_wstring(count) + (count == 1 ? L" video\n" : L" videos\n") + g.title.substr(0, 90) + L"\n" + sample + more,
+                      L"download", L"cancel");
 }
 
 void MainWindow::takeItems(uint64_t key, size_t count, int only, const Settings& s, std::vector<NewTask>& out) {
@@ -2190,8 +2159,7 @@ const Plan& MainWindow::plan(int tab, const FileRow& f) {
         } else {
             ConvertSpec spec = view_.convert;
             spec.accel = view_.convertEncoder();
-            std::lock_guard<std::mutex> lk(capsMu_);
-            it->second = planConvert(f.info, spec, caps_, f.cuts.active() ? &f.cuts : nullptr);
+            it->second = planConvert(f.info, spec, capsCopy(), f.cuts.active() ? &f.cuts : nullptr);
         }
     }
     return it->second;
@@ -2207,29 +2175,27 @@ void MainWindow::previewFile(const RowId& id) {
     const StreamInfo* source = f->info.video();
     const double duration = source && source->duration > 0 ? source->duration : f->info.duration;
     const std::wstring title = fileName(path) + L" · first video track\nFraming and filters shown; compression and HDR display may differ.";
-    auto render = [this, v, path, duration](const std::atomic<bool>& cancel) -> std::pair<HBITMAP, std::wstring> {
+    auto render = [this, v, path, duration](const std::atomic<bool>& cancel) -> RenderFrame::result_type {
         static std::mt19937 rng(std::random_device{}());
         const double at = duration > 0 ? duration * std::uniform_real_distribution<double>(0.15, 0.75)(rng) : 0;
         std::wstring filters = v.filters;
         if (!filters.empty()) filters += L",";
         filters += L"scale=" + std::to_wstring(v.width) + L":" + std::to_wstring(v.height) + L":flags=lanczos,setsar=1";
-        ProcOpts opts;
-        opts.lowPriority = true;
         auto grab = [&](double t) {
             return runCapture(deps_.ffmpeg(), {L"-hide_banner", L"-nostdin", L"-v", L"error", L"-ss", fmtFixed(t, 3), L"-i", path,
                                                L"-map", L"0:" + std::to_wstring(v.sourceIndex), L"-vf", filters,
                                                L"-frames:v", L"1", L"-c:v", L"rawvideo", L"-threads:v", L"1", L"-pix_fmt", L"bgra", L"-f", L"rawvideo", L"pipe:1"},
-                              opts, 25000, &cancel);
+                              {.lowPriority = true}, 25000, &cancel);
         };
-        deps_.acquire(Dep::FFmpeg);
+        Hold hold(deps_, {Dep::FFmpeg});
         Capture c = grab(at);
         if (!cancel && c.code == 0 && c.out.empty() && at > 0) c = grab(0);  // a short video track may end before the container duration
-        deps_.release(Dep::FFmpeg);
         if (cancel) return {};
         if (c.code != 0 || c.out.size() != (size_t)v.width * v.height * 4)
             return {nullptr, c.timedOut ? L"Preview timed out." : !c.startError.empty() ? c.startError : !c.err.empty() ? widen(trim(c.err).substr(0, 220)) : L"No frame could be decoded."};
-        HBITMAP bitmap = bitmapFromBgra(c.out.data(), v.width, v.height);
-        return {bitmap, bitmap ? L"" : L"Could not allocate the preview image."};
+        Picture picture = bitmapFromBgra(c.out.data(), v.width, v.height);
+        const wchar_t* error = picture ? L"" : L"Could not allocate the preview image.";
+        return {std::move(picture), error};
     };
     runPreview(hwnd_, title, v.width, v.height, render, theme_, fonts_, dpi_);
 }
@@ -2345,10 +2311,10 @@ void MainWindow::readPreview(const std::wstring& url, const std::wstring& infoFi
         if (stopped()) return post(std::move(r));
         if (deps_.waitReady(d, stop_)) continue;
         if (stop_) return;
-        r.error = std::wstring(depName(d)) + L" is not installed: " + deps_.view(d).error;
+        r.error = deps_.whyMissing(d);
         return post(std::move(r));
     }
-    for (Dep d : {Dep::YtDlp, Dep::Deno, Dep::FFmpeg}) deps_.acquire(d);
+    Hold hold(deps_, {Dep::YtDlp, Dep::Deno, Dep::FFmpeg});
     const Settings s = settingsCopy();
     static std::atomic<int> number{0};
     DlOptions o;
@@ -2362,8 +2328,7 @@ void MainWindow::readPreview(const std::wstring& url, const std::wstring& infoFi
     o.cookiesBrowser = s.cookiesBrowser;
     o.cookiesFile = s.cookiesFile;
     o.fragments = s.fragments;
-    ProcOpts po;
-    po.env = {{L"PYTHONIOENCODING", L"utf-8"}, {L"PYTHONUTF8", L"1"}};
+    ProcOpts po = ytdlpOpts();
     po.pathPrepend = {deps_.ffmpegDir(), dirName(deps_.deno())};
     std::mutex mu;
     std::string errors, first;  // the first format is the picture, nearly all of the bytes
@@ -2406,7 +2371,7 @@ void MainWindow::readPreview(const std::wstring& url, const std::wstring& infoFi
             r.error = L"yt-dlp left no file";
         }
     }
-    for (Dep d : {Dep::FFmpeg, Dep::Deno, Dep::YtDlp}) deps_.release(d);
+    hold.drop();
     if (stopped() || !r.error.empty()) {  // whatever it left
         for (auto& n : filesStartingWith(o.outDir, o.outStem + L".")) DeleteFileW(joinPath(o.outDir, n).c_str());
         r.path.clear();
@@ -2521,9 +2486,9 @@ void MainWindow::startAll(int tab) {
 }
 
 void MainWindow::clearList(int tab) {
-    if (!runConfirm(hwnd_, L"Clear this list?",
+    if (!ask(L"Clear this list?",
                     L"Remove every item in this list and cancel its unfinished tasks. Finished files and the download history stay.",
-                    L"clear all", L"keep items", theme_, fonts_, dpi_))
+                    L"clear all", L"keep items"))
         return;
     if (tab == 0) {
         for (auto& g : groups_) *g.cancel = true;
@@ -2575,9 +2540,9 @@ std::wstring MainWindow::editText(Edit e) const {
 
 void MainWindow::repairTools(bool rebuild) {
     if (deps_.repairing()) return;
-    if (rebuild && !runConfirm(hwnd_, L"Rebuild managed tools?",
+    if (rebuild && !ask(L"Rebuild managed tools?",
         L"Download and test fresh copies of yt-dlp, FFmpeg, FFprobe and Deno. This replaces the current tools and can replace their rollback copies. Running tasks finish with the tools they started with. Your settings, media, history and queue stay unchanged.",
-        L"rebuild tools", L"cancel", theme_, fonts_, dpi_)) return;
+        L"rebuild tools", L"cancel")) return;
     std::vector<std::wstring> errors;
     for (auto it = tasks_.rbegin(); it != tasks_.rend() && errors.size() < 36; ++it) {
         if (it->state != TaskState::Failed) continue;
@@ -2600,10 +2565,10 @@ void MainWindow::detectEncodersIfNeeded() {
     if (settingsCopy().encoderCapsFor == deps_.ffmpegHash() + "|" + kCapsVersion) return;
     capsRunning_ = true;
     spawn([this] {
-        deps_.acquire(Dep::FFmpeg);
+        Hold hold(deps_, {Dep::FFmpeg});
         std::string hash = deps_.ffmpegHash() + "|" + kCapsVersion;
         EncoderCaps c = detectEncoders(deps_.ffmpeg(), &stop_);
-        deps_.release(Dep::FFmpeg);
+        hold.drop();
         if (stop_) return;
         {
             std::lock_guard<std::mutex> lk(capsMu_);

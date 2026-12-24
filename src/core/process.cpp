@@ -90,8 +90,7 @@ bool Process::start(const std::wstring& exe, const std::vector<std::wstring>& ar
     si.StartupInfo.hStdOutput = outW;
     si.StartupInfo.hStdError = errW;
     PROCESS_INFORMATION pi{};
-    std::wstring cmd = quoteArg(exe);
-    for (auto& a : args) cmd += L" " + quoteArg(a);
+    std::wstring cmd = quoteArg(exe) + L" " + joinArgs(args);
     std::wstring env = buildEnv(opts);
     DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT;
     if (opts.lowPriority) flags |= BELOW_NORMAL_PRIORITY_CLASS;
@@ -233,6 +232,12 @@ Capture runCapture(const std::wstring& exe, const std::vector<std::wstring>& arg
     }
     c.code = p.wait();
     return c;
+}
+
+Capture unzip(const std::wstring& file, const std::wstring& dir, unsigned timeoutMs, const std::atomic<bool>* cancel) {
+    wchar_t sys[MAX_PATH];
+    GetSystemDirectoryW(sys, MAX_PATH);
+    return runCapture(joinPath(sys, L"tar.exe"), {L"-xf", file, L"-C", dir}, {}, timeoutMs, cancel);
 }
 
 }  // namespace ea

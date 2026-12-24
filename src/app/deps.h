@@ -7,6 +7,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <thread>
 #include <vector>
 
@@ -20,8 +21,8 @@ const wchar_t* depName(Dep d);
 struct DepView {
     bool present = false, busy = false;
     double progress = -1;
-    std::wstring version, status, error, health, channel, path;
-    bool staged = false;
+    std::wstring version, status, error, health, channel = L"stable", path;
+    bool staged = false;  // an update waits for the tasks that use the tool
     int64_t checked = 0;
     bool hasPrevious = false;
 };
@@ -59,22 +60,21 @@ public:
     // Blocks until the tool is installed or cancel is set.
     // False when canceled, stopping, or the tool is missing and its install failed (view(d).error says why).
     bool waitReady(Dep d, const std::atomic<bool>& cancel);
+    std::wstring whyMissing(Dep d) const { return std::wstring(depName(d)) + L" is not installed: " + view(d).error; }
 
 private:
-    struct State {
-        std::wstring version, channel = L"stable";
+    struct State : DepView {
         std::string sha, skipSha;
-        int64_t checked = 0, installed = 0;
-        bool present = false, busy = false;
-        double progress = -1;
-        std::wstring status, error, health;
+        int64_t installed = 0;
         int users = 0;
-        bool pendingSwap = false, hasPrevious = false;
         std::wstring pendingVersion, pendingChannel;
         std::string pendingSha;
     };
+    template <class S, class F> static void fields(S& s, F&& f);  // what deps.json keeps of a tool
     std::wstring root(Dep d) const;
+    std::wstring current(Dep d) const;
     std::wstring exeIn(Dep d, const std::wstring& dir) const;
+    bool complete(Dep d, const std::wstring& dir) const;  // the folder has every program of the tool
     bool hasPrevious(Dep d) const;  // looks at the disk
     bool install(Dep d, bool reinstall, std::wstring& note, const wchar_t* requestedChannel = nullptr);
     bool checkLocal(Dep d, std::wstring& version, std::wstring& error);
@@ -103,5 +103,23 @@ private:
 };
 
 std::string extractHash(const std::string& text, const std::string& name);
+
+// Keeps tools from being swapped by an update while they are used.
+class Hold {
+public:
+    Hold(Deps& d, std::vector<Dep> tools) : deps_(d), tools_(std::move(tools)) {
+        for (Dep t : tools_) deps_.acquire(t);
+    }
+    ~Hold() { drop(); }
+    Hold(const Hold&) = delete;
+    Hold& operator=(const Hold&) = delete;
+    void drop() {
+        for (Dep t : std::exchange(tools_, {})) deps_.release(t);
+    }
+
+private:
+    Deps& deps_;
+    std::vector<Dep> tools_;
+};
 
 }  // namespace ea

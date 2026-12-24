@@ -1,6 +1,10 @@
 // Minimal JSON: enough for ffprobe, yt-dlp -J and our own settings/queue files.
 #pragma once
+#include <algorithm>
+#include <climits>
+#include <cstdint>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -50,5 +54,33 @@ struct Value {
 
 bool parse(const std::string& text, Value& out, std::string* err = nullptr);
 std::string dump(const Value& v, bool pretty = false);
+Value load(const std::wstring& path);  // Null when the file is missing or damaged
+
+// A stored struct names its fields once, in a function that hands each one to `f`: f("key", field) or, for a
+// number or an enum, f("key", field, lowest, highest). Save writes them; Load reads them back, clamped, and a
+// missing or unreadable value leaves the field as it is (its default).
+struct Save {
+    Value v = Value::object();
+    template <class T> void operator()(const char* k, const T& x, double = 0, double = 0) {
+        if constexpr (std::is_enum_v<T>) v.set(k, (int)x);
+        else if constexpr (requires { x.toJson(); }) v.set(k, x.toJson());
+        else if constexpr (std::is_same_v<T, int64_t>) v.set(k, (long long)x);
+        else v.set(k, x);
+    }
+};
+struct Load {
+    const Value& v;
+    template <class T> void operator()(const char* k, T& x, double lo = INT_MIN, double hi = INT_MAX) const {
+        const Value& j = v[k];
+        if constexpr (std::is_same_v<T, Value>) x = j;
+        else if constexpr (std::is_same_v<T, std::string>) x = j.str(x);
+        else if constexpr (std::is_same_v<T, std::wstring>) x = j.wstr(x);
+        else if constexpr (std::is_same_v<T, bool>) x = j.boolean(x);
+        else if constexpr (std::is_same_v<T, int64_t>) x = j.integer(x);
+        else if constexpr (std::is_same_v<T, double>) x = std::clamp(j.num(x), lo, hi);
+        else if constexpr (requires { T::fromJson(j); }) x = T::fromJson(j);
+        else x = (T)std::clamp((int)j.num((double)(int)x), (int)lo, (int)hi);
+    }
+};
 
 }  // namespace ea::json

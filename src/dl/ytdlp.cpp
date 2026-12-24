@@ -180,18 +180,6 @@ static YtResult fromValue(const json::Value& v) {
     return r;
 }
 
-const wchar_t* dlOutName(DlOut o) {
-    switch (o) {
-        case DlOut::MP4: return L"MP4";
-        case DlOut::MOV: return L"MOV";
-        case DlOut::Original: return L"original";
-        case DlOut::AudioMP3: return L"MP3 320";
-        case DlOut::AudioWAV: return L"WAV";
-        case DlOut::AudioOriginal: return L"audio original";
-    }
-    return L"";
-}
-
 const wchar_t* dlQualityName(int crf) { return crf <= 12 ? L"extreme" : crf <= 14 ? L"high" : L"normal"; }
 
 bool dlOutIsAudio(DlOut o) { return o == DlOut::AudioMP3 || o == DlOut::AudioWAV || o == DlOut::AudioOriginal; }
@@ -427,6 +415,8 @@ static void authArgs(std::vector<std::wstring>& a, const DlOptions& o) {
     else if (!o.cookiesBrowser.empty()) a.insert(a.end(), {L"--cookies-from-browser", o.cookiesBrowser});
 }
 
+ProcOpts ytdlpOpts() { return {.env = {{L"PYTHONIOENCODING", L"utf-8"}, {L"PYTHONUTF8", L"1"}}}; }
+
 std::vector<std::wstring> buildInfoArgs(const std::wstring& url, bool flat, const std::wstring& deno, const DlOptions* auth) {
     std::vector<std::wstring> a = {L"--ignore-config", L"--color", L"never", L"--no-warnings"};
     // Flat: one JSON line per entry as each page arrives (--lazy-playlist), not one document at the end.
@@ -540,46 +530,32 @@ DlError classifyError(const std::string& t, std::wstring& msg, std::wstring& hin
     for (auto& line : split(t, '\n'))
         if (startsWith(trim(line), "ERROR:")) last = trim(line).substr(6);
     msg = widen(trim(last.empty() ? (t.size() > 300 ? t.substr(t.size() - 300) : t) : last));
-    auto has = [&](const char* s) { return l.find(s) != std::string::npos; };
-    if (has("no space left") || has("errno 28") || has("disk full")) {
-        hint = L"The disk is full. Free space or change the output folder, then Retry.";
-        return DlError::Disk;
-    }
-    if (has("unsupported url") || has("is not a valid url")) {
-        hint = L"yt-dlp does not recognise this address. Check the link.";
-        return DlError::Url;
-    }
-    if (has("sign in to confirm") || has("login required") || has("private video") || has("members-only") || has("join this channel") ||
-        has("age-restricted") || has("confirm your age") || has("use --cookies") || (has("cookies") && has("authentication"))) {
-        hint = L"This needs a signed-in account. In Settings pick the browser you are signed in with (cookies), then Retry.";
-        return DlError::Auth;
-    }
-    if (has("not available in your country") || has("geo restrict") || has("geo-restrict")) {
-        hint = L"Blocked in your region. A VPN may help; nothing in the app can bypass it.";
-        return DlError::Geo;
-    }
-    if (has("is live") || has("live event will begin") || has("premieres in")) {
-        hint = L"Live or upcoming: retry after it ends.";
-        return DlError::Live;
-    }
-    if (has("video unavailable") || has("has been removed") || has("this video is not available") || has("http error 404") || has("does not exist")) {
-        hint = L"The video is gone or private.";
-        return DlError::Unavailable;
-    }
-    if (has("requested format is not available")) {
-        hint = L"The chosen format vanished between analysis and download. Retry re-analyses it.";
-        return DlError::Format;
-    }
-    if (has("unable to extract") || has("nsig") || has("signature extraction") || has("failed to extract") || has("http error 403") ||
-        has("precondition check failed") || has("please report this issue") || has("player response") || has("unable to download api page") ||
-        has("challenge") || has("po token")) {
-        hint = L"The site changed and yt-dlp could not read it. Encode All updates yt-dlp and retries automatically.";
-        return DlError::Extraction;
-    }
-    if (has("timed out") || has("getaddrinfo") || has("connection reset") || has("network is unreachable") || has("http error 5") || has("unable to download") ||
-        has("connection aborted") || has("ssl") || has("remote end closed")) {
-        hint = L"Network problem. Retry resumes where it stopped.";
-        return DlError::Network;
+    auto has = [&](const char* s) { return contains(l, s); };
+    // The first row that matches decides, so the specific ones come first.
+    static const struct {
+        DlError error;
+        std::vector<const char*> signs;
+        const wchar_t* hint;
+    } kinds[] = {
+        {DlError::Disk, {"no space left", "errno 28", "disk full"}, L"The disk is full. Free space or change the output folder, then Retry."},
+        {DlError::Url, {"unsupported url", "is not a valid url"}, L"yt-dlp does not recognise this address. Check the link."},
+        {DlError::Auth, {"sign in to confirm", "login required", "private video", "members-only", "join this channel", "age-restricted", "confirm your age", "use --cookies"},
+         L"This needs a signed-in account. In Settings pick the browser you are signed in with (cookies), then Retry."},
+        {DlError::Geo, {"not available in your country", "geo restrict", "geo-restrict"}, L"Blocked in your region. A VPN may help; nothing in the app can bypass it."},
+        {DlError::Live, {"is live", "live event will begin", "premieres in"}, L"Live or upcoming: retry after it ends."},
+        {DlError::Unavailable, {"video unavailable", "has been removed", "this video is not available", "http error 404", "does not exist"}, L"The video is gone or private."},
+        {DlError::Format, {"requested format is not available"}, L"The chosen format vanished between analysis and download. Retry re-analyses it."},
+        {DlError::Extraction, {"unable to extract", "nsig", "signature extraction", "failed to extract", "http error 403", "precondition check failed", "please report this issue",
+                               "player response", "unable to download api page", "challenge", "po token"},
+         L"The site changed and yt-dlp could not read it. Encode All updates yt-dlp and retries automatically."},
+        {DlError::Network, {"timed out", "getaddrinfo", "connection reset", "network is unreachable", "http error 5", "unable to download", "connection aborted", "ssl", "remote end closed"},
+         L"Network problem. Retry resumes where it stopped."}};
+    for (auto& k : kinds) {
+        const bool cookies = k.error == DlError::Auth && has("cookies") && has("authentication");
+        if (cookies || std::any_of(k.signs.begin(), k.signs.end(), has)) {
+            hint = k.hint;
+            return k.error;
+        }
     }
     hint = L"See the log for details. Retry resumes where it stopped.";
     return DlError::Unknown;

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.18 - 2026-12-24
+The same app with about 850 fewer lines of code. Nothing looks or works differently.
+- One place for things that were written out several times: stored settings, tasks, presets and tool records name each field once for saving and loading; containers, encoders, DNxHR profiles, tools and yt-dlp errors are tables; Convert, Remux and cuts share the code that writes sound, subtitles, chapters and the end of a plan.
+- Menus, confirmations, the preview and the cut editor share how they open, block the window behind them and paint. Pictures and tool locks free themselves, so an early exit cannot leak one.
+- Checked against 1.0.17: every click, drag and key on 1,500 random layouts of the pages, the pixels of the menus, dialogs and cut editor, and the FFmpeg and yt-dlp command lines are identical. A first install, a held update and a rollback of the tools were run for real.
+
 ## 1.0.17 - 2026-12-24
 A design pass over every screen: quieter at rest, clearer under the mouse, and smoother to move through.
 - Calmer: frames, separators, scroll marks and disabled controls each have their own shade of gray, so what matters stands out. A row's buttons stay gray until the mouse is on them (the one that starts it is in full ink), choices not taken are gray, and labels in Settings step back. The title goes quiet when another window is in front, and the window dims behind a confirmation.

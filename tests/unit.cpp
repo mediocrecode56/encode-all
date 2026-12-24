@@ -189,9 +189,6 @@ static void testCompat() {
     CHECK(fitStream(Container::MKV, s) == Fit::Copy);
     s.codec = "subrip";
     CHECK(fitStream(Container::MP4, s) == Fit::Convert);
-    CHECK(ytCodecFitsMp4("av01.0.08M.08", "opus"));
-    CHECK(ytCodecFitsMp4("avc1.640028", "mp4a.40.2"));
-    CHECK(!ytCodecFitsMp4("vp9", "vorbis"));
     CHECK(normalizeYtCodec("vp09.02.51.10.01.09.16.09.00") == "vp9");
     CHECK(normalizeYtCodec("mp4a.40.2") == "aac" && normalizeYtCodec("mp4a.40.5") == "aac" && normalizeYtCodec("mp4a.40.34") == "mp3");
     CHECK(normalizeYtCodec("mp4a.6B") == "mp3" && normalizeYtCodec("mp4a.a5") == "ac3" && normalizeYtCodec("mp4a.a6") == "eac3");

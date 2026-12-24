@@ -13,6 +13,8 @@
 #include <thread>
 #include <vector>
 
+#include "gfx.h"
+
 namespace ea::ui {
 
 class Thumbs {
@@ -27,7 +29,7 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     std::deque<std::string> todo_;
-    std::map<std::string, HBITMAP> cache_;
+    std::map<std::string, Picture> cache_;
     std::map<std::string, bool> pending_;
     std::deque<std::string> order_;
     std::vector<std::thread> threads_;

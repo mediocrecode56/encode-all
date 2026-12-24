@@ -4,50 +4,14 @@
 
 namespace ea {
 
-const wchar_t* containerName(Container c) {
-    switch (c) {
-        case Container::MP4: return L"MP4";
-        case Container::MOV: return L"MOV";
-        case Container::MKV: return L"MKV";
-        case Container::M4A: return L"M4A";
-        case Container::MP3: return L"MP3";
-        case Container::FLAC: return L"FLAC";
-        case Container::WAV: return L"WAV";
-        case Container::OPUS: return L"OPUS";
-        case Container::WEBM: return L"WEBM";
-    }
-    return L"?";
-}
-
-const wchar_t* containerExt(Container c) {
-    switch (c) {
-        case Container::MP4: return L".mp4";
-        case Container::MOV: return L".mov";
-        case Container::MKV: return L".mkv";
-        case Container::M4A: return L".m4a";
-        case Container::MP3: return L".mp3";
-        case Container::FLAC: return L".flac";
-        case Container::WAV: return L".wav";
-        case Container::OPUS: return L".opus";
-        case Container::WEBM: return L".webm";
-    }
-    return L"";
-}
-
-const char* containerMuxer(Container c) {
-    switch (c) {
-        case Container::MP4: return "mp4";
-        case Container::MOV: return "mov";
-        case Container::MKV: return "matroska";
-        case Container::M4A: return "ipod";
-        case Container::MP3: return "mp3";
-        case Container::FLAC: return "flac";
-        case Container::WAV: return "wav";
-        case Container::OPUS: return "ogg";
-        case Container::WEBM: return "webm";
-    }
-    return "";
-}
+static const struct {
+    const wchar_t *name, *ext;
+    const char* muxer;
+} kContainers[] = {{L"MP4", L".mp4", "mp4"},    {L"MOV", L".mov", "mov"}, {L"MKV", L".mkv", "matroska"}, {L"M4A", L".m4a", "ipod"}, {L"MP3", L".mp3", "mp3"},
+                   {L"FLAC", L".flac", "flac"}, {L"WAV", L".wav", "wav"}, {L"OPUS", L".opus", "ogg"},    {L"WEBM", L".webm", "webm"}};
+const wchar_t* containerName(Container c) { return kContainers[(int)c].name; }
+const wchar_t* containerExt(Container c) { return kContainers[(int)c].ext; }
+const char* containerMuxer(Container c) { return kContainers[(int)c].muxer; }
 
 static bool in(const std::string& c, std::initializer_list<const char*> l) {
     for (auto x : l)
@@ -129,13 +93,6 @@ std::string normalizeYtCodec(const std::string& raw) {
     if (startsWith(c, "ec-3") || c == "mp4a.a6") return "eac3";
     if (startsWith(c, "mp4a")) return "aac";
     return c;  // "opus", "vorbis", "flac", "alac", ... already are FFmpeg's names
-}
-
-bool ytCodecFitsMp4(const std::string& vcodec, const std::string& acodec) {
-    std::string v = normalizeYtCodec(vcodec), a = normalizeYtCodec(acodec);
-    bool vok = v.empty() || in(v, {"h264", "hevc", "av1", "vp9"});
-    bool aok = a.empty() || in(a, {"aac", "opus", "mp3", "ac3", "eac3", "flac", "alac"});
-    return vok && aok;
 }
 
 bool chaptersFit(Container c) { return c == Container::MP4 || c == Container::MOV || c == Container::MKV || c == Container::M4A || c == Container::WEBM; }

@@ -21,7 +21,6 @@ const char* containerMuxer(Container c);    // ffmpeg -f value
 
 Fit fitStream(Container c, const StreamInfo& s);
 // Same question for yt-dlp format codecs ("avc1.640028", "opus", "mp4a.40.2", "av01.0.08M.08").
-bool ytCodecFitsMp4(const std::string& vcodec, const std::string& acodec);
 std::string normalizeYtCodec(const std::string& c);  // "avc1.64..." -> "h264", "mp4a.40.2" -> "aac", "none" -> ""
 bool chaptersFit(Container c);
 bool attachmentsFit(Container c);

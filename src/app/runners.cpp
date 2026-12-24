@@ -122,27 +122,46 @@ bool isHwEncoderFailure(const std::string& t) {
     return false;
 }
 
-// Releases a dependency when the runner leaves, so updates can swap it.
-struct Hold {
-    Deps& d;
-    Dep dep;
-    bool held = false;
-    Hold(Deps& deps, Dep x) : d(deps), dep(x) {
-        d.acquire(dep);
-        held = true;
-    }
-    void drop() {
-        if (held) d.release(dep);
-        held = false;
-    }
-    ~Hold() { drop(); }
-};
-
 static RunResult fail(const std::wstring& e, const std::wstring& hint = L"") {
     RunResult r;
     r.error = e;
     r.hint = hint;
     return r;
+}
+
+// What a program printed as errors, collected from its reader threads.
+class ErrorText {
+public:
+    void add(const std::string& line) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (text_.size() < 65536) text_ += line + "\n";
+    }
+    std::string text() const { return text_; }  // once the program has ended
+
+private:
+    std::mutex mu_;
+    std::string text_;
+};
+
+// Files that go when the runner leaves, however it ends.
+struct TempFiles {
+    std::vector<std::wstring> paths;
+    ~TempFiles() {
+        for (auto& p : paths) removeFile(p);
+    }
+};
+
+// False (and why, in `r`) when the folder of `path` has less than `need` bytes left.
+static bool hasSpace(const std::wstring& path, double need, RunResult& r) {
+    const uint64_t free = freeSpace(dirName(path));
+    if (free == UINT64_MAX || need <= (double)free) return true;
+    r = fail(L"Not enough disk space: needs about " + fmtBytes(need) + L", " + fmtBytes((double)free) + L" free", L"Free space or pick another output folder, then Retry.");
+    return false;
+}
+
+static void logPlan(RunCtx& c, const Plan& plan) {
+    for (auto& l : plan.lines) c.log(L"plan: " + l);
+    for (auto& w : plan.warnings) c.log(L"note: " + w);
 }
 
 // Empty when every tool is there; otherwise why not ("Canceled" or the failed install).
@@ -151,8 +170,7 @@ static std::wstring waitTools(RunCtx& c, std::initializer_list<Dep> deps) {
         if (c.deps.ready(d)) continue;
         c.stage(std::wstring(L"waiting for ") + depName(d) + L" to install");
         if (!c.deps.waitReady(d, c.t.cancel)) {
-            std::wstring e = c.t.cancel ? L"" : c.deps.view(d).error;
-            return e.empty() ? L"Canceled" : std::wstring(depName(d)) + L" is not installed: " + e;
+            return c.t.cancel || c.deps.view(d).error.empty() ? L"Canceled" : c.deps.whyMissing(d);
         }
     }
     return L"";
@@ -339,11 +357,8 @@ static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const Media
                                std::wstring& finalPath, MediaInfo& outInfo, const std::vector<std::wstring>& inputs = {}) {
     std::wstring tmp = outPath + L"." + std::to_wstring(c.t.id) + L".tmp";
     removeFile(tmp);
-    double need = plan.estBytes > 0 ? plan.estBytes * 1.1 : (double)src.size;
-    uint64_t free = freeSpace(dirName(outPath));
-    if (free != UINT64_MAX && need > (double)free)
-        return fail(L"Not enough disk space: needs about " + fmtBytes(need) + L", " + fmtBytes((double)free) + L" free",
-                    L"Free space or pick another output folder, then Retry.");
+    RunResult r;
+    if (!hasSpace(outPath, plan.estBytes > 0 ? plan.estBytes * 1.1 : (double)src.size, r)) return r;
     // A two-pass encode keeps its pass log in the temp folder, where FFmpeg runs (a relative name needs
     // no escaping inside x265-params).
     std::wstring passLog = L"ea-pass-" + std::to_wstring(c.t.id);
@@ -365,12 +380,8 @@ static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const Media
         a.push_back(out);
         return a;
     };
-    auto removePassLogs = [&] {
-        for (auto& n : filesStartingWith(tmpDir(), passLog)) removeFile(joinPath(tmpDir(), n));
-    };
     double dur = expectDur > 0 ? expectDur : src.duration;
-    std::string errText;
-    std::mutex em;
+    ErrorText errors;
     ProcOpts opts;
     opts.lowPriority = c.settings.lowPriority;
     if (plan.twoPass) opts.cwd = tmpDir();
@@ -386,8 +397,7 @@ static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const Media
         code = c.run(c.deps.ffmpeg(), args, opts,
                      [&](const std::string& line, bool isErr) {
                          if (isErr) {
-                             std::lock_guard<std::mutex> lk(em);
-                             if (errText.size() < 65536) errText += line + "\n";
+                             errors.add(line);
                              c.log(widen(line));
                              return;
                          }
@@ -404,14 +414,16 @@ static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const Media
                      },
                      &startErr);
     }
-    if (plan.twoPass) removePassLogs();
+    if (plan.twoPass)
+        for (auto& n : filesStartingWith(tmpDir(), passLog)) removeFile(joinPath(tmpDir(), n));
     if (c.canceled()) {
         removeFile(tmp);
         return fail(L"Canceled");
     }
     if (code != 0) {
         removeFile(tmp);
-        RunResult r = fail(startErr.empty() ? L"FFmpeg failed: " + lastLines(errText, 4) : startErr);
+        const std::string errText = errors.text();
+        r = fail(startErr.empty() ? L"FFmpeg failed: " + lastLines(errText, 4) : startErr);
         std::string l = lower(errText);
         if (contains(l, "no space left") || contains(l, "disk full")) r.hint = L"The disk is full. Free space, then Retry.";
         else if (contains(l, "invalid data found") || contains(l, "moov atom not found")) r.hint = L"The source file is damaged or incomplete.";
@@ -445,7 +457,6 @@ static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const Media
     }
     double secs = (GetTickCount64() - t0) / 1000.0;
     c.log(summary + L" in " + fmtDuration(secs));
-    RunResult r;
     r.ok = true;
     r.result = briefMedia(outInfo) + L"  \u00b7  verified";
     return r;
@@ -539,18 +550,9 @@ static RunResult runLosslessCut(RunCtx& c, const std::wstring& input, const Medi
     const int parts = (int)keep.size();
     const double st = mi.startTime;
     auto atEnd = [&](int k) { return k == parts - 1 && keep[k].second >= mi.duration - 1e-6; };
-    uint64_t free = freeSpace(dirName(outPath));
-    if (free != UINT64_MAX && plan.estBytes * 2.1 > (double)free)
-        return fail(L"Not enough disk space: the cut needs about " + fmtBytes(plan.estBytes * 2.1) + L" while it works, " + fmtBytes((double)free) +
-                        L" free",
-                    L"Free space or pick another output folder, then Retry.");
-    std::vector<std::wstring> temps;
-    struct Cleanup {
-        std::vector<std::wstring>& f;
-        ~Cleanup() {
-            for (auto& x : f) removeFile(x);
-        }
-    } cleanup{temps};
+    RunResult r;
+    if (!hasSpace(outPath, plan.estBytes * 2.1, r)) return r;  // the parts, then the joined file
+    TempFiles temps;
     std::wstring base = outPath + L"." + std::to_wstring(c.t.id) + L".cut";
     ProcOpts opts;
     opts.lowPriority = c.settings.lowPriority;
@@ -558,19 +560,17 @@ static RunResult runLosslessCut(RunCtx& c, const std::wstring& input, const Medi
     auto ff = [&](std::vector<std::wstring> args) {
         std::vector<std::wstring> a = {L"-hide_banner", L"-nostdin", L"-y", L"-v", L"error"};
         a.insert(a.end(), args.begin(), args.end());
-        std::string errText;
-        std::mutex em;
+        ErrorText errors;
         std::wstring startErr;
         int code = c.run(c.deps.ffmpeg(), a, opts,
                          [&](const std::string& line, bool isErr) {
                              if (!isErr) return;
-                             std::lock_guard<std::mutex> lk(em);
-                             if (errText.size() < 65536) errText += line + "\n";
+                             errors.add(line);
                              c.log(widen(line));
                          },
                          &startErr);
         if (c.canceled()) err = L"Canceled";
-        else if (code != 0) err = startErr.empty() ? L"FFmpeg failed while cutting: " + lastLines(errText, 3) : startErr;
+        else if (code != 0) err = startErr.empty() ? L"FFmpeg failed while cutting: " + lastLines(errors.text(), 3) : startErr;
         return !c.canceled() && code == 0;
     };
     const std::wstring dropEarly = L"noise=drop=lt(pts*tb\\,0)";  // packets the seek returned from before the cut
@@ -593,7 +593,7 @@ static RunResult runLosslessCut(RunCtx& c, const std::wstring& input, const Medi
         const std::wstring partFmt = t.mode != CutTrack::Subtitle ? L"nut" : movText ? L"mp4" : L"matroska";
         auto partFile = [&](int k) {
             std::wstring f = base + L"-s" + idx + L"-p" + std::to_wstring(k) + (t.mode != CutTrack::Subtitle ? L".nut" : movText ? L".mp4" : L".mkv");
-            temps.push_back(f);
+            temps.paths.push_back(f);
             return f;
         };
         // Part k of this stream into its own file. From the start of the file nothing is dropped; anywhere
@@ -624,11 +624,7 @@ static RunResult runLosslessCut(RunCtx& c, const std::wstring& input, const Medi
         auto firstPts = [&](double& v) {
             std::vector<ProbePacket> pk;
             if (!probePackets(c, input, t.index, L"%+#32", st, pk, err)) return false;
-            if (pk.empty()) {
-                v = 0;
-                return true;
-            }
-            v = pk[0].pts;
+            v = pk.empty() ? 0 : pk[0].pts;
             for (auto& p : pk) v = std::min(v, p.pts);
             return true;
         };
@@ -644,26 +640,18 @@ static RunResult runLosslessCut(RunCtx& c, const std::wstring& input, const Medi
                 if (!atEnd(k) || !fromStart) {
                     std::vector<ProbePacket> pk;
                     if (!probePackets(c, input, t.index, span(a - 1, atEnd(k) ? a + 1 : b + 2, st), st, pk, err)) return fail(err);
-                    size_t ia = 0, ib = pk.size();
-                    if (!fromStart) {
-                        ia = pk.size();
-                        for (size_t i = 0; i < pk.size(); i++)
-                            if (pk[i].key && std::fabs(pk[i].pts - a) <= tol) {
-                                ia = i;
-                                break;
-                            }
-                        if (ia == pk.size())
-                            return fail(L"The cut at " + fmtFixed(a, 3) + L" s is not on a keyframe of this file.", L"Open the cut editor again: it shows the keyframes.");
-                    }
+                    auto keyAt = [&](double t, size_t from) {
+                        while (from < pk.size() && !(pk[from].key && std::fabs(pk[from].pts - t) <= tol)) from++;
+                        return from;
+                    };
+                    auto noKey = [](double t) {
+                        return fail(L"The cut at " + fmtFixed(t, 3) + L" s is not on a keyframe of this file.", L"Open the cut editor again: it shows the keyframes.");
+                    };
+                    const size_t ia = fromStart ? 0 : keyAt(a, 0);
+                    if (!fromStart && ia == pk.size()) return noKey(a);
                     if (!atEnd(k)) {
-                        ib = pk.size();
-                        for (size_t i = ia + 1; i < pk.size(); i++)
-                            if (pk[i].key && std::fabs(pk[i].pts - b) <= tol) {
-                                ib = i;
-                                break;
-                            }
-                        if (ib == pk.size())
-                            return fail(L"The cut at " + fmtFixed(b, 3) + L" s is not on a keyframe of this file.", L"Open the cut editor again: it shows the keyframes.");
+                        const size_t ib = keyAt(b, ia + 1);
+                        if (ib >= pk.size()) return noKey(b);
                         frames = 0;  // from the start of the file nothing is dropped, so every packet counts
                         for (size_t i = ia; i < ib; i++)
                             if (fromStart || pk[i].pts >= a - tol) frames++;
@@ -717,7 +705,7 @@ static RunResult runLosslessCut(RunCtx& c, const std::wstring& input, const Medi
             }
         }
         std::wstring listFile = base + L"-s" + idx + L".txt";
-        temps.push_back(listFile);
+        temps.paths.push_back(listFile);
         if (!writeFileAtomic(listFile, list)) return fail(L"Cannot write the cut list beside the output.");
         if (std::fabs(offset) > 1e-6) inputs.insert(inputs.end(), {L"-itsoffset", secs(offset)});
         inputs.insert(inputs.end(), {L"-f", L"concat", L"-safe", L"0", L"-i", listFile});
@@ -728,7 +716,7 @@ static RunResult runLosslessCut(RunCtx& c, const std::wstring& input, const Medi
     c.stage(L"joining the parts");
     c.progFrom = 0.85;
     c.progSpan = 0.15;
-    RunResult r = runFfmpegPlan(c, input, mi, plan, outPath, plan.outDuration, finalPath, outInfo, inputs);
+    r = runFfmpegPlan(c, input, mi, plan, outPath, plan.outDuration, finalPath, outInfo, inputs);
     c.progFrom = 0;
     c.progSpan = 1;
     return r;
@@ -751,15 +739,14 @@ RunResult runDownload(RunCtx& c) {
     }
     DlOut out = (DlOut)std::clamp((int)sp["out"].num(0), 0, 5);
     if (auto why = waitTools(c, {Dep::YtDlp, Dep::FFmpeg, Dep::Deno}); !why.empty()) return fail(why);
-    Hold hy(c.deps, Dep::YtDlp), hf(c.deps, Dep::FFmpeg), hd(c.deps, Dep::Deno);
+    Hold ytdlp(c.deps, {Dep::YtDlp}), others(c.deps, {Dep::FFmpeg, Dep::Deno});
     const std::wstring ytVersion = c.deps.view(Dep::YtDlp).version;  // held: it does not change while this runs
     DlOptions o;
     o.cookiesBrowser = c.settings.cookiesBrowser;
     o.cookiesFile = c.settings.cookiesFile;
     o.deno = c.deps.deno();
     o.ffmpegDir = c.deps.ffmpegDir();
-    ProcOpts popts;
-    popts.env = {{L"PYTHONIOENCODING", L"utf-8"}, {L"PYTHONUTF8", L"1"}};
+    ProcOpts popts = ytdlpOpts();
     popts.pathPrepend = {c.deps.ffmpegDir(), dirName(c.deps.deno())};
     popts.lowPriority = c.settings.lowPriority;  // yt-dlp starts FFmpeg itself
 
@@ -770,7 +757,7 @@ RunResult runDownload(RunCtx& c) {
         const bool refused = contains(lower(errText), "http error 403");
         if (e == DlError::Extraction && !c.t.triedUpdate) {
             c.stage(L"site changed: updating yt-dlp");
-            hy.drop();
+            ytdlp.drop();
             std::wstring note;
             auto update = c.deps.updateYtDlpNow(ytVersion, c.settings.nightlyFallback, note);
             c.log(note);
@@ -809,18 +796,16 @@ RunResult runDownload(RunCtx& c) {
     bool fresh = !infoFile.empty() && fileExists(infoFile) && nowUnix() - sp["infoTime"].integer(0) < 1800 && readFile(infoFile, infoText);
     if (!fresh) {
         c.stage(L"reading video info");
-        std::string errText;
-        std::mutex em;
+        ErrorText errors;
         std::wstring startErr;
         int code = c.run(c.deps.ytdlp(), buildInfoArgs(url, false, o.deno, &o), popts,
                          [&](const std::string& line, bool) {
-                             std::lock_guard<std::mutex> lk(em);
-                             errText += line + "\n";
+                             errors.add(line);
                              c.log(widen(line));
                          },
                          &startErr, &infoText);
         if (c.canceled()) return fail(L"Canceled");
-        if (code != 0) return startErr.empty() ? handleYtError(errText) : fail(startErr);
+        if (code != 0) return startErr.empty() ? handleYtError(errors.text()) : fail(startErr);
         infoFile = joinPath(tmpDir(), L"info-" + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(c.t.id) + L".json");
         writeFileAtomic(infoFile, infoText);
         c.specSet("infoFile", infoFile);
@@ -866,9 +851,8 @@ RunResult runDownload(RunCtx& c) {
     // 3. Disk space: the parts plus the merged file.
     double need = sel.estBytes * 2.1;
     if (out == DlOut::AudioWAV) need += yr.info.duration * 48000 * 2 * 4;
-    uint64_t freeB = freeSpace(outDir);
-    if (need > 0 && freeB != UINT64_MAX && need > (double)freeB)
-        return fail(L"Not enough disk space: needs about " + fmtBytes(need) + L", " + fmtBytes((double)freeB) + L" free", L"Free space or change the folder, then Retry.");
+    RunResult r;
+    if (!hasSpace(joinPath(outDir, stemName), need, r)) return r;
 
     // 4. Download (bit-for-bit; merging and remuxing copy streams).
     o.url = url;
@@ -893,8 +877,7 @@ RunResult runDownload(RunCtx& c) {
     c.stage(L"downloading");
     std::map<std::string, std::pair<double, double>> parts;  // format id -> done, total
     double vBytes = sel.v.bytes(yr.info.duration), aBytes = sel.audioId.empty() ? 0 : sel.a.bytes(yr.info.duration);
-    std::string errText;
-    std::mutex em;
+    ErrorText errors;
     std::wstring startErr;
     int code = c.run(c.deps.ytdlp(), buildDownloadArgs(o), popts,
                      [&](const std::string& line, bool isErr) {
@@ -923,25 +906,20 @@ RunResult runDownload(RunCtx& c) {
                              }
                              return;
                          }
-                         if (isErr || startsWith(line, "ERROR") || startsWith(line, "WARNING")) {
-                             std::lock_guard<std::mutex> lk(em);
-                             if (errText.size() < 65536) errText += line + "\n";
-                         }
+                         if (isErr || startsWith(line, "ERROR") || startsWith(line, "WARNING")) errors.add(line);
                          c.log(widen(line));
                      },
                      &startErr);
     // A user cancel discards the working files (discardDownload); an app shutdown keeps them so the next start resumes.
     if (c.canceled()) return fail(L"Canceled");
-    if (code != 0) return startErr.empty() ? handleYtError(errText) : fail(startErr);
+    if (code != 0) return startErr.empty() ? handleYtError(errors.text()) : fail(startErr);
 
     // 5. Locate and verify.
     std::string pathText;
     std::wstring got;
-    if (readFile(o.pathFile, pathText)) {
-        auto lines = split(pathText, '\n');
-        for (auto& l : lines)
-            if (!trim(l).empty()) got = widen(trim(l));
-    }
+    readFile(o.pathFile, pathText);
+    for (auto& l : split(pathText, '\n'))
+        if (!trim(l).empty()) got = widen(trim(l));
     removeFile(o.pathFile);
     if (got.empty() || !fileExists(got)) got = joinPath(outDir, dlStem + sel.ext);
     if (!fileExists(got)) return fail(L"yt-dlp finished but the file is missing", L"Open the log; Retry downloads it again.");
@@ -976,19 +954,13 @@ RunResult runDownload(RunCtx& c) {
         if (!sp["keepAudioSource"].boolean(false)) removeFile(src);
         else if (!publish(src)) c.log(L"note: the original download stays as " + src);
     };
-    struct CutFile {  // the lossless cut a conversion reads
-        std::wstring path;
-        ~CutFile() {
-            if (!path.empty()) removeFile(path);
-        }
-    } cutFile;
+    TempFiles cutFile;  // the lossless cut a conversion reads
     const bool original = out == DlOut::Original || out == DlOut::AudioOriginal;
     std::wstring finalPath = got;
     if (original && !cut) {
         if (!publish(finalPath)) return fail(L"Could not name the verified download", got);
         c.setOutput(finalPath);
     }
-    RunResult r;
     r.ok = true;
     r.result = briefMedia(mi) + L"  \u00b7  verified";
     std::wstring input = got;  // what the conversion reads: the download, or its lossless cut
@@ -1000,13 +972,12 @@ RunResult runDownload(RunCtx& c) {
         if (!snapCutToKeyframes(c, got, mi, cuts, err)) return fail(err, L"Use EXACT in the cut editor to cut this video on any frame.");
         Plan plan = planLosslessCut(mi, cuts);
         if (!plan.ok) return fail(plan.error, L"The kept parts are shorter than the distance between keyframes: keep more, or cut with EXACT.");
-        for (auto& l : plan.lines) c.log(L"plan: " + l);
-        for (auto& w : plan.warnings) c.log(L"note: " + w);
+        logPlan(c, plan);
         c.stage(L"cutting");
         std::wstring target = original ? uniquePath(joinPath(outDir, titleStem + plan.ext)) : joinPath(outDir, stemName + L".cut" + plan.ext);
         if (!original) {
             removeFile(target);  // this task's own, from a run that was interrupted
-            cutFile.path = target;
+            cutFile.paths = {target};
         }
         MediaInfo cutInfo;
         std::wstring cutPath;
@@ -1019,7 +990,8 @@ RunResult runDownload(RunCtx& c) {
             finalPath = cutPath;
             c.setOutput(finalPath);
         } else {
-            input = cutFile.path = cutPath;
+            input = cutPath;
+            cutFile.paths = {cutPath};
         }
     }
 
@@ -1052,8 +1024,7 @@ RunResult runDownload(RunCtx& c) {
         if (!plan.ok) return fail(plan.error);
         if (!dlOutIsAudio(out) && !plan.encoder.empty() && plan.encoder != L"copy") doing += isHwEncoder(narrow(plan.encoder)) ? L" on the graphics card" : L" on the CPU";
         c.setClass(plan.cls);
-        for (auto& l : plan.lines) c.log(L"plan: " + l);
-        for (auto& w : plan.warnings) c.log(L"note: " + w);
+        logPlan(c, plan);
         c.stage(plan.cls == QualityClass::Copy ? L"remuxing (copy)" : doing);
         std::wstring target = uniquePath(joinPath(outDir, titleStem + plan.ext));
         MediaInfo outInfo;
@@ -1075,7 +1046,7 @@ static RunResult runEncodeTask(RunCtx& c, bool remux) {
     std::wstring input = sp["input"].wstr();
     if (!fileExists(input)) return fail(L"Source file not found: " + input, L"It was moved or deleted.");
     if (auto why = waitTools(c, {Dep::FFmpeg}); !why.empty()) return fail(why);
-    Hold hf(c.deps, Dep::FFmpeg);
+    Hold hold(c.deps, {Dep::FFmpeg});
     c.stage(L"analysing");
     MediaInfo mi;
     if (!probeFile(c.deps.ffprobe(), input, mi, &c.t.cancel)) return fail(mi.error);
@@ -1095,8 +1066,7 @@ static RunResult runEncodeTask(RunCtx& c, bool remux) {
     }
     if (!plan.ok) return fail(plan.error);
     c.setClass(plan.cls);
-    for (auto& l : plan.lines) c.log(L"plan: " + l);
-    for (auto& w : plan.warnings) c.log(L"note: " + w);
+    logPlan(c, plan);
     std::wstring outDir = sp["outDir"].wstr();
     if (outDir.empty()) outDir = dirName(input);
     if (!makeDirs(outDir)) return fail(L"Cannot create the output folder " + outDir);

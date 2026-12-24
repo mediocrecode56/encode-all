@@ -14,23 +14,11 @@
 
 namespace ea {
 
-const wchar_t* depName(Dep d) {
-    switch (d) {
-        case Dep::YtDlp: return L"yt-dlp";
-        case Dep::FFmpeg: return L"FFmpeg";
-        case Dep::Deno: return L"Deno";
-    }
-    return L"";
-}
+static const struct {
+    const wchar_t *name, *folder, *exe;
+} kTools[kDeps] = {{L"yt-dlp", L"yt-dlp", L"yt-dlp.exe"}, {L"FFmpeg", L"ffmpeg", L"ffmpeg.exe"}, {L"Deno", L"deno", L"deno.exe"}};
 
-static const wchar_t* folder(Dep d) {
-    switch (d) {
-        case Dep::YtDlp: return L"yt-dlp";
-        case Dep::FFmpeg: return L"ffmpeg";
-        case Dep::Deno: return L"deno";
-    }
-    return L"";
-}
+const wchar_t* depName(Dep d) { return kTools[(int)d].name; }
 
 static const int64_t kDay = 86400;
 
@@ -49,24 +37,17 @@ std::string extractHash(const std::string& text, const std::string& name) {
     return {};
 }
 
-std::wstring Deps::root(Dep d) const { return joinPath(joinPath(dir_, L"deps"), folder(d)); }
-
-std::wstring Deps::exeIn(Dep d, const std::wstring& dir) const {
-    switch (d) {
-        case Dep::YtDlp: return joinPath(dir, L"yt-dlp.exe");
-        case Dep::FFmpeg: return joinPath(dir, L"ffmpeg.exe");
-        case Dep::Deno: return joinPath(dir, L"deno.exe");
-    }
-    return L"";
-}
-
+std::wstring Deps::root(Dep d) const { return joinPath(joinPath(dir_, L"deps"), kTools[(int)d].folder); }
+std::wstring Deps::current(Dep d) const { return joinPath(root(d), L"current"); }
+std::wstring Deps::exeIn(Dep d, const std::wstring& dir) const { return joinPath(dir, kTools[(int)d].exe); }
+bool Deps::complete(Dep d, const std::wstring& dir) const { return fileExists(exeIn(d, dir)) && (d != Dep::FFmpeg || fileExists(joinPath(dir, L"ffprobe.exe"))); }
 bool Deps::hasPrevious(Dep d) const { return fileExists(exeIn(d, joinPath(root(d), L"previous"))); }
 
-std::wstring Deps::ytdlp() const { return exeIn(Dep::YtDlp, joinPath(root(Dep::YtDlp), L"current")); }
-std::wstring Deps::ffmpeg() const { return exeIn(Dep::FFmpeg, joinPath(root(Dep::FFmpeg), L"current")); }
-std::wstring Deps::ffprobe() const { return joinPath(joinPath(root(Dep::FFmpeg), L"current"), L"ffprobe.exe"); }
-std::wstring Deps::ffmpegDir() const { return joinPath(root(Dep::FFmpeg), L"current"); }
-std::wstring Deps::deno() const { return exeIn(Dep::Deno, joinPath(root(Dep::Deno), L"current")); }
+std::wstring Deps::ytdlp() const { return exeIn(Dep::YtDlp, current(Dep::YtDlp)); }
+std::wstring Deps::ffmpeg() const { return exeIn(Dep::FFmpeg, ffmpegDir()); }
+std::wstring Deps::ffprobe() const { return joinPath(ffmpegDir(), L"ffprobe.exe"); }
+std::wstring Deps::ffmpegDir() const { return current(Dep::FFmpeg); }
+std::wstring Deps::deno() const { return exeIn(Dep::Deno, current(Dep::Deno)); }
 
 std::string Deps::ffmpegHash() const {
     std::lock_guard<std::mutex> lk(mu_);
@@ -80,20 +61,8 @@ bool Deps::ready(Dep d) const {
 
 DepView Deps::view(Dep d) const {
     std::lock_guard<std::mutex> lk(mu_);
-    const State& s = st_[(int)d];
-    DepView v;
-    v.present = s.present;
-    v.busy = s.busy;
-    v.progress = s.progress;
-    v.version = s.version;
-    v.status = s.status;
-    v.error = s.error;
-    v.health = s.health;
-    v.staged = s.pendingSwap;
-    v.path = exeIn(d, joinPath(root(d), L"current"));
-    v.channel = s.channel;
-    v.checked = s.checked;
-    v.hasPrevious = s.hasPrevious;
+    DepView v = st_[(int)d];
+    v.path = exeIn(d, current(d));
     return v;
 }
 
@@ -106,30 +75,31 @@ void Deps::set(Dep d, const std::function<void(State&)>& f) {
     if (notify_) notify_();
 }
 
+template <class S, class F> void Deps::fields(S& s, F&& f) {
+    f("version", s.version);
+    f("channel", s.channel);
+    f("sha", s.sha);
+    f("skipSha", s.skipSha);
+    f("checked", s.checked);
+    f("installed", s.installed);
+    if (!s.staged) return;
+    f("pendingVersion", s.pendingVersion);
+    f("pendingChannel", s.pendingChannel);
+    f("pendingSha", s.pendingSha);
+}
+
 void Deps::load() {
-    std::string t;
-    json::Value v;
-    if (readFile(joinPath(joinPath(dir_, L"deps"), L"deps.json"), t)) json::parse(t, v);
+    const json::Value v = json::load(joinPath(joinPath(dir_, L"deps"), L"deps.json"));
     for (int i = 0; i < kDeps; i++) {
-        Dep d = (Dep)i;
-        const json::Value& o = v[narrow(folder(d))];
+        const Dep d = (Dep)i;
+        const json::Value& o = v[narrow(kTools[i].folder)];
         State& s = st_[i];
-        s.version = o["version"].wstr();
-        s.channel = o["channel"].wstr(L"stable");
-        s.sha = o["sha"].str();
-        s.skipSha = o["skipSha"].str();
-        s.checked = o["checked"].integer(0);
-        s.installed = o["installed"].integer(0);
-        s.present = fileExists(exeIn(d, joinPath(root(d), L"current"))) && (d != Dep::FFmpeg || fileExists(ffprobe()));
+        // A staged update left from a previous session is swapped in now (init): nothing uses it yet.
+        s.staged = o["pendingSha"].isStr() && fileExists(exeIn(d, joinPath(root(d), L"new")));
+        s.pendingChannel = o["channel"].wstr(L"stable");
+        fields(s, json::Load{o});
+        s.present = complete(d, current(d));
         s.hasPrevious = hasPrevious(d);
-        // A staged update left from a previous session is swapped in now: nothing uses it yet.
-        std::wstring staged = joinPath(root(d), L"new");
-        if (fileExists(exeIn(d, staged)) && o["pendingSha"].isStr()) {
-            s.pendingSwap = true;
-            s.pendingVersion = o["pendingVersion"].wstr();
-            s.pendingChannel = o["pendingChannel"].wstr(s.channel);
-            s.pendingSha = o["pendingSha"].str();
-        }
     }
 }
 
@@ -139,20 +109,9 @@ void Deps::save() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         for (int i = 0; i < kDeps; i++) {
-            const State& s = st_[i];
-            json::Value o = json::Value::object();
-            o.set("version", s.version);
-            o.set("channel", s.channel);
-            o.set("sha", s.sha);
-            o.set("skipSha", s.skipSha);
-            o.set("checked", (long long)s.checked);
-            o.set("installed", (long long)s.installed);
-            if (s.pendingSwap) {
-                o.set("pendingVersion", s.pendingVersion);
-                o.set("pendingChannel", s.pendingChannel);
-                o.set("pendingSha", s.pendingSha);
-            }
-            v.set(narrow(folder((Dep)i)), o);
+            json::Save o;
+            fields(st_[i], o);
+            v.set(narrow(kTools[i].folder), o.v);
         }
     }
     makeDirs(joinPath(dir_, L"deps"));
@@ -164,7 +123,7 @@ void Deps::init(const std::wstring& dataDir, Notify notify) {
     notify_ = std::move(notify);
     load();
     for (int i = 0; i < kDeps; i++)
-        if (st_[i].pendingSwap) swapIn((Dep)i);
+        if (st_[i].staged) swapIn((Dep)i);
 }
 
 void Deps::shutdown() {
@@ -185,7 +144,7 @@ void Deps::release(Dep d) {
         std::lock_guard<std::mutex> lk(mu_);
         State& s = st_[(int)d];
         if (s.users > 0) s.users--;
-        swap = s.users == 0 && s.pendingSwap;
+        swap = s.users == 0 && s.staged;
     }
     if (swap) swapIn(d);
 }
@@ -273,9 +232,7 @@ bool Deps::smoke(Dep d, const std::wstring& dir, std::wstring& version, std::wst
         }
         case Dep::Deno:
             c = runCapture(exe, {L"eval", L"if (3 * 7 !== 21) Deno.exit(1); console.log(Deno.version.deno)"}, {}, 60000, &stop_);
-            if (c.code == 0) {
-                version = firstLine(c.out);
-            }
+            if (c.code == 0) version = firstLine(c.out);
             break;
     }
     if (c.code != 0 || version.empty()) {
@@ -287,12 +244,13 @@ bool Deps::smoke(Dep d, const std::wstring& dir, std::wstring& version, std::wst
 
 bool Deps::stage(Dep d, const std::wstring& channel, const std::string& sha, std::wstring& version, std::wstring& err) {
     std::wstring r = root(d), staged = joinPath(r, L"new"), dl = joinPath(r, L"download");
+    auto fail = [&](const std::wstring& why) {
+        err = why;
+        return false;
+    };
     removeTree(staged);
     removeTree(dl);
-    if (dirExists(staged) || dirExists(dl) || !makeDirs(staged) || !makeDirs(dl)) {
-        err = L"Cannot create a clean staging area in " + r + L". Check disk space and folder permissions.";
-        return false;
-    }
+    if (dirExists(staged) || dirExists(dl) || !makeDirs(staged) || !makeDirs(dl)) return fail(L"Cannot create a clean staging area in " + r + L". Check disk space and folder permissions.");
     const Source src = sourceOf(d, channel);
     const std::wstring file = joinPath(dl, src.file);
     uint64_t last = 0;
@@ -306,37 +264,24 @@ bool Deps::stage(Dep d, const std::wstring& channel, const std::string& sha, std
                            });
                        },
                        &stop_);
-    if (!res.ok) {
-        err = L"Download failed: " + res.error;
-        return false;
-    }
+    if (!res.ok) return fail(L"Download failed: " + res.error);
     set(d, [&](State& s) {
         s.status = L"verifying";
         s.progress = -1;
     });
     std::string got = sha256File(file);
     if (got != sha) {
-        err = L"Checksum mismatch (expected " + widen(sha.substr(0, 12)) + L"..., got " + widen(got.substr(0, 12)) + L"...). Nothing was changed.";
         removeTree(dl);
-        return false;
+        return fail(L"Checksum mismatch (expected " + widen(sha.substr(0, 12)) + L"..., got " + widen(got.substr(0, 12)) + L"...). Nothing was changed.");
     }
     if (d == Dep::YtDlp) {
-        if (!moveReplace(file, joinPath(staged, L"yt-dlp.exe"))) {
-            err = L"Could not stage yt-dlp";
-            return false;
-        }
+        if (!moveReplace(file, joinPath(staged, L"yt-dlp.exe"))) return fail(L"Could not stage yt-dlp");
     } else {
         set(d, [&](State& s) { s.status = L"unpacking"; });
-        wchar_t sys[MAX_PATH];
-        GetSystemDirectoryW(sys, MAX_PATH);
-        std::wstring tar = joinPath(sys, L"tar.exe");
-        std::wstring unpack = joinPath(dl, L"x");
+        const std::wstring unpack = joinPath(dl, L"x");
         makeDirs(unpack);
-        auto c = runCapture(tar, {L"-xf", file, L"-C", unpack}, {}, 600000, &stop_);
-        if (c.code != 0) {
-            err = L"Unpacking failed: " + widen(trim(c.err).substr(0, 200)) + c.startError;
-            return false;
-        }
+        auto c = unzip(file, unpack, 600000, &stop_);
+        if (c.code != 0) return fail(L"Unpacking failed: " + widen(trim(c.err).substr(0, 200)) + c.startError);
         // Find the binaries anywhere in the archive.
         std::vector<std::wstring> want = d == Dep::FFmpeg ? std::vector<std::wstring>{L"ffmpeg.exe", L"ffprobe.exe", L"LICENSE.txt"}
                                                           : std::vector<std::wstring>{L"deno.exe"};
@@ -356,10 +301,7 @@ bool Deps::stage(Dep d, const std::wstring& channel, const std::string& sha, std
             FindClose(h);
         };
         walk(unpack);
-        if (!fileExists(exeIn(d, staged)) || (d == Dep::FFmpeg && !fileExists(joinPath(staged, L"ffprobe.exe")))) {
-            err = L"The archive did not contain the expected programs";
-            return false;
-        }
+        if (!complete(d, staged)) return fail(L"The archive did not contain the expected programs");
     }
     removeTree(dl);
     set(d, [&](State& s) { s.status = L"testing"; });
@@ -378,8 +320,8 @@ bool Deps::swapIn(Dep d) {
         // The check and rename must be atomic with acquire(), including the state publication.
         std::lock_guard<std::mutex> lk(mu_);
         State& s = st_[(int)d];
-        if (s.users || !s.pendingSwap) return false;
-        if (fileExists(exeIn(d, staged)) && (d != Dep::FFmpeg || fileExists(joinPath(staged, L"ffprobe.exe")))) {
+        if (s.users || !s.staged) return false;
+        if (complete(d, staged)) {
             bool hadCur = dirExists(cur);
             if (hadCur) removeTree(prev);
             if (!hadCur || MoveFileExW(cur.c_str(), prev.c_str(), 0)) {
@@ -394,14 +336,14 @@ bool Deps::swapIn(Dep d) {
             s.sha = s.pendingSha;
             s.channel = s.pendingChannel;
             s.installed = nowUnix();
-            s.pendingSwap = false;
+            s.staged = false;
             s.status.clear();
             s.error.clear();
             s.health.clear();
             s.progress = -1;
             removeTree(joinPath(r, L"rollback"));  // left by an interrupted rollback: it would block the next one
         } else {
-            s.present = fileExists(exeIn(d, cur)) && (d != Dep::FFmpeg || fileExists(ffprobe()));
+            s.present = complete(d, cur);
             s.error = L"Could not activate the staged tool. Check access to the tool folder, close other app instances, then retry.";
         }
     }
@@ -420,20 +362,14 @@ bool Deps::install(Dep d, bool reinstall, std::wstring& note, const wchar_t* req
         note = std::wstring(depName(d)) + L" activated its staged update";
         return true;
     }
-    std::wstring channel;
-    std::string curSha, skipSha;
-    bool present;
+    State was;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        State& s = st_[(int)d];
-        channel = requestedChannel ? requestedChannel : s.channel;
-        curSha = s.sha;
-        skipSha = s.skipSha;
-        present = s.present;
+        was = st_[(int)d];
     }
-    if (!reinstall && view(d).staged) {
-        auto staged = view(d);
-        note = std::wstring(depName(d)) + (staged.error.empty() ? L" has a verified update waiting for active tasks" : L": " + staged.error);
+    const std::wstring channel = requestedChannel ? requestedChannel : was.channel;
+    if (!reinstall && was.staged) {
+        note = std::wstring(depName(d)) + (was.error.empty() ? L" has a verified update waiting for active tasks" : L": " + was.error);
         set(d, [](State& s) { s.busy = false; });
         return false;
     }
@@ -444,32 +380,30 @@ bool Deps::install(Dep d, bool reinstall, std::wstring& note, const wchar_t* req
     });
     std::string sha;
     std::wstring err, version;
-    bool changed = false;
-    if (!fetchExpected(d, channel, sha, err)) {
+    auto idle = [&] {
         set(d, [&](State& s) {
             s.busy = false;
             s.status.clear();
-            s.error = err;
+            s.progress = -1;
+            if (!err.empty()) s.error = err;
         });
         note = err;
         return false;
-    }
-    if (present && (sha == curSha || sha == skipSha) && !reinstall) {
-        set(d, [&](State& s) {
-            s.busy = false;
-            s.status.clear();
-            s.checked = nowUnix();
-        });
+    };
+    if (!fetchExpected(d, channel, sha, err)) return idle();
+    if (was.present && (sha == was.sha || sha == was.skipSha) && !reinstall) {
+        set(d, [&](State& s) { s.checked = nowUnix(); });
+        idle();
         save();
-        note = std::wstring(depName(d)) + (sha == curSha ? L" is up to date" : L" uses a rollback; the latest build is skipped by preference");
+        note = std::wstring(depName(d)) + (sha == was.sha ? L" is up to date" : L" uses a rollback; the latest build is skipped by preference");
         return false;
     }
     // A previously pending release must never be swapped while its staging folder is rewritten.
-    set(d, [](State& s) { s.pendingSwap = false; });
+    set(d, [](State& s) { s.staged = false; });
     save();
     if (stage(d, channel, sha, version, err)) {
         set(d, [&](State& s) {
-            s.pendingSwap = true;
+            s.staged = true;
             s.pendingVersion = version;
             s.pendingChannel = channel;
             s.pendingSha = sha;
@@ -478,22 +412,15 @@ bool Deps::install(Dep d, bool reinstall, std::wstring& note, const wchar_t* req
             s.status = L"ready, waiting for running tasks";
         });
         save();
-        changed = swapIn(d);
+        const bool changed = swapIn(d);
         auto current = view(d);
         note = std::wstring(depName(d)) + L" " + version + (changed || (current.present && current.status.empty() && current.error.empty())
                    ? L" installed and verified" : !current.error.empty() ? L": " + current.error : L" verified and staged (applies when idle)");
         set(d, [&](State& s) { s.busy = false; });
         return changed;
     }
-    set(d, [&](State& s) {
-        s.busy = false;
-        s.status.clear();
-        s.progress = -1;
-        s.error = err;
-    });
     logLine(std::wstring(depName(d)) + L" update failed: " + err);
-    note = err;
-    return false;
+    return idle();
 }
 
 bool Deps::launchMaintenance(std::function<void()> work) {
@@ -510,14 +437,14 @@ bool Deps::launchMaintenance(std::function<void()> work) {
 }
 
 bool Deps::checkLocal(Dep d, std::wstring& version, std::wstring& error) {
-    acquire(d);
+    Hold hold(*this, {d});
     auto v = view(d);
     bool ok = smoke(d, dirName(v.path), version, error);
     set(d, [&](State& s) {
         s.health = !ok ? error : !s.version.empty() && s.version != version ? L"Installed executable does not match the recorded version." : L"";
         if (ok && s.version.empty()) s.version = version;
     });
-    release(d);
+    hold.drop();  // may put a waiting update in place
     return ok && view(d).health.empty();
 }
 
@@ -580,42 +507,27 @@ Deps::YtUpdate Deps::updateYtDlpNow(const std::wstring& used, bool allowNightly,
 
 bool Deps::rollback(Dep d, std::wstring& note) {
     std::lock_guard<std::mutex> serial(installMu_);
+    auto fail = [&](const std::wstring& why) {
+        note = why;
+        return false;
+    };
     std::wstring r = root(d), cur = joinPath(r, L"current"), prev = joinPath(r, L"previous"), tmp = joinPath(r, L"rollback");
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (st_[(int)d].users > 0) {
-            note = L"In use by a running task; try again when it finishes.";
-            return false;
-        }
+        if (st_[(int)d].users > 0) return fail(L"In use by a running task; try again when it finishes.");
     }
-    if (!fileExists(exeIn(d, prev))) {
-        note = L"No previous version kept.";
-        return false;
-    }
+    if (!fileExists(exeIn(d, prev))) return fail(L"No previous version kept.");
     std::wstring version, err;
-    if (!smoke(d, prev, version, err)) {
-        note = L"The previous version fails its self-test: " + err;
-        return false;
-    }
+    if (!smoke(d, prev, version, err)) return fail(L"The previous version fails its self-test: " + err);
     {
         std::lock_guard<std::mutex> lk(mu_);
         State& s = st_[(int)d];
-        if (s.users || s.pendingSwap) {
-            note = L"In use or awaiting an update; try again when it finishes.";
-            return false;
-        }
-        if (dirExists(tmp)) {
-            note = L"An interrupted rollback needs attention in " + r + L". Use Auto Repair to stage a clean build.";
-            return false;
-        }
-        if (!MoveFileExW(cur.c_str(), tmp.c_str(), 0)) {
-            note = L"Could not move the current tool.";
-            return false;
-        }
+        if (s.users || s.staged) return fail(L"In use or awaiting an update; try again when it finishes.");
+        if (dirExists(tmp)) return fail(L"An interrupted rollback needs attention in " + r + L". Use Auto Repair to stage a clean build.");
+        if (!MoveFileExW(cur.c_str(), tmp.c_str(), 0)) return fail(L"Could not move the current tool.");
         if (!MoveFileExW(prev.c_str(), cur.c_str(), 0)) {
             MoveFileExW(tmp.c_str(), cur.c_str(), 0);
-            note = L"Could not start the previous tool; the current tool was not replaced.";
-            return false;
+            return fail(L"Could not start the previous tool; the current tool was not replaced.");
         }
         bool kept = MoveFileExW(tmp.c_str(), prev.c_str(), 0) != FALSE;
         s.hasPrevious = kept;
@@ -701,9 +613,8 @@ void Deps::repair(bool rebuild, const std::vector<std::wstring>& errors, const S
         }
     }
     if (settings.gpu != Accel::Auto && ready(Dep::FFmpeg) && !stop_) {
-        acquire(Dep::FFmpeg);
+        Hold hold(*this, {Dep::FFmpeg});
         EncoderCaps caps = detectEncoders(ffmpeg(), &stop_);
-        release(Dep::FFmpeg);
         const char* suffix = settings.gpu == Accel::NVENC ? "nvenc" : settings.gpu == Accel::QSV ? "qsv" : "amf";
         if (!caps.has(std::string("h264_") + suffix) && !caps.has(std::string("hevc_") + suffix))
             report.push_back(L"The chosen graphics encoder failed. Choose Automatic in Settings, or update your graphics driver.");

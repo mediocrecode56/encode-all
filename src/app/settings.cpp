@@ -1,8 +1,6 @@
 #include "settings.h"
 
 #include <algorithm>
-#include <windows.h>
-
 #include <deque>
 
 #include "../core/util.h"
@@ -10,9 +8,8 @@
 namespace ea {
 
 bool isPortable() {
-    static int p = -1;
-    if (p < 0) p = fileExists(joinPath(dirName(exePath()), L"portable")) ? 1 : 0;
-    return p == 1;
+    static const bool portable = fileExists(joinPath(dirName(exePath()), L"portable"));
+    return portable;
 }
 
 static std::wstring gDataDir;
@@ -22,133 +19,90 @@ void setDataDir(const std::wstring& dir) { gDataDir = dir; }
 std::wstring dataDir() {
     std::wstring& d = gDataDir;
     static bool made = false;
-    if (d.empty()) {
-        d = isPortable() ? joinPath(dirName(exePath()), L"data") : joinPath(localAppData(), L"Encode All");
-    }
+    if (d.empty()) d = isPortable() ? joinPath(dirName(exePath()), L"data") : joinPath(localAppData(), L"Encode All");
     if (!made) made = makeDirs(d);
     return d;
 }
 
 static std::wstring settingsPath() { return joinPath(dataDir(), L"settings.json"); }
 
+// Every stored setting, once (see json::Save and json::Load).
+template <class S, class F> static void fields(S& s, F&& f) {
+    f("dlDir", s.dlDir);
+    f("convertDir", s.convertDir);
+    f("remuxDir", s.remuxDir);
+    f("dlOut", s.dlOut, 0, 5);
+    f("dlCrf", s.dlCrf, 0, 51);
+    f("dlHevc", s.dlHevc);
+    f("dlChannels", s.dlChannels, 0, 2);
+    f("metadata", s.metadata);
+    f("chapters", s.chapters);
+    f("thumbnail", s.thumbnail);
+    f("subs", s.subs);
+    f("fragments", s.fragments, 1, 32);
+    f("cookiesBrowser", s.cookiesBrowser);
+    f("cookiesFile", s.cookiesFile);
+    f("maxDownloads", s.maxDownloads, 1, 8);
+    f("maxEncodes", s.maxEncodes, 1, 4);
+    f("maxRemux", s.maxRemux, 1, 8);
+    f("lowPriority", s.lowPriority);
+    f("theme", s.theme, 0, 2);
+    f("autoUpdateApp", s.autoUpdateApp);
+    f("autoUpdateDeps", s.autoUpdateDeps);
+    f("nightlyFallback", s.nightlyFallback);
+    f("keepAudioSource", s.keepAudioSource);
+    f("convertDefault", s.convertDefault);
+    f("remuxDefault", s.remuxDefault);
+    f("convertPresetName", s.convertPresetName);
+    f("remuxPresetName", s.remuxPresetName);
+    f("remuxPresets", s.remuxPresets);
+    f("convert", s.convert);
+    f("convertPreset", s.convertPreset, 0, 4);
+    f("remuxContainer", s.remuxContainer, 0, 1);  // MP4 or MOV (an old MKV choice becomes MP4)
+    f("remuxAudio", s.remuxAudio, 0, 2);
+    f("remuxAacKbps", s.remuxAacKbps, 64, 512);
+    f("remuxChannels", s.remuxChannels, 0, 2);
+    f("remuxPcmBits", s.remuxPcmBits);
+    f("dlCpu", s.dlCpu);
+    f("convertCpu", s.convertCpu);
+    f("gpu", s.gpu, 0, (int)Accel::AMF);
+    f("autoClear", s.autoClear);
+    f("explorerMenu", s.explorerMenu);
+    f("winX", s.winX);
+    f("winY", s.winY);
+    f("winW", s.winW);
+    f("winH", s.winH);
+    f("winMax", s.winMax);
+    f("tab", s.tab, 0, 2);
+    f("encoderCaps", s.encoderCaps);
+    f("encoderCapsFor", s.encoderCapsFor);
+}
+
 json::Value Settings::toJson() const {
-    json::Value v = json::Value::object();
-    v.set("dlDir", dlDir);
-    v.set("convertDir", convertDir);
-    v.set("remuxDir", remuxDir);
-    v.set("dlOut", (int)dlOut);
-    v.set("dlCrf", dlCrf);
-    v.set("dlHevc", dlHevc);
-    v.set("dlChannels", dlChannels);
-    v.set("metadata", metadata);
-    v.set("chapters", chapters);
-    v.set("thumbnail", thumbnail);
-    v.set("subs", subs);
-    v.set("fragments", fragments);
-    v.set("cookiesBrowser", cookiesBrowser);
-    v.set("cookiesFile", cookiesFile);
-    v.set("maxDownloads", maxDownloads);
-    v.set("maxEncodes", maxEncodes);
-    v.set("maxRemux", maxRemux);
-    v.set("lowPriority", lowPriority);
-    v.set("theme", theme);
-    v.set("autoUpdateApp", autoUpdateApp);
-    v.set("autoUpdateDeps", autoUpdateDeps);
-    v.set("nightlyFallback", nightlyFallback);
-    v.set("keepAudioSource", keepAudioSource);
-    v.set("convertDefault", convertDefault);
-    v.set("remuxDefault", remuxDefault);
-    v.set("convertPresetName", convertPresetName);
-    v.set("remuxPresetName", remuxPresetName);
-    v.set("remuxPresets", remuxPresets);
-    v.set("convert", convert.toJson());
-    v.set("convertPreset", (int)convertPreset);
-    v.set("remuxContainer", (int)remuxContainer);
-    v.set("remuxAudio", (int)remuxAudio);
-    v.set("remuxAacKbps", remuxAacKbps);
-    v.set("remuxChannels", remuxChannels);
-    v.set("remuxPcmBits", remuxPcmBits);
-    v.set("dlCpu", dlCpu);
-    v.set("convertCpu", convertCpu);
-    v.set("gpu", (int)gpu);
-    v.set("autoClear", autoClear);
-    v.set("explorerMenu", explorerMenu);
-    v.set("winX", winX);
-    v.set("winY", winY);
-    v.set("winW", winW);
-    v.set("winH", winH);
-    v.set("winMax", winMax);
-    v.set("tab", tab);
-    v.set("encoderCaps", encoderCaps);
-    v.set("encoderCapsFor", encoderCapsFor);
-    return v;
+    json::Save out;
+    fields(*this, out);
+    return out.v;
 }
 
 void Settings::fromJson(const json::Value& v) {
-    Settings d;
-    convertDefault = v["convertDefault"].wstr();
-    remuxDefault = v["remuxDefault"].wstr();
-    convertPresetName = v["convertPresetName"].wstr();
-    remuxPresetName = v["remuxPresetName"].wstr();
-    if (v["remuxPresets"].isObj()) remuxPresets = v["remuxPresets"];
-    dlDir = v["dlDir"].wstr();
-    convertDir = v["convertDir"].wstr();
-    remuxDir = v["remuxDir"].wstr();
-    dlOut = (DlOut)std::clamp((int)v["dlOut"].num(0), 0, 5);
-    dlCrf = std::clamp((int)v["dlCrf"].num(16), 0, 51);
-    dlHevc = v["dlHevc"].boolean(false);
-    dlChannels = std::clamp((int)v["dlChannels"].num(0), 0, 2);
-    metadata = v["metadata"].boolean(d.metadata);
-    chapters = v["chapters"].boolean(d.chapters);
-    thumbnail = v["thumbnail"].boolean(d.thumbnail);
-    subs = v["subs"].boolean(d.subs);
-    fragments = std::clamp((int)v["fragments"].num(8), 1, 32);
-    cookiesBrowser = v["cookiesBrowser"].wstr();
-    cookiesFile = v["cookiesFile"].wstr();
-    maxDownloads = std::clamp((int)v["maxDownloads"].num(3), 1, 8);
-    maxEncodes = std::clamp((int)v["maxEncodes"].num(1), 1, 4);
-    maxRemux = std::clamp((int)v["maxRemux"].num(2), 1, 8);
-    lowPriority = v["lowPriority"].boolean(true);
-    theme = std::clamp((int)v["theme"].num(0), 0, 2);
-    autoUpdateApp = v["autoUpdateApp"].boolean(true);
-    autoUpdateDeps = v["autoUpdateDeps"].boolean(true);
-    nightlyFallback = v["nightlyFallback"].boolean(true);
-    keepAudioSource = v["keepAudioSource"].boolean(false);
-    if (v["convert"].isObj()) convert = ConvertSpec::fromJson(v["convert"]);
-    convertPreset = (Preset)std::clamp((int)v["convertPreset"].num(2), 0, 4);
-    remuxContainer = (Container)std::clamp((int)v["remuxContainer"].num(0), 0, 1);  // MP4 or MOV (an old MKV choice becomes MP4)
+    *this = Settings();
+    explorerMenu = !isPortable();  // a portable copy leaves no trace unless asked
     // 1.0.4 and earlier stored a PCM switch.
-    remuxAudio = v.has("remuxAudio") ? (RemuxAudio)std::clamp((int)v["remuxAudio"].num(0), 0, 2)
-                                     : v["remuxPcm"].boolean(false) ? RemuxAudio::PCM : RemuxAudio::Original;
-    remuxAacKbps = std::clamp((int)v["remuxAacKbps"].num(256), 64, 512);
-    remuxChannels = std::clamp((int)v["remuxChannels"].num(0), 0, 2);
-    remuxPcmBits = (int)v["remuxPcmBits"].num(0);
-    if (remuxPcmBits != 16 && remuxPcmBits != 24 && remuxPcmBits != 32) remuxPcmBits = 0;
+    if (!v.has("remuxAudio") && v["remuxPcm"].boolean()) remuxAudio = RemuxAudio::PCM;
     // 1.0.14 and earlier had one encoder for the whole app, whose CPU only switch sat on Convert: it stays
     // a Convert choice, and downloads go back to the graphics card.
     const Accel old = (Accel)std::clamp((int)v["encoder"].num(0), 0, (int)Accel::AMF);
-    dlCpu = v["dlCpu"].boolean(false);
-    convertCpu = v["convertCpu"].boolean(old == Accel::Software);
-    gpu = v.has("gpu") ? (Accel)std::clamp((int)v["gpu"].num(0), 0, (int)Accel::AMF) : old;
+    convertCpu = old == Accel::Software;
+    if (!v.has("gpu")) gpu = old;
+    fields(*this, json::Load{v});
     if (gpu == Accel::Software) gpu = Accel::Auto;
-    autoClear = v["autoClear"].boolean(true);
-    explorerMenu = v["explorerMenu"].boolean(!isPortable());  // a portable copy leaves no trace unless asked
-    winX = (int)v["winX"].num(INT32_MIN);
-    winY = (int)v["winY"].num(INT32_MIN);
-    winW = (int)v["winW"].num(0);
-    winH = (int)v["winH"].num(0);
-    winMax = v["winMax"].boolean(false);
-    tab = std::clamp((int)v["tab"].num(0), 0, 2);
-    encoderCaps = v["encoderCaps"];
-    encoderCapsFor = v["encoderCapsFor"].str();
+    if (!remuxPresets.isObj()) remuxPresets = json::Value::object();
+    remuxPcmBits = pcmBitsOr0(remuxPcmBits);
 }
 
 Settings loadSettings() {
     Settings s;
-    std::string t;
-    json::Value v;
-    s.explorerMenu = !isPortable();
-    if (readFile(settingsPath(), t) && json::parse(t, v)) s.fromJson(v);
+    s.fromJson(json::load(settingsPath()));
     if (s.dlDir.empty()) s.dlDir = downloadsFolder();
     return s;
 }
@@ -175,10 +129,7 @@ bool saveSettings(const Settings& s) { return writeFileAtomic(settingsPath(), js
 
 std::vector<CustomPreset> loadPresets() {
     std::vector<CustomPreset> r;
-    std::string t;
-    json::Value v;
-    if (readFile(joinPath(dataDir(), L"presets.json"), t) && json::parse(t, v))
-        for (auto& p : v.a) r.push_back({p["name"].wstr(), ConvertSpec::fromJson(p["spec"])});
+    for (auto& p : json::load(joinPath(dataDir(), L"presets.json")).a) r.push_back({p["name"].wstr(), ConvertSpec::fromJson(p["spec"])});
     return r;
 }
 
@@ -194,28 +145,23 @@ bool savePresets(const std::vector<CustomPreset>& ps) {
 }
 
 static std::mutex gHistMu;
+static std::wstring historyPath() { return joinPath(dataDir(), L"history.jsonl"); }
 
 void appendHistory(const HistoryItem& h) {
     std::lock_guard<std::mutex> lk(gHistMu);
-    std::wstring p = joinPath(dataDir(), L"history.jsonl");
     json::Value o = json::Value::object();
     o.set("when", h.when);
     o.set("title", h.title);
     o.set("url", h.url);
     o.set("path", h.path);
-    std::string line = json::dump(o) + "\n";
-    HANDLE f = CreateFileW(p.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return;
-    DWORD w;
-    WriteFile(f, line.data(), (DWORD)line.size(), &w, nullptr);
-    CloseHandle(f);
+    appendFile(historyPath(), json::dump(o) + "\n");
 }
 
 std::vector<HistoryItem> loadHistory(size_t max) {
     std::lock_guard<std::mutex> lk(gHistMu);
     std::vector<HistoryItem> r;
     std::string t;
-    if (!readFile(joinPath(dataDir(), L"history.jsonl"), t)) return r;
+    if (!readFile(historyPath(), t)) return r;
     auto lines = split(t, '\n');
     for (size_t i = lines.size(); i-- > 0 && r.size() < max;) {
         json::Value o;
@@ -227,8 +173,7 @@ std::vector<HistoryItem> loadHistory(size_t max) {
 
 bool clearHistory() {
     std::lock_guard<std::mutex> lk(gHistMu);
-    std::wstring p = joinPath(dataDir(), L"history.jsonl");
-    return !fileExists(p) || DeleteFileW(p.c_str());
+    return !fileExists(historyPath()) || removeFile(historyPath());
 }
 
 static std::mutex gLogMu;
@@ -248,12 +193,7 @@ void logLine(const std::wstring& line) {
     std::wstring full = nowStamp() + L"  " + line;
     gLogTail.push_back(full);
     while (gLogTail.size() > 2000) gLogTail.pop_front();
-    std::string u = narrow(full) + "\r\n";
-    HANDLE f = CreateFileW(p.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return;
-    DWORD w;
-    WriteFile(f, u.data(), (DWORD)u.size(), &w, nullptr);
-    CloseHandle(f);
+    appendFile(p, narrow(full) + "\r\n");
 }
 
 std::vector<std::wstring> recentLog(size_t max) {

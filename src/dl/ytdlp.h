@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "../core/process.h"
 #include "../media/compat.h"
 
 namespace ea {
@@ -55,7 +56,6 @@ std::string pickThumb(const std::vector<std::pair<std::string, int>>& urlsWidths
 // already in that codec are copied. MP4 audio becomes AAC 320 kb/s (AAC is copied); MOV audio stays exact (copy, else PCM).
 // Original: the best streams as they come. Audio outputs download no video.
 enum class DlOut { MP4, MOV, Original, AudioMP3, AudioWAV, AudioOriginal };
-const wchar_t* dlOutName(DlOut o);
 bool dlOutIsAudio(DlOut o);
 
 struct DlPrefs {
@@ -100,6 +100,7 @@ struct DlOptions {
 };
 
 // flatPlaylist: -j lines for parseYtLine; otherwise one -J document for parseYtJson.
+ProcOpts ytdlpOpts();  // its output is UTF-8 whatever the system says
 std::vector<std::wstring> buildInfoArgs(const std::wstring& url, bool flatPlaylist, const std::wstring& deno, const DlOptions* auth);
 std::vector<std::wstring> buildDownloadArgs(const DlOptions& o);
 // The small copy the cut editor plays: H.264 where there is one, at a height that keeps it quick to fetch for

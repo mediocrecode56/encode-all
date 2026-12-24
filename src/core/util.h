@@ -53,6 +53,7 @@ uint64_t fileSize(const std::wstring& p);
 uint64_t freeSpace(const std::wstring& dir);
 bool readFile(const std::wstring& p, std::string& out);
 bool writeFileAtomic(const std::wstring& p, const std::string& data);
+void appendFile(const std::wstring& p, const std::string& data);
 bool moveReplace(const std::wstring& from, const std::wstring& to);
 bool moveNew(const std::wstring& from, const std::wstring& to);  // fails when `to` exists
 bool removeFile(const std::wstring& p);

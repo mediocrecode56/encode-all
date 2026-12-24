@@ -46,9 +46,8 @@ static std::wstring markerPath() { return joinPath(dataDir(), L"update.json"); }
 static std::wstring rejectedPath() { return joinPath(dataDir(), L"update-rejected.txt"); }
 
 bool AppUpdater::startupGuard(bool relaunchOld) {
-    std::string t;
-    json::Value m;
-    if (!readFile(markerPath(), t) || !json::parse(t, m)) return false;
+    json::Value m = json::load(markerPath());
+    if (m.isNull()) return false;
     std::string to = m["to"].str();
     if (to != EA_VERSION) {
         // The swap did not happen (or an older exe is running): forget the marker.
@@ -75,10 +74,8 @@ bool AppUpdater::startupGuard(bool relaunchOld) {
 }
 
 void AppUpdater::markHealthy() {
-    std::string t;
-    json::Value m;
     // The marker of an update staged by this very session belongs to the next version, not to this one.
-    if (!readFile(markerPath(), t) || !json::parse(t, m) || m["to"].str() != EA_VERSION) return;
+    if (json::load(markerPath())["to"].str() != EA_VERSION) return;
     DeleteFileW(markerPath().c_str());
     DeleteFileW((exePath() + L".bad").c_str());
     logLine(L"running " EA_VERSION_W L" (update healthy)");
@@ -113,69 +110,42 @@ void AppUpdater::checkAndStage(const std::atomic<bool>& stop) {
         st_.checking = true;
     }
     set(L"checking for updates", L"", true);
+    auto fail = [this](const std::wstring& why) { set(L"", why); };
     std::string sums;
     std::wstring base = L"https://github.com/" EA_REPO_W L"/releases/latest/download/";
     // Test hook (tests/update-test.ps1): a local folder served over HTTP stands in for the release.
     wchar_t over[512];
     if (GetEnvironmentVariableW(L"EA_UPDATE_BASE", over, 512) > 0) base = over;
     auto r = httpGet(base + L"SHA256SUMS", &sums, L"", nullptr, &stop, 1 << 20);
-    if (!r.ok) {
-        set(L"", r.status == 404 ? L"" : L"update check failed: " + r.error);
-        return;
-    }
+    if (!r.ok) return fail(r.status == 404 ? L"" : L"update check failed: " + r.error);
     std::string version, zip, sha;
-    if (!parseReleaseSums(sums, version, zip, sha)) {
-        set(L"", L"update check: no package in the latest release");
-        return;
-    }
-    if (compareVersions(version, EA_VERSION) <= 0) {
-        set(L"up to date");
-        return;
-    }
+    if (!parseReleaseSums(sums, version, zip, sha)) return fail(L"update check: no package in the latest release");
+    if (compareVersions(version, EA_VERSION) <= 0) return set(L"up to date");
     std::string rejected;
-    if (readFile(rejectedPath(), rejected) && trim(rejected) == version) {
-        set(L"", L"version " + widen(version) + L" failed to start here before; download it from the releases page");
-        return;
-    }
+    if (readFile(rejectedPath(), rejected) && trim(rejected) == version) return fail(L"version " + widen(version) + L" failed to start here before; download it from the releases page");
     std::wstring dir = joinPath(joinPath(dataDir(), L"update"), widen(version));
     removeTree(dir);
     makeDirs(dir);
     std::wstring file = joinPath(dir, widen(zip));
     set(L"downloading " + widen(version), L"", true);
     r = httpGet(base + widen(zip), nullptr, file, nullptr, &stop);
-    if (!r.ok) {
-        set(L"", L"update download failed: " + r.error);
-        return;
-    }
+    if (!r.ok) return fail(L"update download failed: " + r.error);
     if (sha256File(file) != sha) {
         removeTree(dir);
-        set(L"", L"update rejected: checksum mismatch");
-        return;
+        return fail(L"update rejected: checksum mismatch");
     }
-    wchar_t sys[MAX_PATH];
-    GetSystemDirectoryW(sys, MAX_PATH);
-    auto x = runCapture(joinPath(sys, L"tar.exe"), {L"-xf", file, L"-C", dir}, {}, 120000, &stop);
+    auto x = unzip(file, dir, 120000, &stop);
     std::wstring newExe = joinPath(dir, L"EncodeAll.exe");
-    if (x.code != 0 || !fileExists(newExe)) {
-        set(L"", L"update package unreadable");
-        return;
-    }
+    if (x.code != 0 || !fileExists(newExe)) return fail(L"update package unreadable");
     // The new exe must start and report its version before it replaces anything.
     auto v = runCapture(newExe, {L"--version"}, {}, 30000, &stop);
-    if (v.code != 0 || trim(v.out) != version) {
-        set(L"", L"update self-test failed");
-        return;
-    }
+    if (v.code != 0 || trim(v.out) != version) return fail(L"update self-test failed");
     std::wstring exe = exePath(), old = exe + L".old";
     DeleteFileW(old.c_str());
-    if (!MoveFileExW(exe.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        set(L"", L"update: the install folder is not writable");
-        return;
-    }
+    if (!MoveFileExW(exe.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING)) return fail(L"update: the install folder is not writable");
     if (!MoveFileExW(newExe.c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
         MoveFileExW(old.c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING);
-        set(L"", L"update: could not place the new version");
-        return;
+        return fail(L"update: could not place the new version");
     }
     json::Value m = json::Value::object();
     m.set("from", EA_VERSION);
@@ -185,11 +155,7 @@ void AppUpdater::checkAndStage(const std::atomic<bool>& stop) {
     removeTree(dir);
     logLine(L"update " + widen(version) + L" staged; applies on next start");
     std::lock_guard<std::mutex> lk(mu_);
-    st_.checking = false;
-    st_.staged = true;
-    st_.stagedVersion = widen(version);
-    st_.status = L"version " + widen(version) + L" ready";
-    st_.error.clear();
+    st_ = {.staged = true, .status = L"version " + widen(version) + L" ready", .stagedVersion = widen(version)};
 }
 
 }  // namespace ea

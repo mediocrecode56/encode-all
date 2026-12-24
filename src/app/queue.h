@@ -153,7 +153,9 @@ private:
     void runTask(Task* t);
     // Runs f on the tasks (all of them, or one) under the lock, then saves, schedules and refreshes.
     void change(const std::function<void()>& f);
+    void changeOne(uint64_t id, const std::function<void(Task&)>& f);
     void changeAll(TaskKind kind, const std::function<void(Task&)>& f);
+    void eraseIf(const std::function<bool(Task&)>& f);  // drops the tasks f says yes to
     // The caller holds mu_.
     void schedule();
     Task* find(uint64_t id);
