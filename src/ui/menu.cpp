@@ -50,6 +50,11 @@ struct Menu {
         return -1;
     }
     void clampScroll() { scroll = std::clamp(scroll, 0, std::max(0, contentH - viewH)); }
+    void set(int i) {
+        hover = i;
+        reveal(i);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
     void reveal(int i) {
         if (i < 0) return;
         if (top[i] - padY < scroll) scroll = top[i] - padY;
@@ -64,9 +69,28 @@ struct Menu {
             i = (i + dir + n) % n;
             if (!inert(i)) break;
         }
-        hover = i;
-        reveal(i);
-        InvalidateRect(hwnd, nullptr, FALSE);
+        set(i);
+    }
+    void edge(bool last) {  // the first or last choice
+        const int n = (int)items->size();
+        for (int k = 0; k < n; k++)
+            if (int i = last ? n - 1 - k : k; !inert(i)) return set(i);
+    }
+    // Typing a letter or digit goes to the next choice that starts with it, else to one with a word that does.
+    void typed(wchar_t c) {
+        const int n = (int)items->size();
+        const wchar_t want = (wchar_t)towlower(c);
+        if (!iswalnum(want)) return;
+        const int from = hover >= 0 ? hover : firstCheck();
+        for (int pass = 0; pass < 2; pass++)  // the start of a label first, then of any word in it
+            for (int k = 1; k <= n; k++) {
+                int i = (from + k + n) % n;
+                if (inert(i)) continue;
+                const std::wstring& s = (*items)[i];
+                bool hit = !s.empty() && (wchar_t)towlower(s[0]) == want;
+                for (size_t j = 1; pass == 1 && !hit && j < s.size(); j++) hit = s[j - 1] == L' ' && (wchar_t)towlower(s[j]) == want;
+                if (hit) return set(i);
+            }
     }
     void finish(int r) {
         result = r;
@@ -88,7 +112,7 @@ struct Menu {
             int h = height((int)i);
             if (y + h < 0 || y > rc.bottom) continue;
             if (sep((int)i)) {
-                p.hline(S(10), right - S(10), y + h / 2, theme->line);
+                p.hline(S(10), right - S(10), y + h / 2, theme->rule);
                 continue;
             }
             if (head((int)i)) {  // section title: small, mid ink, no hover
@@ -108,7 +132,7 @@ struct Menu {
             int ty = S(4) + (track - th) * scroll / std::max(1, contentH - viewH);
             p.fill(RECT{rc.right - S(5), ty, rc.right - S(2), ty + th}, theme->line);
         }
-        p.frame(rc, theme->mid);
+        p.frame(rc, theme->line);
         BitBlt(dc, 0, 0, rc.right, rc.bottom, m, 0, 0, SRCCOPY);
         SelectObject(m, oldBmp);
         DeleteObject(bmp);
@@ -192,14 +216,15 @@ int runMenu(HWND owner, const RECT& anchor, const std::vector<std::wstring>& ite
     int w = std::max<int>(textW + mn.padL + mn.padR, anchor.right - anchor.left);
     w = std::min<int>(w, (work.right - work.left) * 2 / 3);
     int h = mn.contentH;
-    int below = work.bottom - anchor.bottom, above = anchor.top - work.top;
+    const int gap = anchor.bottom > anchor.top ? mn.S(4) : 0;  // a list hangs just off its control
+    int below = work.bottom - anchor.bottom - gap, above = anchor.top - gap - work.top;
     int y;
     if (h <= below || below >= above) {
         h = std::min(h, below);
-        y = anchor.bottom;
+        y = anchor.bottom + gap;
     } else {
         h = std::min(h, above);
-        y = anchor.top - h;
+        y = anchor.top - gap - h;
     }
     h = std::max(h, std::min(mn.contentH, mn.rowH * 3));
     int x = std::clamp<int>(anchor.left, work.left, std::max<int>(work.left, work.right - w));
@@ -225,6 +250,8 @@ int runMenu(HWND owner, const RECT& anchor, const std::vector<std::wstring>& ite
                 switch (m.wParam) {
                     case VK_UP: mn.move(-1); break;
                     case VK_DOWN: mn.move(1); break;
+                    case VK_HOME: mn.edge(false); break;
+                    case VK_END: mn.edge(true); break;
                     case VK_RETURN:
                     case VK_SPACE:
                         if (mn.hover >= 0) mn.finish(mn.hover);
@@ -234,7 +261,11 @@ int runMenu(HWND owner, const RECT& anchor, const std::vector<std::wstring>& ite
                     case VK_TAB:
                     case VK_MENU:
                     case VK_F10: mn.finish(-1); break;
-                    default: break;
+                    default: {
+                        // Not TranslateMessage: the letter must not reach the window behind.
+                        const UINT c = MapVirtualKeyW((UINT)m.wParam, MAPVK_VK_TO_CHAR) & 0xFFFF;
+                        if (c && GetKeyState(VK_CONTROL) >= 0) mn.typed((wchar_t)c);
+                    }
                 }
                 continue;
             case WM_CHAR:
@@ -243,10 +274,11 @@ int runMenu(HWND owner, const RECT& anchor, const std::vector<std::wstring>& ite
             case WM_SYSKEYUP:
                 continue;
             case WM_MOUSEWHEEL: {
-                int lines = wheel.steps(GET_WHEEL_DELTA_WPARAM(m.wParam), WHEEL_DELTA / 3);
-                if (!lines) continue;
-                mn.scroll -= lines * mn.rowH;
+                mn.scroll -= wheel.steps(GET_WHEEL_DELTA_WPARAM(m.wParam) * wheelPixels(mn.rowH));
                 mn.clampScroll();
+                POINT at{(short)LOWORD(m.lParam), (short)HIWORD(m.lParam)};  // the choice now under the mouse
+                ScreenToClient(hw, &at);
+                if (int i = mn.itemAt(at); i >= 0) mn.hover = i;
                 InvalidateRect(hw, nullptr, FALSE);
                 continue;
             }
@@ -363,11 +395,11 @@ struct Confirm {
             bool disabled = i == 1 && loading;
             bool filled = !disabled && (focus == i || pressed == i);
             if (filled) p.fill(btn[i], theme->ink);
-            else if (hover == i) p.fill(btn[i], theme->hover);
-            p.frame(btn[i], filled || hover == i ? theme->ink : theme->mid);
-            p.text(btn[i], *labels[i], filled ? theme->bg : disabled ? theme->mid : theme->ink, fonts->bold, DT_CENTER);
+            else if (hover == i && !disabled) p.fill(btn[i], theme->hover);
+            p.frame(btn[i], filled ? theme->ink : disabled ? theme->rule : hover == i ? theme->mid : theme->line);
+            p.text(btn[i], *labels[i], filled ? theme->bg : disabled ? theme->dim : theme->ink, fonts->bold, DT_CENTER);
         }
-        p.frame(rc, theme->mid);
+        p.frame(rc, theme->line);
         BitBlt(dc, 0, 0, rc.right, rc.bottom, m, 0, 0, SRCCOPY);
         SelectObject(m, old);
         DeleteObject(bmp);

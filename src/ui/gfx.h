@@ -8,7 +8,9 @@ namespace ea::ui {
 
 struct Theme {
     bool dark = true;
-    COLORREF bg, ink, mid, line, off, hover;
+    // From the background up: faint (a hovered row), off (panels, the selected row), hover (a hovered control),
+    // rule (separators), line (control frames), dim (disabled text), mid (labels, secondary text), ink.
+    COLORREF bg, faint, off, hover, rule, line, dim, mid, ink;
     HBRUSH bgBrush = nullptr;
     void set(bool darkMode);
 };
@@ -18,6 +20,7 @@ void applyDarkTitle(HWND h, bool dark);
 void allowDarkMenus(bool dark);  // uxtheme preferred app mode, so native scroll bars and dialogs follow the theme
 
 HBITMAP bitmapFromBgra(const void* pixels, int w, int h);  // a copy of packed 32-bit rows, top first; nullptr without memory
+int wheelPixels(int line);  // how far one notch of the wheel scrolls, by the Windows setting, for lines of that height
 
 // Line icons in the ink colour (no bitmaps, no colours).
 // Anti-aliased (GDI+); the window glyphs (I_Min and after) keep whole-pixel strokes so they stay sharp.
@@ -51,8 +54,10 @@ public:
     void frame(const RECT& r, COLORREF c);
     void hline(int x0, int x1, int y, COLORREF c);
     void vline(int x, int y0, int y1, COLORREF c);
-    // Draws text clipped to r, vertically centred; returns the width used.
+    // Draws text clipped to r, vertically centred; returns the width used. Text that does not fit ends in an
+    // ellipsis; with DT_PATH_ELLIPSIS a path loses its middle instead, so the file name stays.
     int text(const RECT& r, const std::wstring& s, COLORREF c, HFONT font = nullptr, UINT align = DT_LEFT);
+    void veil(const RECT& r, COLORREF c, int percent);  // lays c over what is drawn there
     int measure(const std::wstring& s, HFONT font = nullptr);
     std::wstring fit(const std::wstring& s, int maxPx, HFONT font = nullptr);
     void bitmap(HBITMAP b, const RECT& r);

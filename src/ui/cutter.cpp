@@ -488,6 +488,7 @@ struct Editor {
     int hoverBtn = -1, pressBtn = -1, hoverCut = -1, hoverPart = -1;
     enum Drag { None, Scrub, MoveCut, Overview, BarPress } drag = None;
     int dragCut = -1, pressPart = -1, pressX = 0;
+    int ghostX = -1;  // the mouse over the ruler or the filmstrip: a thin line and its time, before a click goes there
     bool done = false, tracking = false;
     HBITMAP back = nullptr;  // the paint buffer, kept between paints
     int backW = 0, backH = 0;
@@ -1116,10 +1117,11 @@ struct Editor {
         bool primary = b.id == B_NextClip;
         bool filled = b.enabled && (b.on || (primary && pressBtn != index) || pressBtn == index);
         bool hot = b.enabled && hoverBtn == index;
+        const bool choice = b.id == B_Lossless || b.id == B_Exact;  // the mode not taken is quieter
         if (filled) p.fill(b.r, theme->ink);
         else if (hot) p.fill(b.r, theme->hover);
-        p.frame(b.r, filled || hot ? theme->ink : theme->mid);
-        COLORREF c = filled ? theme->bg : b.enabled ? theme->ink : theme->mid;
+        p.frame(b.r, filled ? theme->ink : !b.enabled ? theme->rule : hot ? theme->mid : theme->line);
+        COLORREF c = filled ? theme->bg : !b.enabled ? theme->dim : choice && !hot ? theme->mid : theme->ink;
         if (b.icon >= 0) p.icon(b.icon, b.r, c, std::min<int>(b.r.bottom - b.r.top, b.r.right - b.r.left) * 5 / 10);
         else p.text(b.r, b.label, c, b.big ? fonts->big : fonts->bold, DT_CENTER);
     }
@@ -1136,6 +1138,18 @@ struct Editor {
         SelectObject(dc, old);
         DeleteObject(pen);
         RestoreDC(dc, saved);
+    }
+    // The strip the ghost line and its time cover.
+    RECT ghostR(int x) const {
+        const int w = fonts->charW * 14;
+        const bool left = x + w > rulerR.right;
+        return RECT{left ? x - w : x, rulerR.top, left ? x + 1 : x + w, stripR.bottom};
+    }
+    void setGhost(int x) {
+        if (x == ghostX) return;
+        if (ghostX >= 0) inval(ghostR(ghostX));
+        ghostX = x;
+        if (x >= 0) inval(ghostR(x));
     }
     void paintTimeline(Painter& p, HDC dc) {
         // Ruler: labels at a step that leaves room for them.
@@ -1236,6 +1250,16 @@ struct Editor {
                 p.fill(RECT{x - S(5), barR.bottom - S(2), x + S(6), kfR.bottom}, hot ? theme->ink : theme->mid);
             }
         }
+        if (ghostX >= 0) {
+            const RECT g = ghostR(ghostX);
+            const bool left = g.left < ghostX;
+            const std::wstring at = clockText(tAt(ghostX), 2);
+            const int tw = p.measure(at, fonts->mono) + S(10);
+            RECT tag{left ? ghostX - tw : ghostX + 1, rulerR.top, left ? ghostX : ghostX + 1 + tw, rulerR.bottom};
+            p.fill(tag, theme->bg);
+            p.text(tag, at, theme->ink, fonts->mono, DT_CENTER);
+            p.vline(ghostX, rulerR.top, stripR.bottom, theme->mid);
+        }
         // Playhead.
         if (playhead >= v0 && playhead <= v1) {
             int x = xAt(playhead);
@@ -1303,11 +1327,11 @@ struct Editor {
         for (size_t i = 0; i < buttons.size(); i++) button(p, buttons[i], (int)i);
         p.text(modeR, p.fit(modeText(), modeR.right - modeR.left, fonts->normal), theme->mid, fonts->normal);
         p.text(hintR,
-               p.fit(L"Space play  ·  I / O set In / Out (Shift goes there)  ·  arrows: frame, Shift 1 s, Ctrl keyframe  ·  S split, click a part to remove it, right-click a cut to "
-                     L"delete it  ·  wheel zoom, Z fit  ·  PgUp / PgDn clip",
+               p.fit(L"Space play  ·  Shift+I / O go to In / Out  ·  arrows: frame, Shift 1 s, Ctrl keyframe  ·  click a part to remove it, right-click a cut to delete it  ·  "
+                     L"wheel zoom, Z fit  ·  PgUp / PgDn clip",
                      hintR.right - hintR.left, fonts->normal),
                theme->mid, fonts->normal);
-        p.frame(rc, theme->mid);
+        p.frame(rc, theme->line);
         SelectClipRgn(m, nullptr);
         BitBlt(dc, 0, 0, rc.right, rc.bottom, m, 0, 0, SRCCOPY);
         SelectObject(m, old);
@@ -1324,6 +1348,8 @@ struct Editor {
             hoverBtn = b;
             if (b >= 0) inval(buttons[b].r);
         }
+        const bool ruler = drag == None && b < 0 && c < 0 && pt.y >= rulerR.top && pt.y < stripR.bottom && pt.x >= barR.left && pt.x < barR.right;
+        setGhost(ruler && std::abs(pt.x - xAt(playhead)) > S(8) ? pt.x : -1);  // the playhead marks its own place
         if (c != hoverCut || part != hoverPart) {
             hoverCut = c;
             hoverPart = part;
@@ -1337,6 +1363,7 @@ struct Editor {
     }
     void mouseDown(POINT pt) {
         message.clear();
+        setGhost(-1);
         int b = buttonAt(pt);
         if (b >= 0) {
             if (!buttons[b].enabled) return;
@@ -1426,8 +1453,9 @@ struct Editor {
         int c = cutAt(pt);
         if (c >= 0) edit([&] { cuts.erase(c); });
     }
-    WheelTravel travel;
-    void wheel(POINT pt, int notches, bool shift) {
+    // Fractions of a notch count: a touchpad zooms and pans as finely as the fingers move.
+    void wheel(POINT pt, double notches, bool shift) {
+        setGhost(-1);
         if (shift) {
             double d = -notches * span() * 0.15;
             v0 += d;
@@ -1589,8 +1617,11 @@ LRESULT CALLBACK cutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (e) {
                 POINT p = pt();
                 ScreenToClient(h, &p);
-                if (int notches = e->travel.steps(GET_WHEEL_DELTA_WPARAM(wp))) e->wheel(p, notches, (GET_KEYSTATE_WPARAM(wp) & MK_SHIFT) != 0);
+                e->wheel(p, GET_WHEEL_DELTA_WPARAM(wp) / (double)WHEEL_DELTA, (GET_KEYSTATE_WPARAM(wp) & MK_SHIFT) != 0);
             }
+            return 0;
+        case WM_MOUSEHWHEEL:
+            if (e) e->wheel(pt(), -GET_WHEEL_DELTA_WPARAM(wp) / (double)WHEEL_DELTA, true);
             return 0;
         case WM_KEYDOWN:
             if (e) e->key(wp);

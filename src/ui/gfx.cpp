@@ -15,18 +15,24 @@ void Theme::set(bool d) {
     dark = d;
     if (d) {
         bg = RGB(0, 0, 0);
-        ink = RGB(255, 255, 255);
-        mid = RGB(153, 153, 153);
-        line = RGB(77, 77, 77);
+        faint = RGB(16, 16, 16);
         off = RGB(26, 26, 26);
         hover = RGB(38, 38, 38);
+        rule = RGB(48, 48, 48);
+        line = RGB(77, 77, 77);
+        dim = RGB(105, 105, 105);
+        mid = RGB(153, 153, 153);
+        ink = RGB(255, 255, 255);
     } else {
         bg = RGB(255, 255, 255);
-        ink = RGB(0, 0, 0);
-        mid = RGB(102, 102, 102);
-        line = RGB(179, 179, 179);
+        faint = RGB(247, 247, 247);
         off = RGB(240, 240, 240);
         hover = RGB(228, 228, 228);
+        rule = RGB(218, 218, 218);
+        line = RGB(179, 179, 179);
+        dim = RGB(150, 150, 150);
+        mid = RGB(102, 102, 102);
+        ink = RGB(0, 0, 0);
     }
     if (bgBrush) DeleteObject(bgBrush);
     bgBrush = CreateSolidBrush(bg);
@@ -45,6 +51,14 @@ void applyDarkTitle(HWND h, bool dark) {
     if (FAILED(DwmSetWindowAttribute(h, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &v, sizeof v))) DwmSetWindowAttribute(h, 19, &v, sizeof v);
     DWORD square = 1;  // DWMWCP_DONOTROUND, as in Weekly
     DwmSetWindowAttribute(h, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &square, sizeof square);
+    COLORREF edge = dark ? RGB(77, 77, 77) : RGB(179, 179, 179);  // the accent colour otherwise, when Windows shows it on borders
+    DwmSetWindowAttribute(h, 34 /* DWMWA_BORDER_COLOR */, &edge, sizeof edge);
+}
+
+int wheelPixels(int line) {
+    UINT lines = 3;
+    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+    return line * (int)std::clamp<UINT>(lines, 1, 20);  // "one screen at a time" is a very large number
 }
 
 void allowDarkMenus(bool dark) {
@@ -121,7 +135,8 @@ int Painter::text(const RECT& r, const std::wstring& s, COLORREF c, HFONT font, 
     HGDIOBJ old = SelectObject(dc_, font ? font : f_.normal);
     SetTextColor(dc_, c);
     RECT rr = r;
-    DrawTextW(dc_, s.c_str(), (int)s.size(), &rr, align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(dc_, s.c_str(), (int)s.size(), &rr,
+              align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | (align & DT_PATH_ELLIPSIS ? 0u : (UINT)DT_END_ELLIPSIS));
     SIZE sz{};
     GetTextExtentPoint32W(dc_, s.c_str(), (int)s.size(), &sz);
     SelectObject(dc_, old);
@@ -168,6 +183,13 @@ bool gdipReady() {
 
 }  // namespace
 
+void Painter::veil(const RECT& r, COLORREF c, int percent) {
+    if (!gdipReady()) return;
+    Gdiplus::Graphics g(dc_);
+    Gdiplus::SolidBrush b(Gdiplus::Color((BYTE)(255 * percent / 100), GetRValue(c), GetGValue(c), GetBValue(c)));
+    g.FillRectangle(&b, (INT)r.left, (INT)r.top, (INT)(r.right - r.left), (INT)(r.bottom - r.top));
+}
+
 void Painter::icon(int k, const RECT& r, COLORREF c, int size) {
     if (!gdipReady()) return;
     using namespace Gdiplus;
@@ -176,7 +198,9 @@ void Painter::icon(int k, const RECT& r, COLORREF c, int size) {
     g.SetPixelOffsetMode(PixelOffsetModeNone);  // integer coordinates are pixel centres
     // Stroke: about 1/12 of the glyph in whole pixels, so straight lines stay sharp at every scale.
     bool chrome = k >= I_Min;
-    float sw = chrome ? std::max(1.0f, std::floor(size / 10.0f)) : std::max(1.0f, std::round(size / 12.0f));
+    // (the large one of an empty list is drawn finer).
+    bool large = !chrome && size > f_.lineH * 5 / 4;
+    float sw = chrome ? std::max(1.0f, std::floor(size / 10.0f)) : std::max(1.0f, std::round(size / (large ? 22.0f : 12.0f)));
     // Axis-aligned strokes land on whole pixels (odd widths on centres, even widths between them).
     bool odd = ((int)std::lround(sw)) % 2 == 1 && std::fabs(sw - std::round(sw)) < 0.01f;
     auto snap = [&](float v) { return odd ? std::round(v) : std::floor(v) + 0.5f; };

@@ -28,15 +28,17 @@
 
 namespace ea::ui {
 
-enum : UINT { WM_APP_QUEUE = WM_APP + 1, WM_APP_DEPS, WM_APP_RESULT, WM_APP_THUMB, WM_APP_UPDATE, WM_APP_CAPS, WM_APP_EDITMENU, WM_APP_PASTE, WM_APP_OPEN };
+enum : UINT { WM_APP_QUEUE = WM_APP + 1, WM_APP_DEPS, WM_APP_RESULT, WM_APP_THUMB, WM_APP_UPDATE, WM_APP_CAPS, WM_APP_EDITMENU, WM_APP_PASTE, WM_APP_OPEN, WM_APP_LAYOUT };
 
+// S_Row: a list row's background; it stays lit while the mouse is over anything in the row. S_Path: loses its middle, not its end.
 constexpr unsigned S_Bold = 1, S_Mid = 2, S_Invert = 4, S_Disabled = 8, S_Click = 16, S_Right = 32, S_Selected = 64, S_Big = 128, S_Center = 256,
-                   S_Mono = 512;
+                   S_Mono = 512, S_Row = 1024, S_Path = 2048;
 constexpr UINT_PTR T_QUEUE = 1, T_FLASH = 2, T_HEALTHY = 3, T_SAVE = 4, T_OPEN = 5;
 constexpr WORD EN_ENTER = 0x7001, EN_ESCAPE = 0x7002, EN_LEFT = 0x7004;  // what an edit box tells the window (WM_COMMAND codes)
 enum Kind { K_Text, K_Fill, K_Line, K_Progress, K_Thumb, K_Region, K_Frame, K_Button, K_Check, K_Box, K_Cell, K_WinBtn, K_Icon, K_Bar, K_Chip };
-// K_Icon: a square icon button (value = Icon, S_Invert when its view is open; without S_Click a plain glyph).
-// K_Bar: a scroll position mark. K_Chip: a framed tag (a file's extension where a download shows its thumbnail).
+// K_Icon: a square icon button (value = Icon, S_Invert when its view is open; without S_Click a plain glyph, S_Big fills its box).
+// K_Bar: the scroll thumb; it is dragged. K_Chip: a framed tag (a file's extension where a download shows its thumbnail).
+// K_Line: a divider inside a control, or with S_Disabled a fainter separator. K_Frame: S_Selected while its text box has the focus.
 
 struct Item {
     RECT r{};
@@ -44,8 +46,11 @@ struct Item {
     unsigned style = 0;
     std::wstring text;
     std::function<void()> click, dbl;  // dbl: a double click (list rows: their main action)
-    std::function<void(int)> wheel;
+    std::function<void(int)> wheel;  // K_Region: pixels up; other controls: steps
+    std::function<void(int)> drag;   // K_Bar: the new scroll offset
+    RECT run{};                      // K_Bar: where the thumb's top travels (top, bottom) and the largest offset (right)
     std::wstring tip;  // shown in the header's hint while the mouse is over the item (icon buttons)
+    std::wstring data;  // S_Row: the link or path its menu copies
     HBITMAP bmp = nullptr;
     double value = 0;
     RECT clip{};
@@ -211,11 +216,12 @@ private:
     int fieldLabel(int x, int y, const std::wstring& label, unsigned style = S_Mid);  // fixed label column; returns the control x
     int labelW() const { return S(130); }
     int checkBox() const { return S(17); }  // a checkbox square; toggles measure their width with it
-    void scrollbar(const RECT& view, int offset, int content);
+    void scrollbar(const RECT& view, int offset, int content, std::function<void(int)> to);
     int sectionTitle(int x, int y, const std::wstring& title);  // bold title; returns its right edge
-    void emptyState(const RECT& r, const std::wstring& line1, const std::wstring& line2 = L"");
+    void emptyState(const RECT& r, int icon, const std::wstring& line1, const std::wstring& line2 = L"");
+    int segW(const std::vector<std::wstring>& opts);  // the width seg() takes, with the space after it
     void hline(int x0, int x1, int y);
-    void region(const RECT& r, std::function<void(int)> wheel);  // a scroll area: the wheel counts lines, three a notch
+    void region(const RECT& r, std::function<void(int)> wheel);  // a scroll area: the wheel arrives in pixels
     void placeEdit(Edit e, const RECT& r, bool frame = true);
     int rowIcon(int right, int top, int size, int icon, const std::wstring& tip, std::function<void()> fn);  // right to left; returns the left edge
     void beginClip(const RECT& r) { clip_ = r; clipping_ = true; }
@@ -334,6 +340,12 @@ private:
     void copyText(const std::wstring& t);
     bool editFocused() const;
     int hitTest(POINT p) const;
+    int rowAt(POINT p) const;       // the list row (S_Row) there, whatever is drawn on it
+    void setHover(POINT p);         // the mouse is there: repaints what lights up or goes out
+    HCURSOR cursor() const;
+    void rowMenu();                 // right click: the row's own buttons, by name
+    bool scrollRegion(int pixels);  // the current view's scroll area, from the keyboard or a wheel beside it
+    void applyHint();
     void refreshTasks();
     void refreshQueue();  // tasks changed: read them and lay out
     void scrollBy(int& offset, int delta, int maxOffset);
@@ -353,7 +365,19 @@ private:
     std::vector<Item> items_, prev_;
     RECT clip_{};
     bool clipping_ = false;
-    int hover_ = -1, pressed_ = -1;
+    int hover_ = -1, hoverRow_ = -1, pressed_ = -1;
+    bool listOpen_ = false;  // a list or menu is open: what it belongs to stays lit
+    struct {
+        bool on = false;
+        int grab = 0;  // where on the thumb it was taken
+        RECT run{};
+        std::function<void(int)> to;
+    } bar_;                  // the scroll thumb being dragged
+    bool active_ = true;     // the window in front: its title is in full ink
+    bool dim_ = false;       // a dialog is open over the window
+    bool maxPressed_ = false;
+    bool linkTyped_ = false;  // the link box holds something
+    int dropOver_ = 0;       // what is being dragged over the window: 1 files, 2 a link
     WheelTravel travel_;
     POINT mouse_{-1, -1};
     RECT anchor_{};  // the control whose click is running (client coordinates), for dropdown placement
@@ -392,7 +416,8 @@ private:
     std::map<uint64_t, Selection> picks_;    // single links by key
     Settings view_;     // the settings the current layout was built from
     RECT listView_{};   // the visible list (edits inside it are placed only when wholly visible)
-    int logScroll_ = 0, settingsScroll_ = 0;
+    int logScroll_ = 0, settingsScroll_ = 0;  // pixels; the log counts from its end
+    size_t logLines_ = 0;                     // lines at the last layout: new ones do not move what is being read
     bool logApp_ = false;
     int historyScroll_ = 0;
     std::vector<HistoryItem> history_;

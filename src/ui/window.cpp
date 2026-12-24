@@ -29,11 +29,17 @@ namespace {
 
 const wchar_t* kClass = L"EncodeAllMain";
 
-// OLE drop target: files go to Convert/Remux, links to Download.
+// OLE drop target: files go to Convert/Remux, links to Download. `over` hears what is held over the window
+// (1 files, 2 a link, 0 nothing any more); the shell's helper keeps drawing the dragged picture.
 class DropTarget : public IDropTarget {
 public:
-    explicit DropTarget(std::function<void(std::vector<std::wstring>, std::wstring)> fn) : fn_(std::move(fn)) {}
-    virtual ~DropTarget() = default;
+    DropTarget(HWND hwnd, std::function<void(std::vector<std::wstring>, std::wstring)> fn, std::function<void(int)> over)
+        : hwnd_(hwnd), fn_(std::move(fn)), over_(std::move(over)) {
+        if (FAILED(CoCreateInstance(CLSID_DragDropHelper, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&helper_)))) helper_ = nullptr;
+    }
+    virtual ~DropTarget() {
+        if (helper_) helper_->Release();
+    }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** p) override {
         if (riid == IID_IUnknown || riid == IID_IDropTarget) {
             *p = this;
@@ -49,18 +55,30 @@ public:
         if (!r) delete this;
         return r;
     }
-    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* d, DWORD, POINTL, DWORD* eff) override {
-        ok_ = accepts(d);
-        *eff = ok_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* d, DWORD, POINTL at, DWORD* eff) override {
+        kind_ = accepts(d);
+        *eff = kind_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+        POINT p{at.x, at.y};
+        if (helper_) helper_->DragEnter(hwnd_, d, &p, *eff);
+        if (kind_) over_(kind_);
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL, DWORD* eff) override {
-        *eff = ok_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL at, DWORD* eff) override {
+        *eff = kind_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+        POINT p{at.x, at.y};
+        if (helper_) helper_->DragOver(&p, *eff);
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE DragLeave() override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE Drop(IDataObject* d, DWORD, POINTL, DWORD* eff) override {
+    HRESULT STDMETHODCALLTYPE DragLeave() override {
+        if (helper_) helper_->DragLeave();
+        over_(0);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject* d, DWORD, POINTL at, DWORD* eff) override {
         *eff = DROPEFFECT_NONE;
+        POINT pt{at.x, at.y};
+        if (helper_) helper_->Drop(d, &pt, kind_ ? DROPEFFECT_COPY : DROPEFFECT_NONE);
+        over_(0);
         std::vector<std::wstring> files;
         std::wstring text;
         FORMATETC fe{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
@@ -99,17 +117,20 @@ public:
     }
 
 private:
-    bool accepts(IDataObject* d) {
+    int accepts(IDataObject* d) {
         static CLIPFORMAT urlFmt = (CLIPFORMAT)RegisterClipboardFormatW(L"UniformResourceLocatorW");
         for (CLIPFORMAT cf : {(CLIPFORMAT)CF_HDROP, urlFmt, (CLIPFORMAT)CF_UNICODETEXT}) {
             FORMATETC fe{cf, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
-            if (d->QueryGetData(&fe) == S_OK) return true;
+            if (d->QueryGetData(&fe) == S_OK) return cf == CF_HDROP ? 1 : 2;
         }
-        return false;
+        return 0;
     }
+    HWND hwnd_;
     std::function<void(std::vector<std::wstring>, std::wstring)> fn_;
+    std::function<void(int)> over_;
+    IDropTargetHelper* helper_ = nullptr;
     ULONG ref_ = 1;
-    bool ok_ = false;
+    int kind_ = 0;
 };
 
 WNDPROC gEditProc = nullptr;
@@ -247,9 +268,12 @@ void MainWindow::onCreate() {
         if (!gEditProc) gEditProc = old;
     }
     SendMessageW(edits_[E_URLS], EM_SETCUEBANNER, TRUE, (LPARAM)L"Paste links, or type one and press Enter");
-    RegisterDragDrop(hwnd_, new DropTarget([this](std::vector<std::wstring> files, std::wstring text) {
+    RegisterDragDrop(hwnd_, new DropTarget(hwnd_, [this](std::vector<std::wstring> files, std::wstring text) {
         if (!files.empty()) addFiles(files, tab_ == 2 ? 2 : 1);
         else analyzeText(text);
+    }, [this](int kind) {
+        dropOver_ = kind;
+        relayout();
     }));
     thumbs_.setSize(S(80), S(45));
     thumbs_.start([this] { PostMessageW(hwnd_, WM_APP_THUMB, 0, 0); });
@@ -439,6 +463,7 @@ void MainWindow::onDpi(int dpi, const RECT* r) {
 void MainWindow::onSize() {
     GetClientRect(hwnd_, &client_);
     relayout(true);
+    if (IsWindowVisible(hwnd_)) UpdateWindow(hwnd_);  // drawn with the frame while it is being resized, not after it
 }
 
 // ---------- settings ----------
@@ -538,7 +563,7 @@ int MainWindow::choice(int x, int y, const std::wstring& label, const std::wstri
     if (!label.empty()) x = text(x, y, label, S_Mid) + S(8);
     int w = std::max<int>(tw(value) + S(9) + S(26), S(64));
     if (maxW > 0 && w > maxW) w = std::max<int>(maxW, S(64));
-    Item& it = add(K_Box, RECT{x, y + S(3), x + w, y + rowH() - S(3)}, value, off ? S_Disabled : S_Click);
+    Item& it = add(K_Box, RECT{x, y + S(3), x + w, y + rowH() - S(3)}, value, (off ? S_Disabled : S_Click) | (style & S_Path));
     if (!off) {
         it.click = std::move(open);
         it.wheel = std::move(wheel);
@@ -559,7 +584,13 @@ int MainWindow::seg(int x, int y, const std::vector<std::wstring>& opts, int sel
     return x + S(16);
 }
 
-void MainWindow::hline(int x0, int x1, int y) { add(K_Line, RECT{x0, y, x1, y + 1}); }
+int MainWindow::segW(const std::vector<std::wstring>& opts) {
+    int w = S(16);
+    for (auto& o : opts) w += tw(o) + S(22);
+    return w;
+}
+
+void MainWindow::hline(int x0, int x1, int y) { add(K_Line, RECT{x0, y, x1, y + 1}, L"", S_Disabled); }
 
 void MainWindow::region(const RECT& r, std::function<void(int)> wheel) {
     Item& it = add(K_Region, r);
@@ -569,11 +600,13 @@ void MainWindow::region(const RECT& r, std::function<void(int)> wheel) {
 void MainWindow::placeEdit(Edit e, const RECT& r, bool frame) {
     editPlaced_[e] = true;
     editRects_[e] = r;
-    if (frame) add(K_Frame, RECT{r.left - 1, r.top - 1, r.right + 1, r.bottom + 1});
+    if (frame) add(K_Frame, RECT{r.left - 1, r.top - 1, r.right + 1, r.bottom + 1}, L"", GetFocus() == edits_[e] ? S_Selected : 0);
 }
 
+// A row's buttons are quiet until the mouse is on them; the one that starts it is in full ink.
 int MainWindow::rowIcon(int right, int top, int size, int icon, const std::wstring& tip, std::function<void()> fn) {
-    Item& it = add(K_Icon, RECT{right - size, top, right, top + size}, L"", fn ? S_Click : S_Disabled);
+    const bool quiet = icon == I_Close || icon == I_Folder || icon == I_Open || icon == I_Cut;
+    Item& it = add(K_Icon, RECT{right - size, top, right, top + size}, L"", fn ? S_Click | (quiet ? S_Mid : 0u) : S_Disabled);
     it.value = icon;
     it.tip = tip;
     it.click = std::move(fn);
@@ -594,19 +627,51 @@ int MainWindow::popup(const std::vector<std::wstring>& opts, const std::vector<i
         GetCursorPos(&p);
         a = RECT{p.x, p.y, p.x, p.y};
     }
-    // The list replaces the hover state of the control that opened it.
-    pressed_ = -1;
+    pressed_ = -1;  // the control that opened the list stays lit while it is open
+    listOpen_ = true;
     int r = runMenu(hwnd_, a, opts, checked, theme_, fonts_, dpi_);
+    listOpen_ = false;
     POINT p;
     GetCursorPos(&p);
     ScreenToClient(hwnd_, &p);
-    mouse_ = p;
-    int h = hitTest(p);
-    if (h != hover_) {
-        hover_ = h;
-        InvalidateRect(hwnd_, nullptr, FALSE);
-    }
+    setHover(p);
     return r;
+}
+
+// A row's menu holds what its icon buttons do, under their names, and copies its link or path.
+void MainWindow::rowMenu() {
+    if (hoverRow_ < 0 || hoverRow_ >= (int)items_.size()) return;
+    const Item row = items_[hoverRow_];
+    std::vector<std::wstring> o;
+    std::vector<std::function<void()>> fns;
+    auto put = [&](const std::wstring& label, std::function<void()> fn) {
+        o.push_back(label);
+        fns.push_back(std::move(fn));
+    };
+    int last = -1;  // the button at the right end (remove, cancel) goes last, on its own
+    for (int i = (int)items_.size() - 1; i > hoverRow_; i--) {
+        const Item& it = items_[i];
+        if (it.kind != K_Icon || !it.click || it.tip.empty() || it.r.top < row.r.top || it.r.bottom > row.r.bottom) continue;
+        if (last >= 0) put(items_[last].tip, items_[last].click);
+        last = i;
+    }
+    if (last < 0) {  // a row without buttons (History) has a menu of its own
+        anchorValid_ = false;
+        if (row.click) row.click();
+        return;
+    }
+    if (!row.data.empty()) {
+        const bool link = startsWith(lower(row.data), L"http");
+        put(link ? L"copy the link" : L"copy the path", [this, text = row.data, link] {
+            copyText(text);
+            flash(link ? L"link copied" : L"path copied", 2000);
+        });
+    }
+    put(L"-", nullptr);
+    put(items_[last].tip, items_[last].click);
+    anchorValid_ = false;  // at the mouse
+    int r = popup(o, -1);
+    if (r >= 0 && fns[r]) fns[r]();
 }
 
 // The PRESET dropdown: use a preset, or save the current options as a new one.
@@ -737,19 +802,30 @@ void MainWindow::rowNote(int x, int y, int right, const std::wstring& note) {
 
 int MainWindow::sectionTitle(int x, int y, const std::wstring& title) { return text(x, y, title, S_Bold); }
 
-void MainWindow::emptyState(const RECT& r, const std::wstring& l1, const std::wstring& l2) {
-    int h = rowH() * (l2.empty() ? 1 : 2);
-    int y = r.top + std::max<int>(0, (r.bottom - r.top - h) / 2);
+void MainWindow::emptyState(const RECT& r, int icon, const std::wstring& l1, const std::wstring& l2) {
+    int h = rowH() * (l2.empty() ? 1 : 2), room = r.bottom - r.top;
+    const int size = S(52), above = size + S(18);
+    if (room < h + above + rowH()) icon = -1;  // a short window keeps the words
+    if (icon >= 0) h += above;
+    int y = r.top + std::max<int>(0, (room - h) / 2);
+    if (icon >= 0) {
+        int cx = (r.left + r.right) / 2;
+        add(K_Icon, RECT{cx - size / 2, y, cx - size / 2 + size, y + size}, L"", S_Disabled | S_Big).value = icon;
+        y += above;
+    }
     add(K_Text, RECT{r.left, y, r.right, y + rowH()}, l1, S_Center);
     if (!l2.empty()) add(K_Text, RECT{r.left, y + rowH() - S(4), r.right, y + rowH() * 2 - S(4)}, l2, S_Mid | S_Center);
 }
 
-void MainWindow::scrollbar(const RECT& v, int offset, int content) {
+// A thin mark at the right edge of v. The thumb it stands for is wider than what is drawn, so it is easy to take.
+void MainWindow::scrollbar(const RECT& v, int offset, int content, std::function<void(int)> to) {
     int viewH = v.bottom - v.top;
-    if (content <= viewH || viewH <= S(20)) return;
-    int th = std::max<int>(S(18), (int)((long long)viewH * viewH / content));
+    if (content <= viewH || viewH <= S(60)) return;
+    int th = std::max<int>(S(40), (int)((long long)viewH * viewH / content));
     int ty = v.top + (int)((long long)(viewH - th) * offset / std::max(1, content - viewH));
-    add(K_Bar, RECT{v.right - S(3), ty, v.right, ty + th});
+    Item& it = add(K_Bar, RECT{v.right - S(12), ty, v.right, ty + th}, L"", S_Click);
+    it.run = RECT{0, v.top, content - viewH, v.top + viewH - th};
+    it.drag = std::move(to);
 }
 
 // Icon buttons name themselves in the header's hint line; only that line repaints.
@@ -757,8 +833,16 @@ void MainWindow::setHint(const std::wstring& tip) {
     if (tip == hoverTip_) return;
     hoverTip_ = tip;
     if (hintIdx_ >= items_.size()) return;
-    items_[hintIdx_].text = tip.empty() ? hintDefault_ : tip;
+    applyHint();
     InvalidateRect(hwnd_, &items_[hintIdx_].r, FALSE);
+}
+
+// What just happened is in full ink; what a control does is quieter.
+void MainWindow::applyHint() {
+    if (hintIdx_ >= items_.size()) return;
+    Item& it = items_[hintIdx_];
+    it.text = hoverTip_.empty() ? hintDefault_ : hoverTip_;
+    it.style = S_Right | (hoverTip_.empty() && !flash_.empty() ? 0u : (unsigned)S_Mid);
 }
 
 void MainWindow::scrollBy(int& off, int delta, int maxOff) {
@@ -799,8 +883,9 @@ void MainWindow::relayout(bool full) {
     EndDeferWindowPos(dw);
     // Hover follows the mouse through structural changes, and so does the hint it shows.
     hover_ = hitTest(mouse_);
+    hoverRow_ = rowAt(mouse_);
     hoverTip_ = hover_ >= 0 ? items_[hover_].tip : L"";
-    if (hintIdx_ < items_.size()) items_[hintIdx_].text = hoverTip_.empty() ? hintDefault_ : hoverTip_;
+    applyHint();
     if (full || prev_.size() != items_.size()) {
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
@@ -823,14 +908,15 @@ void MainWindow::onPaint() {
         EndPaint(hwnd_, &ps);
         return;
     }
-    if (!backDc_ || backSize_.cx != w || backSize_.cy != h) {
+    if (!backDc_ || backSize_.cx < w || backSize_.cy < h) {  // grows in steps, so a resize does not allocate for every pixel
         if (!backDc_) backDc_ = CreateCompatibleDC(dc);
-        HBITMAP next = CreateCompatibleBitmap(dc, w, h);
+        const SIZE want{std::max<LONG>(backSize_.cx, (w + 255) & ~255), std::max<LONG>(backSize_.cy, (h + 255) & ~255)};
+        HBITMAP next = CreateCompatibleBitmap(dc, want.cx, want.cy);
         if (!next || !backDc_) { if (next) DeleteObject(next); EndPaint(hwnd_, &ps); return; }
         SelectObject(backDc_, next);
         if (backBmp_) DeleteObject(backBmp_);
         backBmp_ = next;
-        backSize_ = {w, h};
+        backSize_ = want;
     }
     HDC m = backDc_;
     SelectClipRgn(m, nullptr);
@@ -848,30 +934,35 @@ void MainWindow::onPaint() {
         }
         bool hov = (int)i == hover_;
         bool press = (int)i == pressed_ && hov;
-        COLORREF fg = (it.style & (S_Mid | S_Disabled)) ? theme_.mid : theme_.ink;
+        const bool off = it.style & S_Disabled;
+        COLORREF fg = off ? theme_.dim : (it.style & S_Mid) ? theme_.mid : theme_.ink;
         HFONT f = fontFor(it.style);
         switch (it.kind) {
             case K_Text: {
-                if ((it.style & S_Invert) || press) {
-                    p.fill(it.r, theme_.ink);
-                    fg = theme_.bg;
-                } else if (it.style & S_Selected) {
-                    p.fill(it.r, theme_.off);
-                } else if (hov) {
-                    p.fill(it.r, theme_.hover);
+                if (it.style & S_Row) {
+                    if (it.style & S_Selected) {
+                        p.fill(it.r, theme_.off);
+                        p.fill(RECT{it.r.left, it.r.top, it.r.left + std::max(2, S(3)), it.r.bottom}, theme_.ink);
+                    } else if ((int)i == hoverRow_) {
+                        p.fill(it.r, press ? theme_.off : theme_.faint);
+                    }
+                    break;
                 }
-                if (hov && (it.style & S_Click) && !(it.style & S_Invert)) fg = theme_.ink;
+                if (press) p.fill(it.r, theme_.line);
+                else if (hov) p.fill(it.r, theme_.hover);
+                if (hov && (it.style & S_Click)) fg = theme_.ink;
                 UINT al = (it.style & S_Right) ? DT_RIGHT : (it.style & S_Center) ? DT_CENTER : DT_LEFT;
-                p.text(it.r, it.text, fg, f, al);
+                p.text(it.r, it.text, fg, f, al | ((it.style & S_Path) ? DT_PATH_ELLIPSIS : 0));
                 break;
             }
             case K_Button:
             case K_Cell: {
+                // At rest a quiet frame; the mouse lights it, a press inverts it. The choices not taken are in mid ink.
                 bool filled = (it.style & S_Invert) || press;
                 if (filled) p.fill(it.r, theme_.ink);
                 else if (hov) p.fill(it.r, theme_.hover);
-                if (it.kind == K_Button) p.frame(it.r, (it.style & S_Disabled) ? theme_.line : (hov || filled) ? theme_.ink : theme_.mid);
-                COLORREF c = filled ? theme_.bg : (it.style & S_Disabled) ? theme_.mid : theme_.ink;
+                if (it.kind == K_Button) p.frame(it.r, off ? theme_.rule : filled ? theme_.ink : hov ? theme_.mid : theme_.line);
+                COLORREF c = filled ? theme_.bg : off ? theme_.dim : it.kind == K_Cell && !hov ? theme_.mid : theme_.ink;
                 if (it.kind == K_Button && it.value > 0) {  // value: icon + 1, drawn right of the label
                     int iw = iconW();
                     p.text(RECT{it.r.left + S(14), it.r.top, it.r.right - iw - S(4), it.r.bottom}, it.text, c, f, DT_LEFT);
@@ -885,21 +976,22 @@ void MainWindow::onPaint() {
                 int b = checkBox();
                 int top = it.r.top + (it.r.bottom - it.r.top - b) / 2;
                 RECT box{it.r.left, top, it.r.left + b, top + b};
-                if (hov) p.fill(box, theme_.hover);
-                p.frame(box, hov ? theme_.ink : theme_.mid);
+                if (hov) p.fill(box, press ? theme_.line : theme_.hover);
+                p.frame(box, hov || it.value > 0 ? theme_.ink : theme_.mid);
                 if (it.value > 0) {
                     RECT in{box.left + S(3), box.top + S(3), box.right - S(3), box.bottom - S(3)};
                     p.fill(in, theme_.ink);
                 }
-                if (!it.text.empty()) p.text(RECT{box.right + S(7), it.r.top, it.r.right, it.r.bottom}, it.text, theme_.ink, f);
+                if (!it.text.empty())
+                    p.text(RECT{box.right + S(7), it.r.top, it.r.right, it.r.bottom}, it.text, hov || it.value > 0 ? theme_.ink : theme_.mid, f);
                 break;
             }
             case K_Box: {
-                bool off = it.style & S_Disabled;
-                bool lit = (hov || press) && !off;
+                bool lit = hov && !off;
                 if (lit) p.fill(it.r, theme_.hover);
-                p.frame(it.r, lit ? theme_.ink : theme_.line);
-                p.text(RECT{it.r.left + S(9), it.r.top, it.r.right - S(22), it.r.bottom}, it.text, off ? theme_.mid : theme_.ink, fontFor(it.style & ~S_Disabled));
+                p.frame(it.r, off ? theme_.rule : lit ? theme_.mid : theme_.line);
+                p.text(RECT{it.r.left + S(9), it.r.top, it.r.right - S(22), it.r.bottom}, it.text, off ? theme_.dim : theme_.ink, f,
+                       (it.style & S_Path) ? DT_PATH_ELLIPSIS : DT_LEFT);
                 p.icon(I_Chevron, RECT{it.r.right - S(22), it.r.top, it.r.right - S(4), it.r.bottom}, lit ? theme_.ink : off ? theme_.line : theme_.mid, S(14));
                 break;
             }
@@ -907,20 +999,25 @@ void MainWindow::onPaint() {
                 bool on = (it.style & S_Invert) || press;
                 if (on) p.fill(it.r, theme_.ink);
                 else if (hov) p.fill(it.r, theme_.hover);
-                COLORREF c = on ? theme_.bg : (it.style & S_Disabled) ? theme_.line : (it.style & S_Mid) && !hov ? theme_.mid : theme_.ink;
-                p.icon((int)it.value, it.r, c, std::min<int>(S(23), (int)(it.r.bottom - it.r.top) - S(8)));
+                COLORREF c = on ? theme_.bg : off ? theme_.line : (it.style & S_Mid) && !hov ? theme_.mid : theme_.ink;
+                const int box = it.r.bottom - it.r.top;
+                p.icon((int)it.value, it.r, c, (it.style & S_Big) ? box : std::min<int>(S(23), box - S(8)));
                 break;
             }
             case K_Chip: {
                 p.fill(it.r, theme_.off);
-                p.frame(it.r, theme_.line);
+                p.frame(it.r, theme_.rule);
                 p.text(it.r, it.text, theme_.mid, fonts_.monoBold, DT_CENTER);
                 break;
             }
-            case K_Bar: p.fill(it.r, theme_.line); break;
+            case K_Bar: {
+                const bool lit = hov || bar_.on;
+                p.fill(RECT{it.r.right - (lit ? S(8) : S(4)), it.r.top, it.r.right, it.r.bottom}, lit ? theme_.mid : theme_.line);
+                break;
+            }
             case K_WinBtn: {
                 // Weekly's chrome: inverted on hover, thin glyphs.
-                COLORREF c = theme_.ink;
+                COLORREF c = active_ ? theme_.ink : theme_.mid;
                 if (hov || press) {
                     p.fill(it.r, theme_.ink);
                     c = theme_.bg;
@@ -929,40 +1026,29 @@ void MainWindow::onPaint() {
                 p.icon(glyph[std::clamp((int)it.value, 0, 3)], it.r, c, S(13));
                 break;
             }
-            case K_Fill: p.fill(it.r, (it.style & S_Invert) ? theme_.ink : theme_.off); break;
-            case K_Line: p.fill(it.r, theme_.line); break;
-            case K_Frame: p.frame(it.r, theme_.line); break;
+            case K_Fill: p.fill(it.r, (it.style & S_Invert) ? theme_.bg : theme_.faint); break;
+            case K_Line: p.fill(it.r, off ? theme_.rule : theme_.line); break;
+            case K_Frame: p.frame(it.r, (it.style & S_Selected) ? theme_.mid : theme_.line); break;
             case K_Progress: {
-                if (it.style & S_Mid) {  // a list row's hairline progress: no track frame
-                    p.fill(it.r, theme_.line);
-                    RECT fill = it.r;
-                    fill.right = it.value >= 0 ? it.r.left + (int)std::lround((it.r.right - it.r.left) * std::clamp(it.value, 0.0, 1.0)) : it.r.left;
-                    if (fill.right > fill.left) p.fill(fill, theme_.ink);
-                    break;
-                }
-                int h = std::min<int>(S(8), (int)(it.r.bottom - it.r.top));
-                int top = it.r.top + (it.r.bottom - it.r.top - h) / 2;
-                RECT track{it.r.left, top, it.r.right, top + h};
-                p.fill(track, theme_.off);
-                p.frame(track, theme_.line);
-                if (it.value >= 0) {
-                    RECT fill = track;
-                    fill.right = track.left + (int)std::lround((track.right - track.left) * std::clamp(it.value, 0.0, 1.0));
-                    if (fill.right > fill.left) p.fill(fill, theme_.ink);
-                }
+                // A list row's hairline progress; S_Disabled while it is paused or waits.
+                p.fill(it.r, theme_.rule);
+                RECT fill = it.r;
+                fill.right = it.r.left + (int)std::lround((it.r.right - it.r.left) * std::clamp(it.value, 0.0, 1.0));
+                if (fill.right > fill.left) p.fill(fill, off ? theme_.mid : theme_.ink);
                 break;
             }
             case K_Thumb:
                 if (it.bmp) p.bitmap(it.bmp, it.r);
                 else {
                     p.fill(it.r, theme_.off);
-                    p.text(it.r, L"...", theme_.mid, fonts_.mono, DT_CENTER);
+                    p.icon(I_Play, it.r, theme_.line, S(23));
                 }
                 break;
             default: break;
         }
         if (saved) RestoreDC(m, saved);
     }
+    if (dim_) p.veil(ps.rcPaint, theme_.bg, 55);  // the dialog in front has the attention
     BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left, ps.rcPaint.bottom - ps.rcPaint.top, m, ps.rcPaint.left,
            ps.rcPaint.top, SRCCOPY);
     EndPaint(hwnd_, &ps);
@@ -990,6 +1076,52 @@ int MainWindow::hitTest(POINT p) const {
         if ((it.style & S_Click) && PtInRect(&it.r, p) && (!it.clipped || PtInRect(&it.clip, p))) return i;
     }
     return -1;
+}
+
+int MainWindow::rowAt(POINT p) const {
+    for (int i = (int)items_.size() - 1; i >= 0; i--) {
+        const Item& it = items_[i];
+        if ((it.style & S_Row) && PtInRect(&it.r, p) && (!it.clipped || PtInRect(&it.clip, p))) return i;
+    }
+    return -1;
+}
+
+void MainWindow::setHover(POINT p) {
+    mouse_ = p;
+    const int h = hitTest(p), row = rowAt(p);
+    auto repaint = [&](int i) {
+        if (i < 0 || i >= (int)items_.size()) return;
+        RECT r = items_[i].r;
+        if (!items_[i].clipped || IntersectRect(&r, &r, &items_[i].clip)) InvalidateRect(hwnd_, &r, FALSE);
+    };
+    if (row != hoverRow_) {
+        repaint(hoverRow_);
+        repaint(row);
+        hoverRow_ = row;
+    }
+    if (h == hover_) return;
+    repaint(hover_);
+    repaint(h);
+    hover_ = h;
+    SetCursor(cursor());
+    setHint(h >= 0 ? items_[h].tip : L"");
+}
+
+// The hand is for controls; rows, the scroll thumb and the window buttons keep the arrow, as in Windows.
+HCURSOR MainWindow::cursor() const {
+    const bool hand = hover_ >= 0 && hover_ < (int)items_.size() && !bar_.on && !(items_[hover_].style & S_Row) && items_[hover_].kind != K_Bar &&
+                      items_[hover_].kind != K_WinBtn;
+    return LoadCursor(nullptr, hand ? IDC_HAND : IDC_ARROW);
+}
+
+bool MainWindow::scrollRegion(int pixels) {
+    for (auto& it : items_)
+        if (it.kind == K_Region && it.wheel) {
+            auto fn = it.wheel;
+            fn(pixels);
+            return true;
+        }
+    return false;
 }
 
 bool MainWindow::editFocused() const {
@@ -1024,6 +1156,10 @@ bool MainWindow::preTranslate(MSG& m) {
         setTab((int)(k - '1'));
         return true;
     }
+    if (ctrl && k == VK_TAB) {
+        setTab((tab_ + (GetKeyState(VK_SHIFT) < 0 ? 2 : 1)) % 3);
+        return true;
+    }
     if (ctrl && k == 'O') {
         pickFiles(tab_ == 2 ? 2 : 1);
         return true;
@@ -1054,7 +1190,14 @@ bool MainWindow::preTranslate(MSG& m) {
         SendMessageW(edits_[E_URLS], WM_PASTE, 0, 0);
         return true;
     }
-    if (overlay_ != Overlay::None) return false;
+    if (overlay_ != Overlay::None) {  // the log, the history and the settings scroll with the keys
+        int page = 0;
+        for (auto& it : items_)
+            if (it.kind == K_Region) page = std::max<int>(rowH(), it.r.bottom - it.r.top - rowH());
+        const int whole = 1 << 28;
+        const int by = k == VK_UP ? rowH() : k == VK_DOWN ? -rowH() : k == VK_PRIOR ? page : k == VK_NEXT ? -page : k == VK_HOME ? whole : k == VK_END ? -whole : 0;
+        return by && scrollRegion(by);
+    }
     if (ctrl && k == 'K' && tab_ != 2) {  // the cut editor, from the selected row (or the first one)
         RowId first;
         for (auto& r : collectRows(tab_))
@@ -1063,12 +1206,14 @@ bool MainWindow::preTranslate(MSG& m) {
         return true;
     }
     // The list: arrows select, Space starts, pauses or resumes, Delete removes (or cancels a running task).
-    if ((k == VK_UP || k == VK_DOWN) && !rowIds_.empty()) {
+    if ((k == VK_UP || k == VK_DOWN || k == VK_PRIOR || k == VK_NEXT) && !rowIds_.empty()) {
+        const bool up = k == VK_UP || k == VK_PRIOR;
+        const int by = k == VK_UP || k == VK_DOWN ? 1 : std::max<int>(1, (listView_.bottom - listView_.top) / itemH() - 1);
         int i = 0;
         for (; i < (int)rowIds_.size(); i++)
             if (rowIds_[i] == sel_[tab_]) break;
-        if (i == (int)rowIds_.size()) i = k == VK_UP ? (int)rowIds_.size() : -1;
-        i = std::clamp(i + (k == VK_UP ? -1 : 1), 0, (int)rowIds_.size() - 1);
+        if (i == (int)rowIds_.size()) i = up ? (int)rowIds_.size() : -1;
+        i = std::clamp(i + (up ? -by : by), 0, (int)rowIds_.size() - 1);
         select(tab_, rowIds_[i]);
         reveal_ = true;
         relayout();
@@ -1169,9 +1314,62 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
                 if (left) return HTLEFT;
                 if (right) return HTRIGHT;
             }
-            if (pt.y < barH() && hitTest(pt) < 0) return HTCAPTION;
+            if (pt.y < barH()) {
+                int hit = hitTest(pt);
+                if (hit < 0) return HTCAPTION;
+                // Windows 11 opens its snap layouts over what says it is the maximise button.
+                if (items_[hit].kind == K_WinBtn && (items_[hit].value == 1 || items_[hit].value == 3)) return HTMAXBUTTON;
+            }
             return HTCLIENT;
         }
+        case WM_NCMOUSEMOVE:
+            if (w == HTMAXBUTTON) {  // outside the client area for Windows: hover and clicks arrive here
+                POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+                ScreenToClient(hwnd_, &p);
+                setHover(p);
+                TRACKMOUSEEVENT te{sizeof te, TME_LEAVE | TME_NONCLIENT, hwnd_, 0};
+                TrackMouseEvent(&te);
+                return 0;
+            }
+            break;
+        case WM_NCMOUSELEAVE:
+            maxPressed_ = false;
+            [[fallthrough]];
+        case WM_MOUSELEAVE: {
+            if (listOpen_) return 0;
+            POINT p;
+            GetCursorPos(&p);
+            const LRESULT at = WindowFromPoint(p) == hwnd_ ? SendMessageW(hwnd_, WM_NCHITTEST, 0, MAKELPARAM(p.x, p.y)) : HTNOWHERE;
+            if (at != HTMAXBUTTON && !(m == WM_NCMOUSELEAVE && at == HTCLIENT)) setHover(POINT{-1, -1});
+            return 0;
+        }
+        case WM_NCLBUTTONDOWN:
+        case WM_NCLBUTTONDBLCLK:
+            if (w == HTMAXBUTTON) {
+                maxPressed_ = true;
+                return 0;
+            }
+            break;
+        case WM_NCLBUTTONUP:
+            if (w == HTMAXBUTTON) {
+                if (std::exchange(maxPressed_, false)) PostMessageW(hwnd_, WM_SYSCOMMAND, IsZoomed(hwnd_) ? SC_RESTORE : SC_MAXIMIZE, 0);
+                return 0;
+            }
+            break;
+        case WM_ACTIVATE:
+            active_ = LOWORD(w) != WA_INACTIVE;
+            relayout();
+            if (hintIdx_ < items_.size()) {  // the title bar goes quiet with the window
+                RECT bar{0, 0, client_.right, barH()};
+                InvalidateRect(hwnd_, &bar, FALSE);
+            }
+            break;
+        case WM_ENABLE:
+            dim_ = !w;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            for (HWND e : edits_)
+                if (e) InvalidateRect(e, nullptr, TRUE);
+            return 0;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: onPaint(); return 0;
         case WM_SIZE: onSize(); return 0;
@@ -1190,45 +1388,60 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
             return 0;
         case WM_CTLCOLOREDIT: {
             HDC dc = (HDC)w;
-            SetTextColor(dc, theme_.ink);
+            SetTextColor(dc, dim_ ? theme_.dim : theme_.ink);
             SetBkColor(dc, theme_.bg);
             return (LRESULT)theme_.bgBrush;
         }
         case WM_MOUSEMOVE: {
             POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
-            mouse_ = p;
-            int h = hitTest(p);
-            if (h != hover_) {
-                if (hover_ >= 0 && hover_ < (int)items_.size()) InvalidateRect(hwnd_, &items_[hover_].r, FALSE);
-                if (h >= 0) InvalidateRect(hwnd_, &items_[h].r, FALSE);
-                hover_ = h;
-                SetCursor(LoadCursor(nullptr, h >= 0 ? IDC_HAND : IDC_ARROW));
-                setHint(h >= 0 ? items_[h].tip : L"");
+            if (bar_.on) {
+                mouse_ = p;
+                const int travel = std::max<int>(1, bar_.run.bottom - bar_.run.top);
+                bar_.to((int)std::clamp<long long>(std::llround((double)(p.y - bar_.grab - bar_.run.top) * bar_.run.right / travel), 0, bar_.run.right));
+                UpdateWindow(hwnd_);  // the list keeps up with the hand
+                return 0;
             }
+            setHover(p);
             TRACKMOUSEEVENT te{sizeof te, TME_LEAVE, hwnd_, 0};
             TrackMouseEvent(&te);
             return 0;
         }
         case WM_SETCURSOR:
             if (LOWORD(l) == HTCLIENT && (HWND)w == hwnd_) {
-                SetCursor(LoadCursor(nullptr, hover_ >= 0 ? IDC_HAND : IDC_ARROW));
+                SetCursor(cursor());
                 return TRUE;
             }
             break;
-        case WM_MOUSELEAVE:
-            mouse_ = {-1, -1};
-            if (hover_ >= 0 && hover_ < (int)items_.size()) InvalidateRect(hwnd_, &items_[hover_].r, FALSE);
-            hover_ = -1;
-            setHint(L"");
+        case WM_CAPTURECHANGED:
+            if (std::exchange(bar_.on, false)) InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        case WM_RBUTTONUP:
+            if (customDone_) commitCustom(false);
+            setHover(POINT{GET_X_LPARAM(l), GET_Y_LPARAM(l)});
+            rowMenu();
             return 0;
         case WM_LBUTTONDOWN:
         case WM_LBUTTONDBLCLK: {
             // Hit-test at the click itself: touch, pen and automation clicks come without a hover.
             POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
-            mouse_ = p;
-            hover_ = hitTest(p);
+            setHover(p);
             SetFocus(hwnd_);
             if (customDone_) commitCustom(false);
+            if (hover_ >= 0 && items_[hover_].kind == K_Bar) {
+                bar_ = {true, (int)(p.y - items_[hover_].r.top), items_[hover_].run, items_[hover_].drag};
+                InvalidateRect(hwnd_, &items_[hover_].r, FALSE);
+                SetCapture(hwnd_);
+                return 0;
+            }
+            if (hover_ >= 0 && items_[hover_].kind == K_Box) {  // a list opens on the press: hold, move and let go also picks
+                auto fn = items_[hover_].click;
+                anchor_ = items_[hover_].r;
+                anchorValid_ = true;
+                UpdateWindow(hwnd_);
+                if (fn) fn();
+                anchorValid_ = false;
+                return 0;
+            }
             if (m == WM_LBUTTONDBLCLK && hover_ >= 0 && items_[hover_].dbl) {  // the first click already ran
                 auto fn = items_[hover_].dbl;
                 pressed_ = -1;
@@ -1243,6 +1456,10 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         case WM_LBUTTONUP: {
+            if (bar_.on) {
+                ReleaseCapture();  // ends the drag
+                return 0;
+            }
             int p = pressed_;
             pressed_ = -1;
             ReleaseCapture();
@@ -1262,12 +1479,14 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
             ScreenToClient(hwnd_, &p);
             for (int i = (int)items_.size() - 1; i >= 0; i--) {
                 const Item& it = items_[i];
-                if (it.wheel && PtInRect(&it.r, p) && (!it.clipped || PtInRect(&it.clip, p))) {
+                if (it.kind != K_Region && it.wheel && PtInRect(&it.r, p) && (!it.clipped || PtInRect(&it.clip, p))) {
                     auto fn = it.wheel;
-                    if (int n = travel_.steps(GET_WHEEL_DELTA_WPARAM(w), it.kind == K_Region ? WHEEL_DELTA / 3 : WHEEL_DELTA)) fn(n);
-                    break;
+                    if (int n = travel_.steps(GET_WHEEL_DELTA_WPARAM(w))) fn(n);
+                    return 0;
                 }
             }
+            // Anywhere else it scrolls the list, to the pixel: a touchpad moves it as finely as the fingers do.
+            if (int n = travel_.steps(GET_WHEEL_DELTA_WPARAM(w) * wheelPixels(rowH()))) scrollRegion(n);
             return 0;
         }
         case WM_COMMAND: {
@@ -1283,6 +1502,11 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
                 else SetFocus(hwnd_);
             } else if (code == EN_LEFT) {
                 if (id == E_CUSTOM && customDone_) commitCustom(true);
+            } else if (code == EN_SETFOCUS || code == EN_KILLFOCUS) {
+                PostMessageW(hwnd_, WM_APP_LAYOUT, 0, 0);  // its frame; posted, because a layout can move the focus itself
+            } else if (code == EN_CHANGE && id == E_URLS) {
+                const bool typed = GetWindowTextLengthW(edits_[E_URLS]) > 0;
+                if (typed != std::exchange(linkTyped_, typed)) relayout();
             } else if (code == EN_CHANGE && id == E_RANGE) {
                 if (DlGroup* g = group(rangeKey_)) applyRanges(*g, editText(E_RANGE));
                 relayout();
@@ -1327,7 +1551,8 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
             applyUpdateIfIdle();
             return 0;
         case WM_APP_RESULT: applyResults(); return 0;
-        case WM_APP_THUMB: relayout(); return 0;
+        case WM_APP_THUMB:
+        case WM_APP_LAYOUT: relayout(); return 0;
         case WM_APP_UPDATE: relayout(); applyUpdateIfIdle(); return 0;
         case WM_APP_CAPS: plans_[1].clear(); detectEncodersIfNeeded(); relayout(); return 0;
         case WM_APP_EDITMENU: editMenu((HWND)w, l); return 0;
@@ -1377,7 +1602,7 @@ void MainWindow::setOverlay(Overlay o) {
             historyFile_.assign(history_.size(), 0);
             historyScroll_ = 0;
         }
-        if (o == Overlay::Log) logScroll_ = 0;
+        if (o == Overlay::Log) logScroll_ = 0, logLines_ = 0;
     }
     relayout(true);
 }
@@ -1634,8 +1859,16 @@ void MainWindow::addFiles(const std::vector<std::wstring>& in, int tab) {
     overlay_ = Overlay::None;
     std::set<std::wstring> listed;
     for (auto& f : files(tab)) listed.insert(lower(f.path));
+    int added = 0;
     for (auto& f : found)
-        if (listed.insert(lower(f)).second) addFile(tab, f);
+        if (listed.insert(lower(f)).second) addFile(tab, f), added++;
+    if (!added) {  // say so, and show the first of them
+        for (auto& f : files(tab))
+            if (lower(f.path) == lower(found[0])) select(tab, RowId{0, f.key, 0});
+        reveal_ = true;
+        flash(found.size() == 1 ? L"This file is already in the list" : L"These files are already in the list", 3000);
+        return;
+    }
     listScroll_[tab] = 0;  // newest first: show what was just added
     relayout(true);
 }
@@ -1670,7 +1903,10 @@ void MainWindow::readFileInfo(uint64_t key, const std::wstring& path) {
 
 void MainWindow::analyzeUrls() {
     std::wstring t = editText(E_URLS);
-    if (extractUrls(t).empty()) return;
+    if (extractUrls(t).empty()) {
+        if (!trim(t).empty()) flash(L"That is not a link", 3000);
+        return;
+    }
     SetWindowTextW(edits_[E_URLS], L"");
     analyzeText(t);
 }
@@ -1704,10 +1940,21 @@ void MainWindow::analyzeText(const std::wstring& text) {
     if (urls.empty()) return;
     std::set<std::wstring> listed;
     for (auto& g : groups_) listed.insert(g.url);
+    int added = 0;
     for (auto& u : urls)
-        if (listed.insert(u).second) addLink(u);
+        if (listed.insert(u).second) addLink(u), added++;
     tab_ = 0;
     overlay_ = Overlay::None;
+    if (!added) {
+        for (auto& g : groups_)
+            if (g.url == urls[0]) {
+                select(0, RowId{0, g.key, g.playlist ? -1 : 0});
+                break;
+            }
+        reveal_ = true;
+        flash(urls.size() == 1 ? L"This link is already in the list" : L"These links are already in the list", 3000);
+        return;
+    }
     listScroll_[0] = 0;
     relayout(true);
 }

@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.17 - 2026-12-24
+A design pass over every screen: quieter at rest, clearer under the mouse, and smoother to move through.
+- Calmer: frames, separators, scroll marks and disabled controls each have their own shade of gray, so what matters stands out. A row's buttons stay gray until the mouse is on them (the one that starts it is in full ink), choices not taken are gray, and labels in Settings step back. The title goes quiet when another window is in front, and the window dims behind a confirmation.
+- Rows light up under the mouse, stay lit while their menu is open, and the selected one has a bar at its left edge. Right-click a row for its actions by name, plus "copy the link" or "copy the path".
+- Smoother: lists, Settings, History and the log scroll by the pixel, at the speed set in Windows, from anywhere in the window. The scroll mark can be dragged. Resizing draws the content together with the frame. Scrolling Settings no longer changes a number that passes under the mouse, and the log keeps its place while you read further up.
+- Dropdowns open on the press (hold, move and let go also picks), go to a choice by typing its first letters, and take Home and End.
+- Dragging files or a link over the window shows where they will go. Adding something that is already in the list selects it and says so.
+- Keyboard: Ctrl+Tab changes the page; Page Up and Page Down move through the list, and with Home, End and the arrows scroll the log, History and Settings.
+- Cut editor: a thin line with its time follows the mouse over the timeline before you click; zooming and panning follow a touchpad finely, sideways too; quieter buttons and a shorter hint line.
+- Narrow windows: options wrap instead of running off the edge, and the list's actions fold into one "list" menu. Long folders are shortened in the middle, so the end stays readable.
+- Windows 11: the snap layouts open over the maximize button. Empty pages have an icon. A file that cannot be converted is counted as that, not as failed.
+
 ## 1.0.16 - 2026-12-24
 A second full read of the code: bugs that lost time, disk space or safety, and a few rough edges.
 - Fixed, tasks: canceling (or closing the app) in the moment a tool was starting did not stop it, so a long encode ran to its end and could hold the window open. A download canceled just before the app closed no longer comes back on the next start. A pause asked for just before an automatic retry holds. "Retry" tries the graphics card again instead of staying on the CPU for the rest of the session.

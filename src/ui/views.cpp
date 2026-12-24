@@ -195,7 +195,7 @@ int MainWindow::saveToField(int x, int y, int maxW, std::wstring Settings::*dir)
         std::wstring d = r == 1 ? pickFolder(now) : L"";
         if (r == 0 || !d.empty()) updateSetting([&](Settings& st) { st.*dir = d; });
         relayout();
-    }, nullptr, maxW);
+    }, nullptr, maxW, S_Path);
 }
 
 void MainWindow::channelsField(int& x, int& y, int left, int right, int cur, const std::wstring& sources, bool enabled, std::function<void(int)> set) {
@@ -221,6 +221,14 @@ void MainWindow::build() {
         case Overlay::History: buildHistory(area); break;
         default: buildSection(area);
     }
+    if (dropOver_) {  // something is held over the window: say where it lands
+        RECT z = overlay_ == Overlay::None ? listView_ : area;
+        const bool files = dropOver_ == 1;
+        add(K_Fill, z, L"", S_Invert);
+        add(K_Frame, z, L"", S_Selected);
+        emptyState(z, files ? I_Plus : I_Link, files ? (tab_ == 2 ? L"Drop to add to Remux" : L"Drop to add to Convert") : L"Drop to add to Download",
+                   files ? L"Files, or a folder for the media in it" : L"");
+    }
 }
 
 void MainWindow::buildHeader(RECT& a) {
@@ -239,7 +247,7 @@ void MainWindow::buildHeader(RECT& a) {
             else PostMessageW(hwnd_, WM_CLOSE, 0, 0);
         };
     }
-    int x = text(a.left, y, L"ENCODE ALL", S_Big);
+    int x = text(a.left, y, L"ENCODE ALL", active_ ? S_Big : S_Big | S_Mid);
     text(x + S(10), y, L"v" EA_VERSION_W, S_Mid);
     // Right side, laid out right to left: an update ready to apply.
     int rx = wx - S(16);
@@ -379,7 +387,7 @@ void MainWindow::buildSection(RECT a) {
     int ic = S(42);  // the leading icon's column
     if (tab_ == 0) {
         int pw = tw(L"add links") + S(36);
-        Item& pa = add(K_Cell, RECT{bar.right - pw, bar.top + 1, bar.right - 1, bar.bottom - 1}, L"add links", S_Click);
+        Item& pa = add(K_Cell, RECT{bar.right - pw, bar.top + 1, bar.right - 1, bar.bottom - 1}, L"add links", linkTyped_ ? S_Click | S_Bold : S_Disabled);
         pa.tip = L"add the links in the field (Enter)";
         pa.click = [this] { analyzeUrls(); };
         add(K_Line, RECT{bar.right - pw - 1, bar.top + S(10), bar.right - pw, bar.bottom - S(10)});
@@ -397,7 +405,7 @@ void MainWindow::buildSection(RECT a) {
         int ty = bar.top + (bh - rh) / 2;
         text(bar.left + ic, ty, L"Drop files or click to add", S_Mid, bar.right - bar.left - ic - S(16));
     }
-    add(K_Frame, bar);
+    add(K_Frame, bar, L"", tab_ == 0 && GetFocus() == edits_[E_URLS] ? S_Selected : 0);
     y = bar.bottom + S(14);
     if (tab_ == 0) buildDownloadOptions(y, a);
     else if (tab_ == 1) buildConvertOptions(y, a);
@@ -410,7 +418,7 @@ void MainWindow::buildSection(RECT a) {
     std::vector<ListRow> rows = collectRows(tab_);
     rowIds_.clear();
     for (auto& r : rows) rowIds_.push_back(r.id);
-    int ready = 0, run = 0, wait = 0, paused = 0, failed = 0, done = 0, reading = 0, taskFailed = 0;
+    int ready = 0, run = 0, wait = 0, paused = 0, failed = 0, done = 0, reading = 0, taskFailed = 0, cannot = 0;
     double est = 0;
     int estimated = 0, unknown = 0;
     bool approximate = false, capped = false;
@@ -449,7 +457,7 @@ void MainWindow::buildSection(RECT a) {
                         capped |= p.estCapped;
                     } else ++unknown;
                     if (p.preview.sourceIndex >= 0 && (previewRow.empty() || r.id == sel_[1])) previewRow = r.id;
-                } else ++failed;
+                } else ++cannot;
             } else if (fileReady(tab_, f)) ready++;
             else if (!f.error.empty()) failed++;
         }
@@ -474,6 +482,7 @@ void MainWindow::buildSection(RECT a) {
     part(run, L"running");
     part(wait, L"waiting");
     part(paused, L"paused");
+    part(cannot, L"cannot convert");
     part(failed, L"failed");
     part(done, L"finished");
     std::wstring go = tab_ == 0 ? L"download all" : tab_ == 1 ? L"convert all" : L"remux all";
@@ -481,18 +490,36 @@ void MainWindow::buildSection(RECT a) {
     int rx = iconButtonText(a.right, y, go, tab_ == 0 ? I_Download : I_Go, [this] { startAll(tab_); }, S_Bold | (ready ? S_Invert : S_Disabled));
     items_.back().tip = tab_ == 0 ? L"download every link that is ready (Ctrl+Enter)" : L"start every file that is ready (Ctrl+Enter)";
     rx -= S(10);
-    auto rb = [&](const std::wstring& l, const std::wstring& tip, std::function<void()> fn) {
-        rx -= tw(l) + S(20);
-        button(rx, y, l, std::move(fn));
-        items_.back().tip = tip;
-        rx -= S(10);
+    struct Action {
+        std::wstring label, tip;
+        std::function<void()> fn;
     };
+    std::vector<Action> actions;
+    auto rb = [&](const std::wstring& l, const std::wstring& tip, std::function<void()> fn) { actions.push_back({l, tip, std::move(fn)}); };
     TaskKind kind = (TaskKind)tab_;
     if (taskFailed) rb(L"retry failed", L"start every failed task here again", [this] { retryFailed(tab_); });
     if (paused) rb(L"resume all", L"resume every paused task here", [this, kind] { queue_.resumeAll(kind); });
     else if (run || wait) rb(L"pause all", L"pause every running and waiting task here", [this, kind] { queue_.pauseAll(kind); });
     if (done) rb(L"clear finished", L"remove finished and canceled tasks from the list (the files stay)", [this, kind] { queue_.clearFinished(kind); });
     if (!rows.empty()) rb(L"clear all", L"remove everything from this list (asks first; files stay)", [this] { clearList(tab_); });
+    int need = std::min<int>(tw(sum, S_Mid), S(260)) + S(12);
+    for (auto& b : actions) need += tw(b.label) + S(30);
+    if (actions.size() > 1 && need > rx - x) {  // a narrow window folds them into one list, so the summary keeps its place
+        std::vector<std::wstring> labels;
+        for (auto& b : actions) labels.push_back(b.label);
+        rx = iconButtonText(rx, y, L"list", I_Chevron, [this, labels, actions] {
+            int r = popup(labels, -1);
+            if (r >= 0) actions[r].fn();
+        }) - S(10);
+        items_.back().tip = L"pause, resume, retry or clear what is in the list";
+    } else {
+        for (auto& b : actions) {
+            rx -= tw(b.label) + S(20);
+            button(rx, y, b.label, b.fn);
+            items_.back().tip = b.tip;
+            rx -= S(10);
+        }
+    }
     text(x, y, sum, S_Mid, rx - x - S(12));
     y += rh + S(6);
 
@@ -516,8 +543,8 @@ void MainWindow::buildSection(RECT a) {
     listView_ = list;
     hline(a.left, a.right, list.top);
     if (rows.empty()) {
-        if (tab_ == 0) emptyState(list, L"Paste or drop links", L"Ctrl+V pastes, Enter adds them, Ctrl+Enter downloads everything ready.");
-        else emptyState(list, L"Drop files or folders here", L"or click the bar above (Ctrl+O). Ctrl+Enter starts everything ready.");
+        if (tab_ == 0) emptyState(list, I_Link, L"Paste or drop links", L"Ctrl+V pastes, Enter adds them, Ctrl+Enter downloads everything ready.");
+        else emptyState(list, I_Plus, L"Drop files or folders here", L"or click the bar above (Ctrl+O). Ctrl+Enter starts everything ready.");
         return;
     }
     // The playlist that holds the range box: the chosen one if it is still here, else the first.
@@ -534,7 +561,7 @@ void MainWindow::buildSection(RECT a) {
             syncRange(first);
         }
     }
-    int rowRight = a.right - S(10);  // room for the scroll mark
+    int rowRight = a.right - S(12);  // room for the scroll thumb
     int viewH = list.bottom - list.top - 1;
     size_t mark = items_.size();
     // Rows outside the view are skipped (only their height counts), except the selected one, whose
@@ -571,8 +598,11 @@ void MainWindow::buildSection(RECT a) {
         listScroll_[tab_] = scroll;
         total = pass(scroll, selTop, selBottom);
     }
-    region(list, [this, total, viewH](int n) { scrollBy(listScroll_[tab_], n * rowH(), total - viewH); });
-    scrollbar(RECT{list.left, list.top + 1, list.right, list.bottom}, scroll, total);
+    region(list, [this, total, viewH](int n) { scrollBy(listScroll_[tab_], n, total - viewH); });
+    scrollbar(RECT{list.left, list.top + 1, list.right, list.bottom}, scroll, total, [this](int to) {
+        listScroll_[tab_] = to;
+        relayout();
+    });
 }
 
 void MainWindow::buildDownloadOptions(int& y, const RECT& a) {
@@ -587,13 +617,18 @@ void MainWindow::buildDownloadOptions(int& y, const RECT& a) {
         relayout();
     });
     if (s.dlOut == DlOut::MP4 || s.dlOut == DlOut::MOV) {
-        x = seg(x, y, {L"H.264", L"H.265"}, s.dlHevc ? 1 : 0, [this](int i) {
+        const std::vector<std::wstring> codecs = {L"H.264", L"H.265"}, levels = {L"extreme", L"high", L"normal"};
+        if (x + segW(codecs) + tw(L"QUALITY", S_Mid) + S(10) + segW(levels) - S(16) > a.right) {  // narrow window
+            y += rh;
+            x = a.left + labelW();
+        }
+        x = seg(x, y, codecs, s.dlHevc ? 1 : 0, [this](int i) {
             updateSetting([i](Settings& st) { st.dlHevc = i == 1; });
             relayout();
         });
         x = text(x, y, L"QUALITY", S_Mid) + S(10);
         int qi = s.dlCrf <= 12 ? 0 : s.dlCrf <= 14 ? 1 : 2;
-        x = seg(x, y, {L"extreme", L"high", L"normal"}, qi, [this](int i) {
+        x = seg(x, y, levels, qi, [this](int i) {
             const int crf[] = {12, 14, 16};
             updateSetting([&](Settings& st) { st.dlCrf = crf[i]; });
             relayout();
@@ -628,7 +663,7 @@ void MainWindow::buildDownloadOptions(int& y, const RECT& a) {
             if (!d.empty()) updateSetting([&](Settings& st) { st.dlDir = d; });
         }
         relayout();
-    }, nullptr, pathMax);
+    }, nullptr, pathMax, S_Path);
     const bool encodes = s.dlOut == DlOut::MP4 || s.dlOut == DlOut::MOV;
     int togglesW = 0;
     for (auto* l : {L"metadata", L"chapters", L"thumbnail", L"subtitles", L"CPU only"})
@@ -929,7 +964,7 @@ void MainWindow::buildConvertOptions(int& y, const RECT& a) {
     // below does not jump when the target changes.
     {
         unsigned pst = encodesVideo ? 0 : S_Disabled;
-        x = fieldLabel(a.left, y, L"PICTURE", encodesVideo ? S_Mid : S_Mid | S_Disabled);
+        x = fieldLabel(a.left, y, L"PICTURE", encodesVideo ? S_Mid : S_Disabled);
         field(x, y, left, a.right, L"RESOLUTION", sizeText(cs), [this, change] {
             RECT at = anchor_;
             ConvertSpec cur = settingsCopy().convert;
@@ -1116,8 +1151,13 @@ void MainWindow::buildRemuxOptions(int& y, const RECT& a) {
         clearTrackChoices();  // the defaults depend on the container
         relayout();
     });
+    const std::vector<std::wstring> audioModes = {L"Original", L"Linear PCM", L"AAC"};
+    if (x + tw(L"AUDIO", S_Mid) + S(10) + segW(audioModes) - S(16) > a.right) {  // narrow window
+        y += rh;
+        x = a.left + labelW();
+    }
     x = text(x, y, L"AUDIO", S_Mid) + S(10);
-    x = seg(x, y, {L"Original", L"Linear PCM", L"AAC"}, (int)s.remuxAudio, [this](int i) {
+    x = seg(x, y, audioModes, (int)s.remuxAudio, [this](int i) {
         bool toMov = i == (int)RemuxAudio::PCM && settingsCopy().remuxContainer == Container::MP4;
         updateSetting([i, toMov](Settings& st) {
             st.remuxAudio = (RemuxAudio)i;
@@ -1209,7 +1249,8 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
     if (r.type == ListRow::Head) {  // a playlist: its entries follow
         DlGroup& g = groups_[r.idx];
         int h = rh + S(22);
-        Item& bg = add(K_Text, RECT{left, y, right, y + h - 1}, L"", S_Click | (selected ? S_Selected : 0));
+        Item& bg = add(K_Text, RECT{left, y, right, y + h - 1}, L"", S_Row | S_Click | (selected ? S_Selected : 0));
+        bg.data = g.url;
         bg.click = [this, id] {
             select(0, sel_[0] == id ? RowId{} : id);
             relayout();
@@ -1266,6 +1307,8 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
     unsigned titleSt = S_Bold, subSt = S_Mid | S_Mono, statusSt = S_Mid | S_Mono;
     std::string thumb;
     double prog = -2;  // -2: no bar
+    bool quiet = false;  // the bar of a task that does not move
+    std::wstring link;   // what the row's menu copies: its link or path
     int primaryIcon = -1;
     std::wstring primaryTip;
     std::function<void()> primary, open, folder;
@@ -1305,6 +1348,7 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
                 status = L"waiting";
                 sub = t.stage.empty() || t.stage == L"starting" ? L"starts when a slot is free; paused tasks keep theirs (Settings: parallel tasks)" : t.stage;
                 if (t.progress >= 0) prog = t.progress;
+                quiet = true;
                 primaryIcon = I_Pause;
                 primaryTip = L"hold it (Space)";
                 primary = [this, tid] { queue_.pause(tid); };
@@ -1313,6 +1357,7 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
                 status = L"paused" + (pct.empty() ? L"" : L" " + pct);
                 sub = t.stage.empty() ? L"paused" : t.stage;
                 if (t.progress >= 0) prog = t.progress;
+                quiet = true;
                 primaryIcon = I_Play;
                 primaryTip = L"resume (Space)";
                 primary = [this, tid] { queue_.resume(tid); };
@@ -1346,6 +1391,7 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
             chip = extTag(doneOut ? out : src);
         }
         if (tab_ == 0 && thumb.empty()) chip = extTag(out).empty() ? L"LINK" : extTag(out);  // tasks from before 1.0.3 kept no thumbnail
+        link = tab_ == 0 ? src : doneOut ? out : src;
         std::wstring dir = doneOut ? out : !t.outDir.empty() ? t.outDir : tab_ == 0 ? view_.dlDir : src;
         folderTip = doneOut ? L"show the result in its folder" : L"open the output folder";
         folder = [this, dir] { openFolder(dir); };
@@ -1405,9 +1451,10 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
             const DlItem& it = g.items[std::max(r.entry, 0)];
             auto p = previews_.find(g.itemUrl(it));
             cutTip = p != previews_.end() && p->second.state == CutPreview::Loading ? L"stop getting the video for the cut editor"
-                     : it.cuts.active() ? L"edit the cut of this video" : L"cut this video before downloading it: play it, set In and Out (Ctrl+K)";
+                     : it.cuts.active() ? L"edit the cut (Ctrl+K)" : L"cut it before downloading (Ctrl+K)";
             cutFn = [this, id] { cutRow(id); };
         }
+        link = url;
         openTip = L"open the link";
         open = [this, url] { openUrl(url); };
         folderTip = L"open the download folder";
@@ -1432,8 +1479,8 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
             if (!ready && tab_ == 1) {
                 const Plan& pl = plan(1, f);
                 if (!pl.ok && !pl.error.empty()) {
-                    sub += L"  ·  ! " + pl.error;
-                    subSt = S_Bold;
+                    sub = L"! " + pl.error;  // the details name the streams
+                    subSt = 0;
                 }
             }
         }
@@ -1443,11 +1490,10 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
             primary = act(&MainWindow::startRow);
         }
         if (cuttable(r)) {
-            cutTip = f.cuts.active() ? L"edit the cut of this file (In, Out, parts removed; then the next files)"
-                                     : L"cut this file: play it, set In and Out, then go on to the next file";
+            cutTip = f.cuts.active() ? L"edit the cut (Ctrl+K)" : L"cut this file (Ctrl+K)";
             cutFn = [this, id] { cutRow(id); };
         }
-        std::wstring p = f.path;
+        std::wstring p = link = f.path;
         openTip = L"play the file";
         open = [this, p] { openPath(p); };
         folderTip = L"show the file in its folder";
@@ -1456,7 +1502,8 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
 
     int h = itemH();
     size_t bgIdx = items_.size();
-    Item& bg = add(K_Text, RECT{left, y, right, y + h - 1}, L"", S_Click | (selected ? S_Selected : 0));
+    Item& bg = add(K_Text, RECT{left, y, right, y + h - 1}, L"", S_Row | S_Click | (selected ? S_Selected : 0));
+    bg.data = link;
     bg.click = [this, id] {
         select(tab_, sel_[tab_] == id ? RowId{} : id);  // a second click folds the details away
         relayout();
@@ -1467,7 +1514,7 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
         relayout();
     };
     // The header's hint line says what the keyboard and a double click do here.
-    if (r.type != ListRow::Task) bg.tip = primary ? L"click for details; double-click or Enter starts it" : L"click for details";
+    if (r.type != ListRow::Task) bg.tip = primary ? L"click for details, right-click for actions; double-click or Enter starts it" : L"click for details, right-click for actions";
     else if (r.task->state == TaskState::Done) bg.tip = L"click for details; double-click or Enter plays the result";
     else if (r.task->state == TaskState::Failed || r.task->state == TaskState::Canceled) bg.tip = L"click for details; double-click or Enter retries";
     else bg.tip = L"click for details; Space pauses or resumes";
@@ -1508,7 +1555,7 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
     text(tx, line1, title, titleSt, textRight - sw - S(20) - tx);
     add(K_Text, RECT{tx, line1 + rh, textRight, line1 + rh * 2}, sub, subSt);
     if (prog > -2) {
-        Item& b = add(K_Progress, RECT{tx, y + h - S(10), textRight, y + h - S(10) + std::max(2, S(3))}, L"", S_Mid);
+        Item& b = add(K_Progress, RECT{tx, y + h - S(10), textRight, y + h - S(10) + std::max(2, S(3))}, L"", quiet ? S_Disabled : 0);
         b.value = prog;
     }
     if (selected) h += buildRowDetail(r, tx, right - S(8), y + h);
@@ -1550,11 +1597,12 @@ int MainWindow::buildRowDetail(const ListRow& r, int left, int right, int y0) {
             }
         }
         if (!t.source.empty()) {
-            add(K_Text, RECT{left, y, right, y + dh}, (t.kind == TaskKind::Download ? L"from  " : L"source  ") + t.source, S_Mid | S_Mono);
+            add(K_Text, RECT{left, y, right, y + dh}, (t.kind == TaskKind::Download ? L"from  " : L"source  ") + t.source,
+                S_Mid | S_Mono | (t.kind == TaskKind::Download ? 0u : (unsigned)S_Path));
             y += dh;
         }
         if (!t.output.empty()) {
-            add(K_Text, RECT{left, y, right, y + dh}, L"to  " + t.output, S_Mid | S_Mono);
+            add(K_Text, RECT{left, y, right, y + dh}, L"to  " + t.output, S_Mid | S_Mono | S_Path);
             y += dh;
         }
         y += S(4);
@@ -1617,7 +1665,7 @@ int MainWindow::buildRowDetail(const ListRow& r, int left, int right, int y0) {
         return y + S(8) - y0;
     }
     const FileRow& f = files(tab_)[r.idx];
-    add(K_Text, RECT{left, y, right, y + dh}, f.path, S_Mid | S_Mono);
+    add(K_Text, RECT{left, y, right, y + dh}, f.path, S_Mid | S_Mono | S_Path);
     y += dh + S(4);
     if (!f.info.ok) return y + S(4) - y0;
     const Settings& s = view_;
@@ -1766,6 +1814,7 @@ void MainWindow::buildLog(RECT a) {
     x = seg(x, y, {L"selected task", L"application"}, app ? 1 : 0, [this](int i) {
         logApp_ = i == 1;
         logScroll_ = 0;
+        logLines_ = 0;
         relayout(true);
     });
     std::vector<std::wstring> lines = app ? recentLog(2000) : queue_.taskLog(selTask_);
@@ -1790,22 +1839,24 @@ void MainWindow::buildLog(RECT a) {
     add(K_Fill, panel);
     int dh = denseH();
     RECT list{panel.left + S(12), panel.top + S(8), panel.right - S(12), panel.bottom - S(8)};
-    int visible = std::max<int>(1, (list.bottom - list.top) / dh);
-    int maxOff = std::max<int>(0, (int)lines.size() - visible);
+    const int viewH = list.bottom - list.top, total = (int)lines.size() * dh, maxOff = std::max<int>(0, total - viewH);
+    // At its end the log follows what comes in; scrolled up, the lines being read stay where they are.
+    if (logScroll_ > 0 && logLines_ && lines.size() > logLines_) logScroll_ += (int)(lines.size() - logLines_) * dh;
+    logLines_ = lines.size();
     logScroll_ = std::clamp(logScroll_, 0, maxOff);
     region(panel, [this, maxOff](int n) {
         logScroll_ = std::clamp(logScroll_ + n, 0, maxOff);
         relayout();
     });
     if (lines.empty()) {
-        emptyState(panel, app ? L"Nothing logged yet" : L"No output yet", app ? L"Finished and failed tasks and tool updates are listed here." : L"The tool's output appears here while the task runs.");
+        emptyState(panel, I_Log, app ? L"Nothing logged yet" : L"No output yet", app ? L"Finished and failed tasks and tool updates are listed here." : L"The tool's output appears here while the task runs.");
         return;
     }
     beginClip(list);
     int tsW = tw(L"0000-00-00 00:00:00", S_Mono) + S(16);
-    int start = std::max<int>(0, (int)lines.size() - visible - logScroll_);
-    int yy = list.top;
-    for (int i = start; i < (int)lines.size() && yy < list.bottom; i++) {
+    const int top = maxOff - logScroll_;  // pixels above the view
+    int yy = list.top - top % dh;
+    for (int i = top / dh; i < (int)lines.size() && yy < list.bottom; i++) {
         const std::wstring& l = lines[i];
         bool err = l.find(L"ERROR") != std::wstring::npos || startsWith(l, L"! ") || startsWith(l, L"failed") || l.find(L"failed:") != std::wstring::npos;
         // App lines start with "YYYY-MM-DD HH:MM:SS  ".
@@ -1822,7 +1873,10 @@ void MainWindow::buildLog(RECT a) {
         yy += dh;
     }
     endClip();
-    scrollbar(RECT{list.left, list.top, panel.right - S(4), list.bottom}, (maxOff - logScroll_) * dh, (int)lines.size() * dh);
+    scrollbar(RECT{list.left, list.top, panel.right - S(4), list.bottom}, top, total, [this, maxOff](int to) {
+        logScroll_ = maxOff - to;
+        relayout();
+    });
 }
 
 void MainWindow::buildHistory(RECT a) {
@@ -1850,7 +1904,7 @@ void MainWindow::buildHistory(RECT a) {
     text(x, y, history_.empty() ? L"" : std::to_wstring(history_.size()) + (history_.size() == 1 ? L" download" : L" downloads") + L", newest first. Click one for its actions.", S_Mid, rx - x - S(12));
     y += rh + S(8);
     if (history_.empty()) {
-        emptyState(RECT{a.left, y, a.right, a.bottom}, L"No downloads yet", L"Finished downloads are listed here with their files.");
+        emptyState(RECT{a.left, y, a.right, a.bottom}, I_History, L"No downloads yet", L"Finished downloads are listed here with their files.");
         return;
     }
     // Column heads.
@@ -1863,24 +1917,24 @@ void MainWindow::buildHistory(RECT a) {
     y += rh;
     hline(a.left, a.right, y - S(2));
     RECT list{a.left, y, a.right, a.bottom};
-    int visible = std::max<int>(1, (list.bottom - list.top) / rh);
-    int maxOff = std::max<int>(0, (int)history_.size() - visible);
+    const int viewH = list.bottom - list.top, total = (int)history_.size() * rh, maxOff = std::max<int>(0, total - viewH);
     historyScroll_ = std::clamp(historyScroll_, 0, maxOff);
-    region(list, [this, maxOff](int n) {
-        historyScroll_ = std::clamp(historyScroll_ - n, 0, maxOff);
-        relayout();
-    });
-    int rowRight = a.right - S(8);
-    for (int i = historyScroll_; i < (int)history_.size() && y + rh <= list.bottom; i++) {
+    region(list, [this, maxOff](int n) { scrollBy(historyScroll_, n, maxOff); });
+    beginClip(list);
+    int rowRight = a.right - S(12);
+    y -= historyScroll_ % rh;
+    for (int i = historyScroll_ / rh; i < (int)history_.size() && y < list.bottom; i++) {
         auto& h = history_[i];
-        Item& it = add(K_Text, RECT{a.left, y, rowRight, y + rh}, L"", S_Click);
+        Item& it = add(K_Text, RECT{a.left, y, rowRight, y + rh}, L"", S_Row | S_Click);
         it.tip = h.url;
+        it.dbl = [this, h] { openPath(h.path); };
         it.click = [this, h] {
+            anchorValid_ = false;  // the list opens at the mouse, not under the whole row
             int action = popup({L"play", L"show in folder", L"-", L"copy file path", L"copy source link", L"-", L"download it again"}, -1);
             if (action == 0) openPath(h.path);
             else if (action == 1) openFolder(h.path);
-            else if (action == 3) copyText(h.path);
-            else if (action == 4) copyText(h.url);
+            else if (action == 3) copyText(h.path), flash(L"path copied", 2000);
+            else if (action == 4) copyText(h.url), flash(L"link copied", 2000);
             else if (action == 6) {
                 setTab(0);
                 SetWindowTextW(edits_[E_URLS], h.url.c_str());
@@ -1891,10 +1945,14 @@ void MainWindow::buildHistory(RECT a) {
         bool there = historyFile_[i] == 1;
         add(K_Text, RECT{a.left + S(8), y, colTitle - S(8), y + rh}, h.when.substr(0, 16), S_Mono | S_Mid);
         add(K_Text, RECT{colTitle, y, colFile - S(16), y + rh}, h.title, there ? 0 : S_Mid);
-        add(K_Text, RECT{colFile, y, rowRight - S(8), y + rh}, there ? h.path : L"moved or deleted:  " + h.path, S_Mid);
+        add(K_Text, RECT{colFile, y, rowRight - S(8), y + rh}, there ? h.path : L"moved or deleted:  " + h.path, S_Mid | S_Path);
         y += rh;
     }
-    scrollbar(list, historyScroll_ * rh, (int)history_.size() * rh);
+    endClip();
+    scrollbar(list, historyScroll_, total, [this](int to) {
+        historyScroll_ = to;
+        relayout();
+    });
 }
 
 void MainWindow::buildSettings(RECT a) {
@@ -1923,7 +1981,7 @@ void MainWindow::buildSettings(RECT a) {
         y += S(4);
     };
     auto row = [&](const std::wstring& label) {
-        if (!label.empty()) add(K_Text, RECT{colL, y, colC - S(16), y + rh}, label, 0);
+        if (!label.empty()) add(K_Text, RECT{colL, y, colC - S(16), y + rh}, label, S_Mid);
         return colC;
     };
     auto note = [&](const std::wstring& t) {
@@ -1942,7 +2000,7 @@ void MainWindow::buildSettings(RECT a) {
             for (int i = lo; i <= hi; i++) o.push_back(std::to_wstring(i));
             int r = popup(o, v - lo);
             if (r >= 0) upd([&](Settings& st) { set(st, lo + r); });
-        }, [upd, v, lo, hi, set](int n) { upd([&](Settings& st) { set(st, std::clamp(v + n, lo, hi)); }); });
+        });  // no wheel: this page scrolls, and a number under the mouse must not change on the way
         y += rh;
     };
 
@@ -2130,7 +2188,7 @@ void MainWindow::buildSettings(RECT a) {
         int x = row(L"Data folder");
         std::wstring dd = dataDir() + (isPortable() ? L"  (portable)" : L"");
         int w = std::min<int>(tw(dd, S_Mono), maxR - x - S(80));
-        add(K_Text, RECT{x, y, x + w, y + rh}, dd, S_Mono | S_Mid);
+        add(K_Text, RECT{x, y, x + w, y + rh}, dd, S_Mono | S_Mid | S_Path);
         button(x + w + S(12), y, L"open", [this] { openFolder(dataDir()); });
         y += rh;
         x = row(L"Licences");
@@ -2141,12 +2199,15 @@ void MainWindow::buildSettings(RECT a) {
     int contentH = y - y0;
     int maxOff = std::max<int>(0, contentH - (view.bottom - view.top));
     settingsScroll_ = std::clamp(settingsScroll_, 0, maxOff);
-    scrollbar(view, settingsScroll_, contentH);
+    scrollbar(view, settingsScroll_, contentH, [this](int to) {
+        settingsScroll_ = to;
+        relayout();
+    });
     // The region goes first in hit order for wheel only (items above take clicks).
     Item r;
     r.kind = K_Region;
     r.r = view;
-    r.wheel = [this, maxOff](int n) { scrollBy(settingsScroll_, n * rowH(), maxOff); };
+    r.wheel = [this, maxOff](int n) { scrollBy(settingsScroll_, n, maxOff); };
     items_.insert(items_.begin(), r);
     if (hintIdx_ != SIZE_MAX) hintIdx_++;  // the header's hint line moved up by one
 }
