@@ -265,8 +265,9 @@ bool parseProbeJson(const std::string& text, MediaInfo& m) {
 bool probeFile(const std::wstring& ffprobe, const std::wstring& path, MediaInfo& m, const std::atomic<bool>* cancel) {
     m = MediaInfo();
     m.path = path;
-    auto c = runCapture(ffprobe, {L"-v", L"error", L"-print_format", L"json", L"-show_format", L"-show_streams", L"-show_chapters", path},
-                        {}, 60000, cancel);
+    const std::vector<std::wstring> args = {L"-v", L"error", L"-print_format", L"json", L"-show_format", L"-show_streams", L"-show_chapters", path};
+    auto c = runCapture(ffprobe, args, {}, 60000, cancel);
+    if (c.crashed()) c = runCapture(ffprobe, args, {}, 60000, cancel);  // once more: a good file must not be refused for it
     if (!c.started) {
         m.error = c.startError;
         return false;

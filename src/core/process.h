@@ -55,6 +55,7 @@ private:
 };
 
 struct Capture {
+    bool crashed() const { return started && (unsigned)code >= 0xC0000000u; }  // an exception status, not the tool's own error
     bool started = false;
     bool timedOut = false;
     int code = -1;

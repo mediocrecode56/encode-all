@@ -386,7 +386,7 @@ void MainWindow::buildSection(RECT a) {
         Item& li = add(K_Icon, RECT{bar.left, bar.top, bar.left + ic, bar.bottom}, L"", S_Mid);
         li.value = I_Link;
         int eh = fonts_.textH + S(4);
-        int ey = bar.top + (bh - eh) / 2;
+        int ey = bar.top + (bh - fonts_.textH) / 2;  // the box draws its line at the top: level with "add links"
         placeEdit(E_URLS, RECT{bar.left + ic, ey, bar.right - pw - S(12), ey + eh}, false);
     } else {
         Item& b = add(K_Text, bar, L"", S_Click);
@@ -503,7 +503,7 @@ void MainWindow::buildSection(RECT a) {
         int fy = list.bottom + S(3);
         int lx = text(a.left, fy, L"ESTIMATED OUTPUT", S_Bold) + S(14);
         int right = a.right;
-        int hx = a.right - tw(L"preview") - S(32);
+        int hx = bar.right - S(12) - tw(L"preview", S_Bold) - S(20);  // inside the bar's frame
         if (!previewRow.empty()) {
             button(hx, bar.top + (bh - rh) / 2, L"preview", [this, previewRow] { previewFile(previewRow); }, S_Bold);
             items_.back().tip = L"preview the selected video (or the newest ready video) with the filters above";
@@ -571,7 +571,7 @@ void MainWindow::buildSection(RECT a) {
         listScroll_[tab_] = scroll;
         total = pass(scroll, selTop, selBottom);
     }
-    region(list, [this, total, viewH](int n) { scrollBy(listScroll_[tab_], n * rowH() * 3, total - viewH); });
+    region(list, [this, total, viewH](int n) { scrollBy(listScroll_[tab_], n * rowH(), total - viewH); });
     scrollbar(RECT{list.left, list.top + 1, list.right, list.bottom}, scroll, total);
 }
 
@@ -1334,7 +1334,7 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
                 break;
         }
         bool active = t.state == TaskState::Running || t.state == TaskState::Paused;
-        closeTip = active ? L"cancel" : L"remove from the list (the file stays)";
+        closeTip = active ? L"cancel" : t.state == TaskState::Done || tab_ != 0 ? L"remove from the list (files stay)" : L"remove from the list and delete the unfinished download";
         std::wstring out = t.output, src = t.source;
         bool doneOut = t.state == TaskState::Done && !out.empty();
         if (tab_ == 0) {
@@ -1794,7 +1794,7 @@ void MainWindow::buildLog(RECT a) {
     int maxOff = std::max<int>(0, (int)lines.size() - visible);
     logScroll_ = std::clamp(logScroll_, 0, maxOff);
     region(panel, [this, maxOff](int n) {
-        logScroll_ = std::clamp(logScroll_ + n * 3, 0, maxOff);
+        logScroll_ = std::clamp(logScroll_ + n, 0, maxOff);
         relayout();
     });
     if (lines.empty()) {
@@ -1867,7 +1867,7 @@ void MainWindow::buildHistory(RECT a) {
     int maxOff = std::max<int>(0, (int)history_.size() - visible);
     historyScroll_ = std::clamp(historyScroll_, 0, maxOff);
     region(list, [this, maxOff](int n) {
-        historyScroll_ = std::clamp(historyScroll_ - n * 3, 0, maxOff);
+        historyScroll_ = std::clamp(historyScroll_ - n, 0, maxOff);
         relayout();
     });
     int rowRight = a.right - S(8);
@@ -1907,7 +1907,7 @@ void MainWindow::buildSettings(RECT a) {
     y += rh + S(4);
     RECT view{a.left, y, a.right, a.bottom};
     // Two columns: what the setting is, and its control. Kept to a readable width on wide windows.
-    int colL = a.left + S(4);
+    int colL = a.left;
     int colC = a.left + std::min<int>(S(250), (a.right - a.left) / 3);
     int maxR = std::min<int>(a.right - S(12), colC + S(900));
     int y0 = view.top - settingsScroll_;
@@ -1923,7 +1923,7 @@ void MainWindow::buildSettings(RECT a) {
         y += S(4);
     };
     auto row = [&](const std::wstring& label) {
-        if (!label.empty()) add(K_Text, RECT{colL + S(8), y, colC - S(16), y + rh}, label, 0);
+        if (!label.empty()) add(K_Text, RECT{colL, y, colC - S(16), y + rh}, label, 0);
         return colC;
     };
     auto note = [&](const std::wstring& t) {
@@ -2146,8 +2146,9 @@ void MainWindow::buildSettings(RECT a) {
     Item r;
     r.kind = K_Region;
     r.r = view;
-    r.wheel = [this, maxOff](int n) { scrollBy(settingsScroll_, n * rowH() * 3, maxOff); };
+    r.wheel = [this, maxOff](int n) { scrollBy(settingsScroll_, n * rowH(), maxOff); };
     items_.insert(items_.begin(), r);
+    if (hintIdx_ != SIZE_MAX) hintIdx_++;  // the header's hint line moved up by one
 }
 
 }  // namespace ea::ui

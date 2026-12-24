@@ -54,6 +54,9 @@ uint64_t freeSpace(const std::wstring& dir);
 bool readFile(const std::wstring& p, std::string& out);
 bool writeFileAtomic(const std::wstring& p, const std::string& data);
 bool moveReplace(const std::wstring& from, const std::wstring& to);
+bool moveNew(const std::wstring& from, const std::wstring& to);  // fails when `to` exists
+bool removeFile(const std::wstring& p);
+std::vector<std::wstring> filesStartingWith(const std::wstring& dir, const std::wstring& prefix);  // names, not folders
 bool removeTree(const std::wstring& p);
 // A path that does not exist yet: "name.ext", "name (1).ext", "name (2).ext" ...
 std::wstring uniquePath(const std::wstring& desired);

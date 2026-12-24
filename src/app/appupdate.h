@@ -21,7 +21,7 @@ class AppUpdater {
 public:
     // Call first thing in wWinMain. Returns true if the process should exit (it relaunched the old exe).
     static bool startupGuard(bool relaunchOld = true);
-    static void markHealthy();
+    static void markHealthy();  // after 15 s, or a normal close before that
     // Worker thread: check, download, verify, swap. Safe while tasks run (they do not use the exe file).
     void checkAndStage(const std::atomic<bool>& stop);
     UpdateState state() const;

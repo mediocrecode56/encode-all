@@ -158,17 +158,17 @@ static std::wstring waitTools(RunCtx& c, std::initializer_list<Dep> deps) {
     return L"";
 }
 
-static void deleteDownloadLeftovers(const std::wstring& dir, const std::wstring& stemName) {
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(joinPath(dir, stemName + L".*").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do {
-        std::wstring n = fd.cFileName;
-        std::wstring ln = lower(n);
-        bool partial = ln.size() > 5 && (ln.find(L".part") != std::wstring::npos || ln.find(L".ytdl") != std::wstring::npos || ln.find(L".temp.") != std::wstring::npos);
-        if (partial) DeleteFileW(joinPath(dir, n).c_str());
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
+void discardDownload(const TaskDiscard& d) {
+    if (d.kind != TaskKind::Download) return;
+    const std::wstring dir = d.spec["outDir"].wstr(), stemName = d.spec["stem"].wstr();
+    // Only this task's own working names. A list saved by an older version may hold a plain title.
+    if (dir.empty() || stemName.find(L".ea-") == std::wstring::npos) return;
+    for (auto& n : filesStartingWith(dir, stemName + L".")) {
+        std::wstring rest = n.substr(stemName.size() + 1);  // "src.webm", "src.f137.mp4.part"
+        if (startsWith(rest, L"src.")) rest = rest.substr(4);
+        bool whole = rest.find(L'.') == std::wstring::npos;  // a complete download whose conversion failed
+        if (d.canceled || !whole) removeFile(joinPath(dir, n));
+    }
 }
 
 static std::wstring lastLines(const std::string& text, int n) {
@@ -261,8 +261,7 @@ static bool decodeCheck(RunCtx& c, const std::wstring& path, double dur, const s
                 return;
             }
             if (r.started && r.code == 0) return;
-            bool crashed = r.started && (unsigned)r.code >= 0xC0000000u;
-            if (crashed && attempt == 0) {
+            if (r.crashed() && attempt == 0) {
                 c.log(L"the decoder crashed (exit 0x" + widen(hex32((unsigned)r.code)) + L"); checking again");
                 continue;
             }
@@ -328,7 +327,7 @@ static bool verify(RunCtx& c, const std::wstring& path, double expectDur, const 
 static bool finalizeTmp(const std::wstring& tmp, std::wstring& finalPath) {
     // Never overwrite: if the name was taken meanwhile, pick the next free one.
     for (int i = 0; i < 5; i++) {
-        if (!fileExists(finalPath) && MoveFileExW(tmp.c_str(), finalPath.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
+        if (!fileExists(finalPath) && moveNew(tmp, finalPath)) return true;
         finalPath = uniquePath(finalPath);
     }
     return false;
@@ -339,7 +338,7 @@ static bool finalizeTmp(const std::wstring& tmp, std::wstring& finalPath) {
 static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const MediaInfo& src, const Plan& plan, std::wstring outPath, double expectDur,
                                std::wstring& finalPath, MediaInfo& outInfo, const std::vector<std::wstring>& inputs = {}) {
     std::wstring tmp = outPath + L"." + std::to_wstring(c.t.id) + L".tmp";
-    DeleteFileW(tmp.c_str());
+    removeFile(tmp);
     double need = plan.estBytes > 0 ? plan.estBytes * 1.1 : (double)src.size;
     uint64_t free = freeSpace(dirName(outPath));
     if (free != UINT64_MAX && need > (double)free)
@@ -367,12 +366,7 @@ static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const Media
         return a;
     };
     auto removePassLogs = [&] {
-        WIN32_FIND_DATAW fd;
-        HANDLE h = FindFirstFileW(joinPath(tmpDir(), passLog + L"*").c_str(), &fd);
-        if (h == INVALID_HANDLE_VALUE) return;
-        do DeleteFileW(joinPath(tmpDir(), fd.cFileName).c_str());
-        while (FindNextFileW(h, &fd));
-        FindClose(h);
+        for (auto& n : filesStartingWith(tmpDir(), passLog)) removeFile(joinPath(tmpDir(), n));
     };
     double dur = expectDur > 0 ? expectDur : src.duration;
     std::string errText;
@@ -412,11 +406,11 @@ static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const Media
     }
     if (plan.twoPass) removePassLogs();
     if (c.canceled()) {
-        DeleteFileW(tmp.c_str());
+        removeFile(tmp);
         return fail(L"Canceled");
     }
     if (code != 0) {
-        DeleteFileW(tmp.c_str());
+        removeFile(tmp);
         RunResult r = fail(startErr.empty() ? L"FFmpeg failed: " + lastLines(errText, 4) : startErr);
         std::string l = lower(errText);
         if (contains(l, "no space left") || contains(l, "disk full")) r.hint = L"The disk is full. Free space, then Retry.";
@@ -440,13 +434,13 @@ static RunResult runFfmpegPlan(RunCtx& c, const std::wstring& input, const Media
         for (size_t k = 0; k + 1 < plan.cut.keep.size(); k++) joins.push_back(at += plan.cut.keep[k].second - plan.cut.keep[k].first);
     }
     if (!verify(c, tmp, dur, [&](const MediaInfo& m, std::wstring& e) { return checkExpect(m, plan.expect, e); }, outInfo, summary, verr, joins)) {
-        DeleteFileW(tmp.c_str());
+        removeFile(tmp);
         if (c.canceled()) return fail(L"Canceled");
         return fail(L"Verification failed: " + verr, L"Nothing was kept. Open the log, then Retry.");
     }
     finalPath = outPath;
     if (!finalizeTmp(tmp, finalPath)) {
-        DeleteFileW(tmp.c_str());
+        removeFile(tmp);
         return fail(L"Could not rename the finished file into place.");
     }
     double secs = (GetTickCount64() - t0) / 1000.0;
@@ -554,7 +548,7 @@ static RunResult runLosslessCut(RunCtx& c, const std::wstring& input, const Medi
     struct Cleanup {
         std::vector<std::wstring>& f;
         ~Cleanup() {
-            for (auto& x : f) DeleteFileW(x.c_str());
+            for (auto& x : f) removeFile(x);
         }
     } cleanup{temps};
     std::wstring base = outPath + L"." + std::to_wstring(c.t.id) + L".cut";
@@ -863,15 +857,10 @@ RunResult runDownload(RunCtx& c) {
     const std::wstring titleStem = wholeStem + (cut ? kCutSuffix : L"");  // the published name
     std::wstring stemName = sp["stem"].wstr();
     if (stemName.empty()) {
-        std::wstring base = titleStem + L".ea-" + std::to_wstring(c.t.id);  // the working name: unique per task
-        std::wstring cand = base;
-        for (int i = 1; i < 10000; i++) {
-            bool taken = fileExists(joinPath(outDir, cand + finalExt)) || fileExists(joinPath(outDir, cand + L".src" + sel.ext));
-            if (!taken) break;
-            cand = base + L" (" + std::to_wstring(i) + L")";
-        }
-        stemName = cand;
+        // The working name is this task's alone: ids start again at 1 with every start of the app, so the time is in it too.
+        stemName = titleStem + L".ea-" + widen(lower(hex32((unsigned)nowUnix()))) + L"-" + std::to_wstring(c.t.id);
         c.specSet("stem", stemName);
+        c.specSet("outDir", outDir);
         c.saveSpec();
     }
     // 3. Disk space: the parts plus the merged file.
@@ -899,7 +888,7 @@ RunResult runDownload(RunCtx& c) {
     o.sectionStart = secA;
     o.sectionEnd = secB;
     o.pathFile = joinPath(tmpDir(), L"path-" + std::to_wstring(c.t.id) + L"-" + std::to_wstring(GetTickCount64()) + L".txt");
-    DeleteFileW(o.pathFile.c_str());
+    removeFile(o.pathFile);
     c.setClass(QualityClass::Copy);
     c.stage(L"downloading");
     std::map<std::string, std::pair<double, double>> parts;  // format id -> done, total
@@ -941,11 +930,8 @@ RunResult runDownload(RunCtx& c) {
                          c.log(widen(line));
                      },
                      &startErr);
-    if (c.canceled()) {
-        // A user cancel discards the partial files; an app shutdown keeps them so the next start resumes.
-        if (!c.interrupted()) deleteDownloadLeftovers(outDir, dlStem);
-        return fail(L"Canceled");
-    }
+    // A user cancel discards the working files (discardDownload); an app shutdown keeps them so the next start resumes.
+    if (c.canceled()) return fail(L"Canceled");
     if (code != 0) return startErr.empty() ? handleYtError(errText) : fail(startErr);
 
     // 5. Locate and verify.
@@ -956,7 +942,7 @@ RunResult runDownload(RunCtx& c) {
         for (auto& l : lines)
             if (!trim(l).empty()) got = widen(trim(l));
     }
-    DeleteFileW(o.pathFile.c_str());
+    removeFile(o.pathFile);
     if (got.empty() || !fileExists(got)) got = joinPath(outDir, dlStem + sel.ext);
     if (!fileExists(got)) return fail(L"yt-dlp finished but the file is missing", L"Open the log; Retry downloads it again.");
     c.setOutput(got);
@@ -970,14 +956,16 @@ RunResult runDownload(RunCtx& c) {
     std::wstring summary, verr;
     if (!verify(c, got, expDur, [&](const MediaInfo& m, std::wstring& err) { return checkCodecs(m, codecs, err); }, mi, summary, verr)) {
         if (c.canceled()) return fail(L"Canceled");
-        return fail(L"Verification failed: " + verr, L"The file was kept for inspection: " + got);
+        c.specSet("stem", "");  // a retry downloads again instead of finding this file complete
+        c.saveSpec();
+        return fail(L"Verification failed: " + verr, L"Retry downloads it again. The file was kept for inspection: " + got);
     }
     c.log(L"download " + summary);
     if (!o.audioExtract && sel.v.width && mi.video() && (mi.video()->width != sel.v.width || mi.video()->height != sel.v.height))
         c.log(L"note: stream is " + std::to_wstring(mi.video()->width) + L"x" + std::to_wstring(mi.video()->height) + L", listed as " +
               std::to_wstring(sel.v.width) + L"x" + std::to_wstring(sel.v.height));
     // The verified download takes the published name when it is the result (Original) or is kept beside
-    // the finished file; otherwise it is deleted once that one is verified, or when the user cancels.
+    // the finished file; otherwise it is deleted once that one is verified.
     auto publish = [&](std::wstring& path) {
         std::wstring to = joinPath(outDir, wholeStem + extension(path));
         if (!finalizeTmp(path, to)) return false;
@@ -985,17 +973,15 @@ RunResult runDownload(RunCtx& c) {
         return true;
     };
     auto keepOrDelete = [&](std::wstring src) {
-        if (!sp["keepAudioSource"].boolean(false)) DeleteFileW(src.c_str());
+        if (!sp["keepAudioSource"].boolean(false)) removeFile(src);
         else if (!publish(src)) c.log(L"note: the original download stays as " + src);
     };
-    struct Working {  // the files between the download and the result
-        RunCtx& c;
-        std::wstring source, cutFile;
-        ~Working() {
-            if (!cutFile.empty()) DeleteFileW(cutFile.c_str());
-            if (!source.empty() && c.canceled() && !c.interrupted()) DeleteFileW(source.c_str());
+    struct CutFile {  // the lossless cut a conversion reads
+        std::wstring path;
+        ~CutFile() {
+            if (!path.empty()) removeFile(path);
         }
-    } files{c, working ? got : L"", L""};
+    } cutFile;
     const bool original = out == DlOut::Original || out == DlOut::AudioOriginal;
     std::wstring finalPath = got;
     if (original && !cut) {
@@ -1019,8 +1005,8 @@ RunResult runDownload(RunCtx& c) {
         c.stage(L"cutting");
         std::wstring target = original ? uniquePath(joinPath(outDir, titleStem + plan.ext)) : joinPath(outDir, stemName + L".cut" + plan.ext);
         if (!original) {
-            DeleteFileW(target.c_str());  // this task's own, from a run that was interrupted
-            files.cutFile = target;
+            removeFile(target);  // this task's own, from a run that was interrupted
+            cutFile.path = target;
         }
         MediaInfo cutInfo;
         std::wstring cutPath;
@@ -1033,7 +1019,7 @@ RunResult runDownload(RunCtx& c) {
             finalPath = cutPath;
             c.setOutput(finalPath);
         } else {
-            input = files.cutFile = cutPath;
+            input = cutFile.path = cutPath;
         }
     }
 
@@ -1077,7 +1063,7 @@ RunResult runDownload(RunCtx& c) {
         c.setOutput(finalPath);
         r.result = rr.result;
     }
-    if (!infoFile.empty()) DeleteFileW(infoFile.c_str());
+    if (!infoFile.empty()) removeFile(infoFile);
     appendHistory({nowStamp(), widen(yr.info.title), url, finalPath});
     return r;
 }

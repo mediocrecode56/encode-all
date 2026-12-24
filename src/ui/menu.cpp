@@ -212,6 +212,7 @@ int runMenu(HWND owner, const RECT& anchor, const std::vector<std::wstring>& ite
     ShowWindow(hw, SW_SHOWNOACTIVATE);
     UpdateWindow(hw);
     SetCapture(hw);
+    WheelTravel wheel;
     MSG m;
     while (!mn.done) {
         if (!GetMessageW(&m, nullptr, 0, 0)) {
@@ -242,9 +243,9 @@ int runMenu(HWND owner, const RECT& anchor, const std::vector<std::wstring>& ite
             case WM_SYSKEYUP:
                 continue;
             case WM_MOUSEWHEEL: {
-                int notches = GET_WHEEL_DELTA_WPARAM(m.wParam) / WHEEL_DELTA;
-                if (!notches) notches = GET_WHEEL_DELTA_WPARAM(m.wParam) > 0 ? 1 : -1;
-                mn.scroll -= notches * mn.rowH * 3;
+                int lines = wheel.steps(GET_WHEEL_DELTA_WPARAM(m.wParam), WHEEL_DELTA / 3);
+                if (!lines) continue;
+                mn.scroll -= lines * mn.rowH;
                 mn.clampScroll();
                 InvalidateRect(hw, nullptr, FALSE);
                 continue;

@@ -138,7 +138,10 @@ HttpResult httpGet(const std::wstring& url, std::string* body, const std::wstrin
     }
     if (f != INVALID_HANDLE_VALUE) {
         CloseHandle(f);
-        if (ok) ok = moveReplace(part, toFile);
+        if (ok && !moveReplace(part, toFile)) {
+            r.error = L"Cannot write " + toFile;
+            ok = false;
+        }
         if (!ok) DeleteFileW(part.c_str());
     }
     r.ok = ok;

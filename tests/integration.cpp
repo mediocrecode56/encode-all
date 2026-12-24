@@ -375,7 +375,7 @@ static void matrixCheck(Queue& q, const std::string& name, TaskKind k, const jso
     std::vector<std::string> bad;
     MediaInfo m;
     if (done) {
-        if (!probeFile(gDeps.ffprobe(), t.output, m)) bad.push_back("does not probe");
+        if (!probeFile(gDeps.ffprobe(), t.output, m)) bad.push_back("does not probe: " + narrow(m.error));
         std::string derr;
         if (!decodesClean(t.output, derr)) bad.push_back("decode errors: " + derr.substr(0, 200));
         if (!w.ext.empty() && lower(extension(t.output)) != w.ext) bad.push_back("extension " + narrow(extension(t.output)));
@@ -953,6 +953,7 @@ int wmain(int argc, wchar_t** argv) {
     q.setRunner(TaskKind::Download, runDownload);
     q.setRunner(TaskKind::Convert, runConvert);
     q.setRunner(TaskKind::Remux, runRemux);
+    q.setDiscard(discardDownload);
     q.init(&gDeps, [] { return gSettings; }, [&] { return caps; }, nullptr);
     TaskView t;
     MediaInfo m;

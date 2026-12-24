@@ -567,6 +567,12 @@ static OutExpect copyExpect(const StreamInfo& st) {
     return e;
 }
 
+// FFmpeg carries chapters over by itself: the source's times would be wrong in a cut file.
+static void dropCutChapters(Plan& p, const MediaInfo& m) {
+    p.args.insert(p.args.end(), {L"-map_chapters", L"-1"});
+    p.lines.push_back(I(m.chapters) + L" chapters: NOT included (the cut moves them)");
+}
+
 // ---------- convert ----------
 
 static Plan planAudioTarget(const MediaInfo& m, const ConvertSpec& s, const std::vector<Range>* keep) {
@@ -723,6 +729,7 @@ static Plan planAudioTarget(const MediaInfo& m, const ConvertSpec& s, const std:
         }
     }
     p.args.insert(p.args.end(), {L"-map_metadata", L"0"});
+    if (m.chapters && keep) dropCutChapters(p, m);
     p.args.insert(p.args.end(), {L"-f", W(containerMuxer(c))});
     p.estBytes = bps * dur / 8;
     p.estText = p.estBytes > 0 ? (p.estVariable ? L"~" : L"") + fmtBytes(p.estBytes) + (p.estVariable ? L" (variable bitrate estimate)" : L"") : L"unknown";
@@ -1222,12 +1229,13 @@ Plan planConvert(const MediaInfo& m, const ConvertSpec& s, const EncoderCaps& ca
     }
     p.args.insert(p.args.end(), {L"-map_metadata", L"0"});
     if (m.chapters && cutting) {
-        p.lines.push_back(I(m.chapters) + L" chapters: NOT included (the cut moves them)");
+        dropCutChapters(p, m);
     } else if (m.chapters) {
         if (chaptersFit(c)) {
             p.args.insert(p.args.end(), {L"-map_chapters", L"0"});
             p.lines.push_back(I(m.chapters) + L" chapters: kept");
         } else {
+            p.args.insert(p.args.end(), {L"-map_chapters", L"-1"});
             p.lines.push_back(I(m.chapters) + L" chapters: NOT included");
         }
     }

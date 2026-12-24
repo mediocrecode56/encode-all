@@ -24,6 +24,18 @@ HBITMAP bitmapFromBgra(const void* pixels, int w, int h);  // a copy of packed 3
 enum Icon { I_History, I_Log, I_Settings, I_Close, I_Check, I_Chevron, I_Play, I_Pause, I_Retry, I_Folder, I_Open, I_Link, I_Plus,
             I_Download, I_Go, I_Cut, I_Min, I_Max, I_Restore, I_WinClose };
 
+// Wheel travel kept between messages: touchpads and high-resolution wheels send fractions of a notch.
+struct WheelTravel {
+    int rest = 0;
+    int steps(int delta, int unit = WHEEL_DELTA) {
+        if ((delta > 0) != (rest > 0)) rest = 0;
+        rest += delta;
+        int n = rest / unit;
+        rest -= n * unit;
+        return n;
+    }
+};
+
 struct Fonts {
     // Segoe UI for labels and controls; Consolas for technical lines (streams, plans, logs, numbers).
     HFONT normal = nullptr, bold = nullptr, big = nullptr, mono = nullptr, monoBold = nullptr;

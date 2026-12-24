@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.16 - 2026-12-24
+A second full read of the code: bugs that lost time, disk space or safety, and a few rough edges.
+- Fixed, tasks: canceling (or closing the app) in the moment a tool was starting did not stop it, so a long encode ran to its end and could hold the window open. A download canceled just before the app closed no longer comes back on the next start. A pause asked for just before an automatic retry holds. "Retry" tries the graphics card again instead of staying on the CPU for the rest of the session.
+- Fixed, disk space: canceling a download could leave a finished half of it (the video without its sound) in the output folder. Canceling now deletes every working file of that download, and removing a failed or waiting one deletes its unfinished parts (a complete download stays). Working names are unique across restarts, so two downloads with the same title never share one.
+- Fixed: a download that failed its check was found "already complete" by every retry; a retry now downloads it again.
+- Fixed: a cut file (EXACT, or MP3 and FLAC) kept the chapters of the uncut video at the wrong times. They are left out, as the plan says.
+- Fixed, updates: an update found right after the start could lose its safety net (going back to the old version when the new one does not start), and closing the app within 15 seconds three times counted as three failed starts. An interrupted rollback of a tool no longer blocks later ones.
+- Windows shutting down or signing out now counts as a normal close: links, files, choices and the window's place are saved, and no half-written file is left behind.
+- Finished files move into place in folders with very long paths. A file is read once more when FFprobe crashes on it, as the final check already did for FFmpeg.
+- Easier: touchpads and high-resolution wheels scroll smoothly by the line instead of jumping. Delete moves to the next row, so a list can be cleaned with one key. Settings shows the hints of the buttons above it, and its headings line up with the other pages. The preview button no longer touches the frame of the file bar.
+- Tests: 13 more unit checks (canceling while a tool starts, what canceling and removing delete, update safety, chapters in cuts).
+
 ## 1.0.15 - 2026-12-24
 - Much faster downloads to MP4 and MOV: re-encoding took ages for two reasons. The CPU only switch on Convert was the setting of the whole app, so downloads were encoded with x265 slow too; and "normal" used the slow preset with a second analysis pass on every encoder. "Normal" now takes the fast preset (on NVENC without the extra pass, at the level that matches CRF 16). Measured on 60 fps material: 1080p H.265 about 11 times faster than before with CPU only on, and 2.5 times faster on the graphics card for 4K, with files 20 to 25% smaller than the graphics card made before; with CPU only on, almost 4 times faster. VMAF stays at 96 or above. High and extreme keep the slow preset. The row says whether the graphics card or the CPU encodes.
 - CPU only is now one switch per section: Download and Convert each have their own, and neither affects the other. Settings only picks the graphics encoder. An existing CPU only choice stays with Convert. Remux never encodes video, so it has none.

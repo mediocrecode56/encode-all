@@ -261,6 +261,7 @@ void MainWindow::onCreate() {
     queue_.setRunner(TaskKind::Download, runDownload);
     queue_.setRunner(TaskKind::Convert, runConvert);
     queue_.setRunner(TaskKind::Remux, runRemux);
+    queue_.setDiscard(discardDownload);
     queue_.init(&deps_, [this] { return settingsCopy(); },
                 [this] {
                     std::lock_guard<std::mutex> lk(capsMu_);
@@ -410,6 +411,7 @@ void MainWindow::onDestroy() {
     if (backBmp_) DeleteObject(backBmp_);
     if (measureDc_) DeleteDC(measureDc_);
     fonts_.destroy();
+    AppUpdater::markHealthy();  // it started, worked and closed: not a failed start
     PostQuitMessage(0);
 }
 
@@ -1082,7 +1084,25 @@ bool MainWindow::preTranslate(MSG& m) {
         for (auto& r : collectRows(tab_)) {
             if (!(r.id == sel_[tab_])) continue;
             if (k == VK_DELETE) {
+                // The next row takes the selection, so a list can be cleaned up key by key.
+                const bool stays = r.type == ListRow::Task && (r.task->state == TaskState::Running || r.task->state == TaskState::Paused);
+                std::vector<RowId> around = rowIds_;  // the rows below, then those above from the bottom up
+                auto at = std::find(around.begin(), around.end(), r.id);
+                std::reverse(around.begin(), at);
+                if (at != around.end()) std::rotate(around.begin(), at + 1, around.end());
+                const RowId gone = r.id;
                 removeRow(r);
+                if (!stays) {
+                    RowId next;  // a playlist takes its entries with it: only a row still listed counts
+                    for (auto& id : around)
+                        if (!(id == gone) && std::find(rowIds_.begin(), rowIds_.end(), id) != rowIds_.end()) {
+                            next = id;
+                            break;
+                        }
+                    select(tab_, next);
+                    reveal_ = !next.empty();
+                    relayout();
+                }
             } else if (k == VK_RETURN) {
                 rowAction(r);
             } else if (r.type == ListRow::Task) {
@@ -1119,6 +1139,9 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
             DestroyWindow(hwnd_);
             return 0;
         }
+        case WM_ENDSESSION:  // Windows shuts down or signs out: save and stop the tools as on a normal close
+            if (w) DestroyWindow(hwnd_);
+            return 0;
         case WM_NCCALCSIZE:
             if (w) {
                 // No caption or frame (Weekly-style). Maximised windows overhang the monitor by the frame, so trim it.
@@ -1237,13 +1260,11 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
         case WM_MOUSEWHEEL: {
             POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             ScreenToClient(hwnd_, &p);
-            int notches = GET_WHEEL_DELTA_WPARAM(w) / WHEEL_DELTA;
-            if (!notches) notches = GET_WHEEL_DELTA_WPARAM(w) > 0 ? 1 : -1;
             for (int i = (int)items_.size() - 1; i >= 0; i--) {
                 const Item& it = items_[i];
                 if (it.wheel && PtInRect(&it.r, p) && (!it.clipped || PtInRect(&it.clip, p))) {
                     auto fn = it.wheel;
-                    fn(notches);
+                    if (int n = travel_.steps(GET_WHEEL_DELTA_WPARAM(w), it.kind == K_Region ? WHEEL_DELTA / 3 : WHEEL_DELTA)) fn(n);
                     break;
                 }
             }
@@ -2140,13 +2161,7 @@ void MainWindow::readPreview(const std::wstring& url, const std::wstring& infoFi
     }
     for (Dep d : {Dep::FFmpeg, Dep::Deno, Dep::YtDlp}) deps_.release(d);
     if (stopped() || !r.error.empty()) {  // whatever it left
-        WIN32_FIND_DATAW fd;
-        HANDLE h = FindFirstFileW(joinPath(o.outDir, o.outStem + L".*").c_str(), &fd);
-        if (h != INVALID_HANDLE_VALUE) {
-            do DeleteFileW(joinPath(o.outDir, fd.cFileName).c_str());
-            while (FindNextFileW(h, &fd));
-            FindClose(h);
-        }
+        for (auto& n : filesStartingWith(o.outDir, o.outStem + L".")) DeleteFileW(joinPath(o.outDir, n).c_str());
         r.path.clear();
     }
     DeleteFileW(o.pathFile.c_str());

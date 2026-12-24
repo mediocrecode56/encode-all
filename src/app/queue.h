@@ -55,6 +55,8 @@ struct Task : TaskInfo {
     std::atomic<bool> interrupted{false};  // canceled by app shutdown: resume next start, keep partial files
     bool pauseWanted = false;
     bool removeWanted = false;  // dropped from the list once its thread ends
+    bool ended = false;         // the runner returned; the scheduler joins the thread
+    bool live() const { return th.joinable() && !ended; }
     Process* proc = nullptr;
     std::thread th;
     int64_t retryAt = 0;  // automatic retry time (ms tick), 0 = none
@@ -81,7 +83,6 @@ struct RunCtx {
     json::Value spec();  // a copy, taken under the queue lock
     void specSet(const std::string& key, json::Value v);
     bool canceled() const { return t.cancel.load(); }
-    bool interrupted() const { return t.interrupted.load(); }
     // Runs a process registered with the task (pause/cancel work on it). Returns the exit code, -1 if it never started.
     int run(const std::wstring& exe, const std::vector<std::wstring>& args, const ProcOpts& opts, const Process::LineFn& onLine,
             std::wstring* startErr = nullptr, std::string* rawOut = nullptr);
@@ -96,6 +97,13 @@ struct RunResult {
 
 using Runner = std::function<RunResult(RunCtx&)>;
 
+// A task that ended without a result: `canceled` when the user stopped it, else removed from the list.
+struct TaskDiscard {
+    TaskKind kind;
+    json::Value spec;
+    bool canceled;
+};
+
 // A task to add (Queue::add).
 struct NewTask {
     TaskKind kind = TaskKind::Download;
@@ -108,6 +116,8 @@ public:
     using Notify = std::function<void()>;  // something changed; called from any thread
     void init(Deps* deps, std::function<Settings()> settings, std::function<EncoderCaps()> caps, Notify notify);
     void setRunner(TaskKind k, Runner r) { runners_[(int)k] = std::move(r); }
+    // Deletes what an unfinished task left on disk, once it is canceled or removed. Never on the UI thread.
+    void setDiscard(std::function<void(const TaskDiscard&)> f) { discard_ = std::move(f); }
     void shutdown();
 
     uint64_t add(TaskKind kind, const std::wstring& title, const json::Value& spec);
@@ -153,12 +163,16 @@ private:
     bool retryOne(Task& t);
     bool removeOne(Task& t);  // true: it can be erased now
     bool clearOne(Task& t);  // drops a finished or canceled task
+    void discardLater(const Task& t, bool canceled);
+    void runDiscards(std::unique_lock<std::mutex>& lk);  // lets go of mu_ while files are deleted
 
     Deps* deps_ = nullptr;
     std::function<Settings()> settings_;
     std::function<EncoderCaps()> caps_;
     Notify notify_;
     Runner runners_[3];
+    std::function<void(const TaskDiscard&)> discard_;
+    std::vector<TaskDiscard> discards_;  // under mu_: the scheduler works them off before it starts anything
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::list<std::unique_ptr<Task>> tasks_;

@@ -75,11 +75,13 @@ bool AppUpdater::startupGuard(bool relaunchOld) {
 }
 
 void AppUpdater::markHealthy() {
-    if (fileExists(markerPath())) {
-        DeleteFileW(markerPath().c_str());
-        DeleteFileW((exePath() + L".bad").c_str());
-        logLine(L"running " EA_VERSION_W L" (update healthy)");
-    }
+    std::string t;
+    json::Value m;
+    // The marker of an update staged by this very session belongs to the next version, not to this one.
+    if (!readFile(markerPath(), t) || !json::parse(t, m) || m["to"].str() != EA_VERSION) return;
+    DeleteFileW(markerPath().c_str());
+    DeleteFileW((exePath() + L".bad").c_str());
+    logLine(L"running " EA_VERSION_W L" (update healthy)");
 }
 
 bool AppUpdater::relaunch() {

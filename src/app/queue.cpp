@@ -100,7 +100,7 @@ void Queue::shutdown() {
         stop_ = true;
         for (auto& t : tasks_) {
             if (t->th.joinable()) {
-                t->interrupted = true;
+                if (!t->cancel) t->interrupted = true;  // one the user already canceled stays canceled
                 t->cancel = true;
                 if (t->proc) t->proc->kill();
             }
@@ -110,6 +110,10 @@ void Queue::shutdown() {
     if (sched_.joinable()) sched_.join();
     for (auto& t : tasks_)
         if (t->th.joinable()) t->th.join();
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        runDiscards(lk);
+    }
     persist();
 }
 
@@ -228,7 +232,9 @@ void Queue::update(Task& t, const std::function<void(Task&)>& f) {
 void Queue::attach(Task& t, Process* p) {
     std::lock_guard<std::mutex> lk(mu_);
     t.proc = p;
-    if (p && t.pauseWanted) {
+    if (p && t.cancel) {  // canceled while it was starting: nothing else would stop it
+        p->kill();
+    } else if (p && t.pauseWanted) {
         p->suspend();
         t.state = TaskState::Paused;
     }
@@ -246,7 +252,7 @@ void Queue::pauseOne(Task& t) {
 void Queue::resumeOne(Task& t) {
     if (t.state != TaskState::Paused) return;
     t.pauseWanted = false;
-    if (t.th.joinable()) {
+    if (t.live()) {
         if (t.proc) t.proc->resume();
         t.state = TaskState::Running;
     } else {
@@ -265,10 +271,25 @@ bool Queue::retryOne(Task& t) {
     t.retryAt = 0;
     t.autoRetries = 0;
     t.triedUpdate = false;
+    t.triedSoftware = false;  // the encoder choice or the driver may have changed
     return true;
 }
 
+void Queue::discardLater(const Task& t, bool canceled) {
+    if (discard_) discards_.push_back({t.kind, t.spec, canceled});
+}
+
+void Queue::runDiscards(std::unique_lock<std::mutex>& lk) {
+    if (discards_.empty()) return;
+    std::vector<TaskDiscard> todo;
+    todo.swap(discards_);
+    lk.unlock();
+    for (auto& d : todo) discard_(d);
+    lk.lock();
+}
+
 bool Queue::removeOne(Task& t) {
+    if (!t.live() && t.state != TaskState::Done && t.state != TaskState::Canceled) discardLater(t, false);
     if (!t.th.joinable()) return true;
     t.cancel = true;
     if (t.proc) t.proc->kill();
@@ -292,12 +313,13 @@ void Queue::cancel(uint64_t id) {
     change([&] {
         Task* t = find(id);
         if (!t) return;
-        if (t->th.joinable() && (t->state == TaskState::Running || t->state == TaskState::Paused)) {
+        if (t->live() && (t->state == TaskState::Running || t->state == TaskState::Paused)) {
             t->cancel = true;
             if (t->proc) t->proc->kill();
         } else if (t->state == TaskState::Waiting || t->state == TaskState::Paused || t->state == TaskState::Failed) {
             t->state = TaskState::Canceled;
             t->stage = L"canceled";
+            discardLater(*t, true);
         }
     });
 }
@@ -415,6 +437,7 @@ void Queue::schedule() {
         t->state = TaskState::Running;
         t->cancel = false;
         t->pauseWanted = false;
+        t->ended = false;
         t->retryAt = 0;
         t->error.clear();
         t->hint.clear();
@@ -436,11 +459,12 @@ void Queue::scheduler() {
         else if (due > now) cv_.wait_for(lk, std::chrono::milliseconds(due - now), awake);
         if (stop_) return;
         wake_ = false;
+        runDiscards(lk);  // before a retry of the same task can start
         // Join finished runners; drop tasks removed while running.
         std::vector<std::thread> toJoin;
         for (auto it = tasks_.begin(); it != tasks_.end();) {
             Task* t = it->get();
-            if (t->th.joinable() && t->state != TaskState::Running && t->state != TaskState::Paused) toJoin.push_back(std::move(t->th));
+            if (t->th.joinable() && t->ended) toJoin.push_back(std::move(t->th));
             if (!t->th.joinable() && t->removeWanted) it = tasks_.erase(it);
             else ++it;
         }
@@ -469,6 +493,7 @@ void Queue::runTask(Task* t) {
     {
         std::lock_guard<std::mutex> lk(mu_);
         t->proc = nullptr;
+        t->ended = true;
         t->speed.clear();
         t->eta = -1;
         if (r.ok) {  // finished, even if a cancel or the app's end came in its last moments
@@ -485,10 +510,12 @@ void Queue::runTask(Task* t) {
             t->state = TaskState::Canceled;
             t->stage = L"canceled";
             t->progress = -1;
+            discardLater(*t, true);
         } else if (r.retryNow) {
             t->state = TaskState::Waiting;
             t->attempts++;
             t->stage = L"retrying";
+            t->progress = -1;
             t->error = r.error;
         } else if (r.retryAfterMs > 0 && t->autoRetries < 2) {
             t->autoRetries++;
@@ -496,6 +523,7 @@ void Queue::runTask(Task* t) {
             t->state = TaskState::Waiting;
             t->retryAt = (int64_t)GetTickCount64() + r.retryAfterMs;
             t->stage = L"retrying in " + std::to_wstring(r.retryAfterMs / 1000) + L" s";
+            t->progress = -1;
             t->error = r.error;
             t->hint = r.hint;
         } else {
@@ -504,6 +532,10 @@ void Queue::runTask(Task* t) {
             t->error = r.error.empty() ? L"Failed" : r.error;
             t->hint = r.hint;
             t->progress = -1;
+        }
+        if (t->state == TaskState::Waiting && t->pauseWanted) {  // a pause asked for before the retry holds it
+            t->state = TaskState::Paused;
+            t->stage = L"paused (resume continues)";
         }
         if (t->state == TaskState::Done && !t->result.empty()) t->log.push_back(L"done: " + t->result);
         if (t->state == TaskState::Failed) t->log.push_back(L"failed: " + t->error + (t->hint.empty() ? L"" : L"  (" + t->hint + L")"));

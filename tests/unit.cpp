@@ -15,6 +15,7 @@
 #include "../src/core/json.h"
 #include "../src/core/net.h"
 #include "../src/core/util.h"
+#include "../src/version.h"
 #include "../src/dl/analyze.h"
 #include "../src/dl/ytdlp.h"
 #include "../src/media/cut.h"
@@ -1178,6 +1179,60 @@ static void testQueue() {
         CHECK(q.snapshot().empty());
         q.shutdown();
     }
+    // A cancel that lands while the process is starting still stops it, and the working files go.
+    {
+        s.maxDownloads = 1;
+        const std::wstring dir = joinPath(dataDir(), L"discard"), stemName = L"My.part one.ea-1f-1";
+        makeDirs(dir);
+        auto left = [&] { return filesStartingWith(dir, L"My").size(); };
+        auto put = [&] {
+            for (auto n : {L".src.webm", L".src.f137.mp4", L".src.f251.webm.part", L".src.temp.mkv"}) writeFileAtomic(joinPath(dir, stemName + n), "x");
+            writeFileAtomic(joinPath(dir, L"My.part one.mp4"), "x");  // the user's own file
+        };
+        std::atomic<bool> starting{false}, go{false};
+        std::atomic<int> code{-5};
+        Queue q;
+        setUp(q);
+        q.setDiscard(discardDownload);
+        q.setRunner(TaskKind::Download, [&](RunCtx& c) {
+            RunResult r;
+            r.error = L"no";
+            if (c.spec()["mode"].str() == "fail") return r;
+            Process p;
+            starting = true;
+            while (!go) Sleep(1);
+            wchar_t sys[MAX_PATH];
+            GetSystemDirectoryW(sys, MAX_PATH);
+            if (!p.start(joinPath(sys, L"ping.exe"), {L"-n", L"30", L"127.0.0.1"}, {}, nullptr)) return r;
+            c.q.attach(c.t, &p);
+            code = p.wait();
+            c.q.attach(c.t, nullptr);
+            return r;
+        });
+        auto withFiles = [&](const char* mode) {
+            NewTask t = task(TaskKind::Download, L"x", mode);
+            t.spec.set("outDir", dir);
+            t.spec.set("stem", stemName);
+            return t;
+        };
+        put();
+        uint64_t id = q.add({withFiles("ping")});
+        CHECK(until([&] { return starting.load(); }));
+        q.cancel(id);
+        go = true;
+        CHECK(until([&] { return count(q, TaskState::Canceled) == 1 && q.running() == 0; }));
+        CHECK(code == 1);
+        CHECK(until([&] { return left() == 1; }) && fileExists(joinPath(dir, L"My.part one.mp4")));
+        // Removed after a failure: the complete download stays, the unfinished parts go.
+        put();
+        id = q.add({withFiles("fail")});
+        CHECK(until([&] { return count(q, TaskState::Failed) == 1 && q.running() == 0; }) && left() == 5);
+        q.remove(id);
+        CHECK(until([&] { return left() == 2; }) && fileExists(joinPath(dir, stemName + L".src.webm")));
+        q.removeAll(TaskKind::Download);
+        q.shutdown();
+        removeTree(dir);
+    }
 }
 
 static void testMisc() {
@@ -1263,6 +1318,45 @@ static void testHistory() {
     CHECK(clearHistory() && loadHistory().empty() && clearHistory());
 }
 
+static void testUpdateMarker() {
+    const std::wstring marker = joinPath(dataDir(), L"update.json");
+    auto left = [&](const char* to) {
+        json::Value m = json::Value::object();
+        m.set("to", to);
+        m.set("trials", 0);
+        writeFileAtomic(marker, json::dump(m));
+        AppUpdater::markHealthy();
+        return fileExists(marker);
+    };
+    CHECK(!left(EA_VERSION));
+    CHECK(left("999.0.0"));  // staged while this version runs: its own first starts still count
+    DeleteFileW(marker.c_str());
+}
+
+// FFmpeg copies chapters unless told not to: a cut file must not carry the source's times.
+static void testCutChapters() {
+    MediaInfo m;
+    m.ok = true;
+    m.duration = 20;
+    m.chapters = 2;
+    StreamInfo v, a;
+    v.type = "video", v.codec = "h264", v.pixFmt = "yuv420p", v.width = 640, v.height = 360, v.fps = 25;
+    a.index = 1, a.type = "audio", a.codec = "aac", a.channels = 2, a.sampleRate = 48000, a.layout = "stereo";
+    m.streams = {v, a};
+    CutList cuts;
+    cuts.lossless = false;
+    cuts.points = {5};
+    cuts.removed = {1, 0};
+    CHECK(cuts.active());
+    ConvertSpec s;
+    s.vcodec = VCodec::H264;
+    CHECK(hasPair(planConvert(m, s, {}, &cuts).args, L"-map_chapters", L"-1"));
+    CHECK(hasPair(planConvert(m, s, {}).args, L"-map_chapters", L"0"));
+    s.audio = AudioTarget::MP3;
+    CHECK(hasPair(planConvert(m, s, {}, &cuts).args, L"-map_chapters", L"-1"));
+    CHECK(!hasPair(planConvert(m, s, {}).args, L"-map_chapters", L"-1"));
+}
+
 int wmain() {
     SetConsoleOutputCP(CP_UTF8);
     // Before any test: the default folder is the real app's (its queue, log and history).
@@ -1285,6 +1379,8 @@ int wmain() {
     testSettings();
     testExplorerMenu();
     testHistory();
+    testUpdateMarker();
+    testCutChapters();
     printf("%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

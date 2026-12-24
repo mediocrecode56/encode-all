@@ -399,6 +399,7 @@ bool Deps::swapIn(Dep d) {
             s.error.clear();
             s.health.clear();
             s.progress = -1;
+            removeTree(joinPath(r, L"rollback"));  // left by an interrupted rollback: it would block the next one
         } else {
             s.present = fileExists(exeIn(d, cur)) && (d != Dep::FFmpeg || fileExists(ffprobe()));
             s.error = L"Could not activate the staged tool. Check access to the tool folder, close other app instances, then retry.";

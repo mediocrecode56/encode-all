@@ -8,6 +8,9 @@ namespace ea {
 RunResult runDownload(RunCtx& c);
 RunResult runConvert(RunCtx& c);
 RunResult runRemux(RunCtx& c);
+// Deletes the working files of a download that ended without a result: every one when the user canceled it,
+// only the unfinished ones when it was removed from the list (a complete download stays).
+void discardDownload(const TaskDiscard& d);
 
 // Builds a download task spec from the current settings (used by the Download view).
 json::Value makeDownloadSpec(const Settings& s, const std::wstring& url, const std::wstring& infoFile, const std::wstring& sectionStart,

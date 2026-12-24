@@ -364,6 +364,23 @@ bool moveReplace(const std::wstring& from, const std::wstring& to) {
     return MoveFileExW(lp(from).c_str(), lp(to).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH);
 }
 
+bool moveNew(const std::wstring& from, const std::wstring& to) { return MoveFileExW(lp(from).c_str(), lp(to).c_str(), MOVEFILE_WRITE_THROUGH); }
+
+bool removeFile(const std::wstring& p) { return DeleteFileW(lp(p).c_str()); }
+
+std::vector<std::wstring> filesStartingWith(const std::wstring& dir, const std::wstring& prefix) {
+    std::vector<std::wstring> r;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(lp(joinPath(dir, prefix + L"*")).c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return r;
+    do {
+        std::wstring n = fd.cFileName;  // the pattern also matches 8.3 names: compare the real one
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && startsWith(lower(n), lower(prefix))) r.push_back(n);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return r;
+}
+
 bool removeTree(const std::wstring& p) {
     if (fileExists(p)) return DeleteFileW(lp(p).c_str());
     DWORD attr = GetFileAttributesW(lp(p).c_str());

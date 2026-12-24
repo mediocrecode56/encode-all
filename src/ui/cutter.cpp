@@ -1426,6 +1426,7 @@ struct Editor {
         int c = cutAt(pt);
         if (c >= 0) edit([&] { cuts.erase(c); });
     }
+    WheelTravel travel;
     void wheel(POINT pt, int notches, bool shift) {
         if (shift) {
             double d = -notches * span() * 0.15;
@@ -1588,9 +1589,7 @@ LRESULT CALLBACK cutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (e) {
                 POINT p = pt();
                 ScreenToClient(h, &p);
-                int notches = GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
-                if (!notches) notches = GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1 : -1;
-                e->wheel(p, notches, (GET_KEYSTATE_WPARAM(wp) & MK_SHIFT) != 0);
+                if (int notches = e->travel.steps(GET_WHEEL_DELTA_WPARAM(wp))) e->wheel(p, notches, (GET_KEYSTATE_WPARAM(wp) & MK_SHIFT) != 0);
             }
             return 0;
         case WM_KEYDOWN:

@@ -215,7 +215,7 @@ private:
     int sectionTitle(int x, int y, const std::wstring& title);  // bold title; returns its right edge
     void emptyState(const RECT& r, const std::wstring& line1, const std::wstring& line2 = L"");
     void hline(int x0, int x1, int y);
-    void region(const RECT& r, std::function<void(int)> wheel);
+    void region(const RECT& r, std::function<void(int)> wheel);  // a scroll area: the wheel counts lines, three a notch
     void placeEdit(Edit e, const RECT& r, bool frame = true);
     int rowIcon(int right, int top, int size, int icon, const std::wstring& tip, std::function<void()> fn);  // right to left; returns the left edge
     void beginClip(const RECT& r) { clip_ = r; clipping_ = true; }
@@ -354,6 +354,7 @@ private:
     RECT clip_{};
     bool clipping_ = false;
     int hover_ = -1, pressed_ = -1;
+    WheelTravel travel_;
     POINT mouse_{-1, -1};
     RECT anchor_{};  // the control whose click is running (client coordinates), for dropdown placement
     bool anchorValid_ = false;
