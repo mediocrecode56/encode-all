@@ -28,6 +28,7 @@ Native Windows downloader, converter and remuxer around yt-dlp, FFmpeg and FFpro
 ## Build and test
 - `.\build.ps1` (WinLibs, CMake, Ninja from TOOLS; static) builds `build\EncodeAll.exe` and the tests and copies the exe to the root (always the latest; close it if running and rebuild). `-Release` stages `build\stage` and `dist\`.
 - `build\unit_tests.exe` on every change (<1 s). `build\integration_tests.exe [--no-net]` (~5 min with network): real media, the matrix, live downloads; faster as four processes at once, `--part basic|cut|matrix|net`. Odd-size fixtures use `testsrc`, not `testsrc2`.
+- Interface-only change (owner): unit tests and a look at the screens in WinTest are enough, with no new tests; say the integration suite was not run.
 - `tests\update-test.ps1`: fake 9.9.9 update served locally; pipe GUI-exe calls to `Out-Null`.
 - GUI checks in WinTest: `launch encodeall` (fixture `build\stage`; guest has network and NVENC/QSV). Open dropdowns are separate `EncodeAllMenu` windows: screenshot with `--window`. Open a file with `exec` of the guest's `EncodeAll.exe <file>`.
 
