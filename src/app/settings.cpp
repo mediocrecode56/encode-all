@@ -67,6 +67,7 @@ template <class S, class F> static void fields(S& s, F&& f) {
     f("convertCpu", s.convertCpu);
     f("gpu", s.gpu, 0, (int)Accel::AMF);
     f("autoClear", s.autoClear);
+    f("autoPaste", s.autoPaste);
     f("explorerMenu", s.explorerMenu);
     f("winX", s.winX);
     f("winY", s.winY);

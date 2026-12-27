@@ -67,6 +67,27 @@ bool isYouTubeUrl(const std::wstring& url) {
     return host == L"youtube.com" || host == L"www.youtube.com" || host == L"m.youtube.com" || host == L"music.youtube.com" || host == L"youtu.be";
 }
 
+std::wstring withoutPlaylist(const std::wstring& url) {
+    const size_t q = url.find_first_of(L"?#");
+    if (!isYouTubeUrl(url) || q == std::wstring::npos || url[q] == L'#') return url;
+    const size_t host = url.find(L"://") + 3, slash = std::min(url.find(L'/', host), q);
+    const std::wstring path = url.substr(slash, q - slash);
+    bool video = lower(url.substr(host, 8)) == L"youtu.be" && path.size() > 1, list = false;
+    for (auto start : {L"/shorts/", L"/live/", L"/embed/", L"/v/"})
+        video = video || (startsWith(path, start) && path.size() > wcslen(start) && path != L"/embed/videoseries");
+    const size_t end = std::min(url.find(L'#', q), url.size());
+    std::wstring kept;
+    for (size_t at = q + 1; at < end;) {
+        const size_t next = std::min(url.find(L'&', at), end);
+        const std::wstring part = url.substr(at, next - at), name = part.substr(0, part.find(L'='));
+        at = next + 1;
+        if (name == L"v" && part.size() > 2 && (path == L"/watch" || path == L"/watch/")) video = true;
+        list = list || name == L"list";
+        if (name != L"list" && name != L"index" && name != L"start_radio") kept += (kept.empty() ? L"?" : L"&") + part;
+    }
+    return video && list ? url.substr(0, q) + kept + url.substr(end) : url;
+}
+
 // A playlist entry: flat ("_type": "url") or, from some extractors, a full info dict, whose "url" is
 // then a media URL and its page is "webpage_url".
 static bool entryOf(const json::Value& e, int position, YtEntry& en) {

@@ -275,7 +275,7 @@ void MainWindow::onCreate() {
         dropOver_ = kind;
         relayout();
     }));
-    thumbs_.setSize(S(80), S(45));
+    thumbs_.setSize(S(112), S(63));  // as buildRow draws them
     thumbs_.start([this] { PostMessageW(hwnd_, WM_APP_THUMB, 0, 0); });
     cleanTmp();
     // Tools, queue and runners.
@@ -449,7 +449,7 @@ void MainWindow::onDpi(int dpi, const RECT* r) {
         SendMessageW(e, WM_SETFONT, (WPARAM)fonts_.normal, FALSE);
         SendMessageW(e, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(S(4), S(4)));
     }
-    thumbs_.setSize(S(80), S(45));
+    thumbs_.setSize(S(112), S(63));
     if (r) SetWindowPos(hwnd_, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
     relayout(true);
 }
@@ -918,6 +918,14 @@ void MainWindow::relayout(bool full) {
     EndDeferWindowPos(dw);
     // Hover follows the mouse through structural changes, and so does the hint it shows.
     hover_ = hitTest(mouse_);
+    if (pressed_ >= 0) {  // and a press stays on its control when the list changes before the button is let go
+        const Item was = pressed_ < (int)prev_.size() ? prev_[pressed_] : Item();
+        pressed_ = -1;
+        for (int i = 0; i < (int)items_.size() && pressed_ < 0; i++) {
+            const Item& it = items_[i];
+            if (it.click && it.kind == was.kind && it.tip == was.tip && (it.text == was.text || !was.tip.empty()) && it.data == was.data && (EqualRect(&it.r, &was.r) || i == hover_)) pressed_ = i;
+        }
+    }
     hoverRow_ = hitTest(mouse_, S_Row);
     hoverTip_ = hover_ >= 0 ? items_[hover_].tip : L"";
     applyHint();
@@ -1010,14 +1018,16 @@ void MainWindow::onPaint() {
                 int b = checkBox();
                 int top = it.r.top + (it.r.bottom - it.r.top - b) / 2;
                 RECT box{it.r.left, top, it.r.left + b, top + b};
-                if (hov) p.fill(box, press ? theme_.line : theme_.hover);
-                p.frame(box, hov || it.value > 0 ? theme_.ink : theme_.mid);
-                if (it.value > 0) {
-                    RECT in{box.left + S(3), box.top + S(3), box.right - S(3), box.bottom - S(3)};
-                    p.fill(in, theme_.ink);
+                // On: solid, with a tick. Off: an empty outline, and its label steps back.
+                const bool on = it.value > 0;
+                if (on) {
+                    p.fill(box, press ? theme_.mid : theme_.ink);
+                    p.icon(I_Check, box, theme_.bg, b - S(6), std::max(1.5f, b / 8.0f));
+                } else {
+                    if (hov) p.fill(box, press ? theme_.line : theme_.hover);
+                    p.frame(box, hov ? theme_.ink : theme_.mid);
                 }
-                if (!it.text.empty())
-                    p.text(RECT{box.right + S(7), it.r.top, it.r.right, it.r.bottom}, it.text, hov || it.value > 0 ? theme_.ink : theme_.mid, f);
+                if (!it.text.empty()) p.text(RECT{box.right + S(7), it.r.top, it.r.right, it.r.bottom}, it.text, hov || on ? theme_.ink : theme_.mid, f);
                 break;
             }
             case K_Box: {
@@ -1188,6 +1198,7 @@ bool MainWindow::preTranslate(MSG& m) {
     if (k == VK_ESCAPE && overlay_ != Overlay::None && !editFocused()) return setOverlay(Overlay::None), true;
     if (editFocused()) return false;
     if (ctrl && k == 'V' && tab_ == 0) {
+        if (overlay_ != Overlay::None) setOverlay(Overlay::None);  // the box must be on screen to take the focus
         SetFocus(edits_[E_URLS]);
         SendMessageW(edits_[E_URLS], WM_PASTE, 0, 0);
         return true;
@@ -1274,9 +1285,10 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
     switch (m) {
         case WM_CREATE: onCreate(); AddClipboardFormatListener(hwnd_); PostMessageW(hwnd_, WM_CLIPBOARDUPDATE, 0, 0); return 0;
         case WM_CLIPBOARDUPDATE:
-            // A YouTube link copied elsewhere waits in the empty link box for Enter (never added by itself);
-            // the app's own copies (copy link, copy path) are left alone.
-            if (GetClipboardOwner() != hwnd_ && !GetWindowTextLengthW(edits_[E_URLS])) pasteLinks(true);
+            // Auto-paste: a YouTube link copied elsewhere waits in the empty link box for Enter (never added by
+            // itself); the app's own copies (copy link, copy path) are left alone. Read a moment later: the other
+            // app may still be writing, and its copy fails while the clipboard is open here.
+            if (settingsCopy().autoPaste && GetClipboardOwner() != hwnd_) SetTimer(hwnd_, T_CLIP, 200, nullptr);
             return 0;
         case WM_DESTROY: RemoveClipboardFormatListener(hwnd_); onDestroy(); return 0;
         case WM_CLOSE: {
@@ -1369,6 +1381,9 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
                 RECT bar{0, 0, client_.right, barH()};
                 InvalidateRect(hwnd_, &bar, FALSE);
             }
+            // Windows gives the focus to the window itself: a box being typed in gets it back.
+            if (!active_) back_ = editFocused() && GetFocus() != edits_[E_CUSTOM] ? GetFocus() : nullptr;
+            else if (back_ && !HIWORD(w) && IsWindowVisible(back_)) return SetFocus(back_), 0;
             break;
         case WM_ENABLE:
             dim_ = !w;
@@ -1522,7 +1537,13 @@ LRESULT MainWindow::handle(UINT m, WPARAM w, LPARAM l) {
             else if (w == T_FLASH) flash_.clear(), relayout();
             else if (w == T_HEALTHY) AppUpdater::markHealthy();
             else if (w == T_SAVE) saveSettingsNow();
-            else if (w == T_OPEN) openArgs(std::exchange(openNext_, {})), applyUpdateIfIdle();
+            else if (w == T_PENDING) savePending();
+            else if (w == T_CLIP) {
+                if (settingsCopy().autoPaste && !GetWindowTextLengthW(edits_[E_URLS]) && pasteLinks(true)) {  // Enter adds it
+                    if (!active_) back_ = edits_[E_URLS];
+                    else if (!editFocused() && IsWindowVisible(edits_[E_URLS])) SetFocus(edits_[E_URLS]);
+                }
+            } else if (w == T_OPEN) openArgs(std::exchange(openNext_, {})), applyUpdateIfIdle();
             return 0;
         case WM_APP_QUEUE: {
             // At most ~8 refreshes a second however chatty the processes are (no other message comes until the refresh).
@@ -1643,12 +1664,14 @@ void MainWindow::removeGroup(uint64_t key) {
     *it->cancel = true;  // a playlist still being read stops
     groups_.erase(it);
     picks_.erase(key);
+    pendingChanged();
 }
 
 void MainWindow::removeFile(int tab, uint64_t key) {
     auto& list = files(tab);
     list.erase(std::remove_if(list.begin(), list.end(), [&](const FileRow& f) { return f.key == key; }), list.end());
     plans_[tab].erase(key);
+    pendingChanged();
 }
 
 void MainWindow::removeRow(const ListRow& r) {
@@ -1663,6 +1686,7 @@ void MainWindow::removeRow(const ListRow& r) {
     } else if (DlGroup* g = group(r.id.key)) {
         if (r.type == ListRow::Pending && g->playlist && r.entry >= 0 && r.entry < (int)g->items.size() && g->items.size() > 1) {
             g->items.erase(g->items.begin() + r.entry);
+            pendingChanged();
             syncRange(g->key);
         } else {
             removeGroup(g->key);
@@ -1854,6 +1878,7 @@ FileRow& MainWindow::addFile(int tab, const std::wstring& path) {
     row.path = path;
     enqueue(fileLane_, [this, key = row.key, path] { readFileInfo(key, path); });
     files(tab).push_back(std::move(row));
+    pendingChanged();
     return files(tab).back();
 }
 
@@ -1872,6 +1897,16 @@ void MainWindow::readFileInfo(uint64_t key, const std::wstring& path) {
         if (!probeFile(deps_.ffprobe(), path, r.media, &stop_)) r.error = r.media.error;
     }
     post(std::move(r));
+}
+
+std::vector<std::wstring> MainWindow::linksIn(const std::wstring& text) {
+    std::vector<std::wstring> links = extractUrls(text), out;
+    const bool alone = settingsCopy().autoClear;
+    for (auto& u : links) {
+        if (alone) u = withoutPlaylist(u);
+        if (std::find(out.begin(), out.end(), u) == out.end()) out.push_back(std::move(u));
+    }
+    return out;
 }
 
 void MainWindow::analyzeUrls() {
@@ -1894,7 +1929,7 @@ bool MainWindow::pasteLinks(bool youtubeOnly) {
     CloseClipboard();
     // A lone word is typed text, not a link: let it paste.
     std::wstring l = lower(trim(t));
-    auto urls = extractUrls(t);
+    auto urls = linksIn(t);
     if (urls.empty() || (!startsWith(l, L"http") && l.find(L'/') == std::wstring::npos && l.find(L'\n') == std::wstring::npos)) return false;
     // The links go into the box on one line, for a look before Enter adds them.
     std::wstring draft;
@@ -1903,13 +1938,19 @@ bool MainWindow::pasteLinks(bool youtubeOnly) {
         draft += (draft.empty() ? L"" : L" ") + url;
     }
     if (draft.empty()) return false;
-    if (youtubeOnly) SetWindowTextW(edits_[E_URLS], draft.c_str());
-    else SendMessageW(edits_[E_URLS], EM_REPLACESEL, TRUE, (LPARAM)draft.c_str());
+    if (youtubeOnly) return SetWindowTextW(edits_[E_URLS], draft.c_str()), true;
+    // Beside what the box already holds, never glued to it.
+    const std::wstring now = editText(E_URLS);
+    DWORD a = 0, b = 0;
+    SendMessageW(edits_[E_URLS], EM_GETSEL, (WPARAM)&a, (LPARAM)&b);
+    if (a > 0 && a <= now.size() && !iswspace(now[a - 1])) draft.insert(0, L" ");
+    if (b < now.size() && !iswspace(now[b])) draft += L" ";
+    SendMessageW(edits_[E_URLS], EM_REPLACESEL, TRUE, (LPARAM)draft.c_str());
     return true;
 }
 
 void MainWindow::analyzeText(const std::wstring& text) {
-    auto urls = extractUrls(text);
+    auto urls = linksIn(text);
     if (urls.empty()) return;
     std::set<std::wstring> listed;
     for (auto& g : groups_) listed.insert(g.url);
@@ -1939,6 +1980,7 @@ DlGroup& MainWindow::addLink(const std::wstring& url) {
     g.url = g.title = url;
     enqueue(linkLane_, [this, key = g.key, url, cancel = g.cancel] { readLink(key, url, cancel); });
     groups_.push_back(std::move(g));
+    pendingChanged();
     return groups_.back();
 }
 
@@ -2074,6 +2116,7 @@ void MainWindow::applyResults() {
             g->items.resize(1);
         }
     }
+    if (!light) pendingChanged();
     relayout(!light);
 }
 
@@ -2112,6 +2155,7 @@ void MainWindow::takeItems(uint64_t key, size_t count, int only, const Settings&
         out.push_back({TaskKind::Download, g->playlist ? widen(it.e.title) : g->title, std::move(spec)});
     }
     g->items = std::move(rest);
+    pendingChanged();
     if (g->items.empty() && !g->loading) removeGroup(key);
     else syncRange(key);
     dropPreviews();
@@ -2475,6 +2519,7 @@ void MainWindow::startAll(int tab) {
             plans_[tab].erase(f.key);
         }
         files(tab) = std::move(rest);
+        pendingChanged();
     }
     int n = (int)tasks.size();
     if (!n) return;
@@ -2499,6 +2544,7 @@ void MainWindow::clearList(int tab) {
         files(tab).clear();
         plans_[tab].clear();
     }
+    pendingChanged();
     queue_.removeAll((TaskKind)tab);
     sel_[tab] = {};
     listScroll_[tab] = 0;

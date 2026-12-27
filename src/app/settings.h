@@ -28,7 +28,8 @@ struct Settings {
     int theme = 0;  // 0 system, 1 dark, 2 light
     bool autoUpdateApp = true, autoUpdateDeps = true, nightlyFallback = true;
     bool keepAudioSource = false;
-    bool autoClear = true;     // Download: a playlist leaves the list once it is started and finished
+    bool autoClear = true;     // Download: video links lose the playlist in them; a playlist leaves the list once it is started and finished
+    bool autoPaste = false;    // Download: a YouTube link copied in another app shows up in the empty link box
     bool explorerMenu = true;  // "Convert with Encode All" on media files in Explorer
     std::wstring convertDefault, remuxDefault;          // the saved presets to start with (empty: the options last used)
     std::wstring convertPresetName, remuxPresetName;    // the saved preset last picked (shown as "edited" once the options change)

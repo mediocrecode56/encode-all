@@ -172,7 +172,7 @@ void Painter::veil(const RECT& r, COLORREF c, int percent) {
     g.FillRectangle(&b, (INT)r.left, (INT)r.top, (INT)(r.right - r.left), (INT)(r.bottom - r.top));
 }
 
-void Painter::icon(int k, const RECT& r, COLORREF c, int size) {
+void Painter::icon(int k, const RECT& r, COLORREF c, int size, float stroke) {
     if (!gdipReady()) return;
     using namespace Gdiplus;
     Graphics g(dc_);
@@ -183,6 +183,7 @@ void Painter::icon(int k, const RECT& r, COLORREF c, int size) {
     // (the large one of an empty list is drawn finer).
     bool large = !chrome && size > f_.lineH * 5 / 4;
     float sw = chrome ? std::max(1.0f, std::floor(size / 10.0f)) : std::max(1.0f, std::round(size / (large ? 22.0f : 12.0f)));
+    if (stroke > 0) sw = stroke;
     // Axis-aligned strokes land on whole pixels (odd widths on centres, even widths between them).
     bool odd = ((int)std::lround(sw)) % 2 == 1 && std::fabs(sw - std::round(sw)) < 0.01f;
     auto snap = [&](float v) { return odd ? std::round(v) : std::floor(v) + 0.5f; };

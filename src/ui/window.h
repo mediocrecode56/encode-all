@@ -33,7 +33,7 @@ enum : UINT { WM_APP_QUEUE = WM_APP + 1, WM_APP_DEPS, WM_APP_RESULT, WM_APP_THUM
 // S_Row: a list row's background; it stays lit while the mouse is over anything in the row. S_Path: loses its middle, not its end.
 constexpr unsigned S_Bold = 1, S_Mid = 2, S_Invert = 4, S_Disabled = 8, S_Click = 16, S_Right = 32, S_Selected = 64, S_Big = 128, S_Center = 256,
                    S_Mono = 512, S_Row = 1024, S_Path = 2048;
-constexpr UINT_PTR T_QUEUE = 1, T_FLASH = 2, T_HEALTHY = 3, T_SAVE = 4, T_OPEN = 5;
+constexpr UINT_PTR T_QUEUE = 1, T_FLASH = 2, T_HEALTHY = 3, T_SAVE = 4, T_OPEN = 5, T_CLIP = 6, T_PENDING = 7;
 constexpr WORD EN_ENTER = 0x7001, EN_ESCAPE = 0x7002, EN_LEFT = 0x7004;  // what an edit box tells the window (WM_COMMAND codes)
 enum Kind { K_Text, K_Fill, K_Line, K_Progress, K_Thumb, K_Region, K_Frame, K_Button, K_Check, K_Box, K_Cell, K_WinBtn, K_Icon, K_Bar, K_Chip };
 // K_Icon: a square icon button (value = Icon, S_Invert when its view is open; without S_Click a plain glyph, S_Big fills its box).
@@ -173,6 +173,7 @@ private:
     void onDestroy();
     void applyUpdateIfIdle();
     void savePending();
+    void pendingChanged() { SetTimer(hwnd_, T_PENDING, 1000, nullptr); }  // saved soon: a crash must not bring back what left the list
     void restorePending();
     void onPaint();
     void onSize();
@@ -216,7 +217,7 @@ private:
     int iconButton(int x, int y, int icon, bool on, std::function<void()> fn, const std::wstring& tip = L"");  // returns the left edge (laid out right to left)
     int fieldLabel(int x, int y, const std::wstring& label, unsigned style = S_Mid);  // fixed label column; returns the control x
     int labelW() const { return S(130); }
-    int checkBox() const { return S(17); }  // a checkbox square; toggles measure their width with it
+    int checkBox() const { return S(20); }  // a checkbox square; toggles measure their width with it
     void scrollbar(const RECT& view, int offset, int content, std::function<void(int)> to);
     int sectionTitle(int x, int y, const std::wstring& title);  // bold title; returns its right edge
     void emptyState(const RECT& r, int icon, const std::wstring& line1, const std::wstring& line2 = L"");
@@ -321,6 +322,7 @@ private:
     void readLink(uint64_t key, const std::wstring& url, const CancelFlag& cancel);                          // on a worker
     void readFileInfo(uint64_t key, const std::wstring& path);                                               // on a worker
     void editMenu(HWND edit, LPARAM at);
+    std::vector<std::wstring> linksIn(const std::wstring& text);  // without the playlist of a video link while auto-clear is on
     void analyzeUrls();                     // the link box: Enter
     void analyzeText(const std::wstring& t);  // pasted, dropped or passed on the command line
     bool pasteLinks(bool youtubeOnly = false);                      // Ctrl+V into the link box: true when the clipboard held links
@@ -382,6 +384,7 @@ private:
         std::function<void(int)> to;
     } bar_;                  // the scroll thumb being dragged
     bool active_ = true;     // the window in front: its title is in full ink
+    HWND back_ = nullptr;    // the text box that takes the focus when the window comes back to the front
     bool dim_ = false;       // a dialog is open over the window
     bool maxPressed_ = false;
     bool linkTyped_ = false;  // the link box holds something

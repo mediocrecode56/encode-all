@@ -50,6 +50,9 @@ YtResult parseYtJson(const std::string& json);
 YtResult parseYtLine(const std::string& line, int position);
 // youtube.com (www, m, music) and youtu.be links: the ones the link box picks up from the clipboard.
 bool isYouTubeUrl(const std::wstring& url);
+// A YouTube video opened from a playlist or a mix ("watch?v=x&list=y&index=3") as the video alone. Links to a
+// playlist itself, and everything else, stay as they are.
+std::wstring withoutPlaylist(const std::wstring& url);
 std::string pickThumb(const std::vector<std::pair<std::string, int>>& urlsWidths);  // nearest to 320 px, JPEG first
 
 // MP4 and MOV: the best streams, then H.264 or H.265 at the chosen CRF (12 extreme, 14 high, 16 normal); sources

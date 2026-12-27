@@ -20,7 +20,7 @@ LINKS  [x] auto-clear playlists   1 ready (~812 MiB)  .  1 running   [clear all]
 
 ## Download
 - Videos, playlists (entries appear as they are read, up to 10,000; thumbnails, durations, checkboxes, ranges like `1-5,8`, start one entry or all checked, even while the rest is still loading).
-- **auto-clear playlists** (on by default): starting a playlist takes its unchecked entries out of the list, and once all of it is downloaded its videos leave too. Failed ones stay to be retried; files and History are never touched.
+- **auto-clear playlists** (on by default): a YouTube video link that carries a playlist or a mix (`watch?v=...&list=...`) loses it before it shows in the link box, so only the video is added; a link to a playlist itself still lists it. Starting a playlist takes its unchecked entries out of the list, and once all of it is downloaded its videos leave too. Failed ones stay to be retried; files and History are never touched.
 - The best source streams are always chosen and fetched bit-for-bit: highest resolution, then frame rate, then HDR, then codec (prefer H.264/AAC sources at equal quality if you like).
 - **VIDEO**
   - **MP4**: then H.264 or H.265 + AAC 320 kb/s. QUALITY: **normal** (CRF 16 or the matching level of the graphics card, fast preset) is hard to tell from the source and encodes quickly; **high** and **extreme** (CRF 14 / 12, slow preset) take several times longer for the last bit. Encoded on the graphics card unless this section's **CPU only** is on (much slower, smaller files). Streams already in that codec (and AAC audio) are copied untouched.
@@ -69,8 +69,8 @@ starts, pauses (the process tree is suspended), resumes, retries, cancels or rem
 link or file and shows its folder; "download all" (convert all, remux all) starts everything that is ready. A click on a row shows
 its details (plan, tracks, segment, result, log); a double click (or Enter) starts it, retries it or plays the result.
 "retry failed" starts every failed task again, "clear all" empties the list after asking (files stay).
-Items not started yet are still there after a restart. A YouTube link copied in another app waits in the empty link box
-for Enter. Finished downloads are named after the video (and the segment, when there is one).
+Items not started yet are still there after a restart. With Settings > Downloads > Auto-paste on (off by default), a YouTube
+link copied in another app waits in the empty link box for Enter. Finished downloads are named after the video (and the segment, when there is one).
 
 History lists every finished download: play it, show it, copy its path or link, download it again, or clear the whole list
 (the files stay). Concurrency is per kind (Settings); tasks survive

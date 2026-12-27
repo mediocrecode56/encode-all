@@ -452,8 +452,8 @@ void MainWindow::buildSection(RECT a) {
             updateSetting([](Settings& st) { st.autoClear = !st.autoClear; });
             clearFinishedPlaylists();
             relayout();
-        }, view_.autoClear ? L"on: a playlist leaves the list once it is downloaded, with the entries left unchecked (files and History stay)"
-                           : L"off: finished videos and unchecked entries stay in the list");
+        }, view_.autoClear ? L"on: a video link comes without its playlist; a downloaded playlist leaves the list, unchecked entries too (files stay)"
+                           : L"off: a video link brings its whole playlist; finished videos and unchecked entries stay in the list");
     }
     std::wstring sum;
     auto part = [&](int n, const std::wstring& what) {
@@ -1309,7 +1309,7 @@ int MainWindow::buildRow(const ListRow& r, int left, int right, int y, bool sele
                 syncRange(id.key);
                 relayout();
             };
-            if (!checked) titleSt = 0;
+            if (!checked) titleSt = S_Mid;
             sub = std::to_wstring(e.index) + L".  " + fmtDuration(e.duration) + cutText(it, e.duration);
             status = checked ? L"ready" : L"skipped";
             primaryIcon = I_Download;
@@ -1922,7 +1922,10 @@ void MainWindow::buildSettings(RECT a) {
     num(L"Parallel remuxes", 8, &Settings::maxRemux);
     section(L"DOWNLOADS");
     {
-        int x = row(L"Fragments per download");
+        int x = row(L"Auto-paste");
+        toggle(x, y, L"put YouTube links copied in other apps in the empty link box (Enter adds them)", &Settings::autoPaste);
+        y += rh;
+        x = row(L"Fragments per download");
         const std::vector<int> counts = {1, 4, 8, 16, 32};
         choice(x, y, L"", std::to_wstring(s.fragments), list({L"1", L"4", L"8", L"16", L"32"}, indexOf(counts, s.fragments),
                                                              [this, counts](int r) { setOption([&](Settings& st) { st.fragments = counts[r]; }); }));

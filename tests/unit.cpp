@@ -1261,6 +1261,19 @@ static void testMisc() {
     CHECK(downloadStem(std::wstring(119, L'a') + L". b", L"", L"").size() == 119);
     CHECK(isYouTubeUrl(L"https://www.youtube.com/watch?v=x") && isYouTubeUrl(L"https://youtu.be/x") && isYouTubeUrl(L"https://music.youtube.com/x"));
     CHECK(!isYouTubeUrl(L"https://vimeo.com/1") && !isYouTubeUrl(L"https://youtube.com.evil.example/x") && !isYouTubeUrl(L"youtube.com"));
+    // A video opened from a playlist or a mix comes alone; a playlist's own link and other sites stay whole.
+    for (auto [in, out] : std::initializer_list<std::pair<const wchar_t*, const wchar_t*>>{
+             {L"https://www.youtube.com/watch?v=abc&list=PL1&index=3", L"https://www.youtube.com/watch?v=abc"},
+             {L"https://www.youtube.com/watch?list=RDabc&v=abc&start_radio=1&t=42s#x", L"https://www.youtube.com/watch?v=abc&t=42s#x"},
+             {L"https://music.youtube.com/watch?v=abc&list=RDAMVMabc", L"https://music.youtube.com/watch?v=abc"},
+             {L"https://YouTu.be/abc?list=PL1", L"https://YouTu.be/abc"},
+             {L"https://youtu.be/abc?si=q&list=PL1&t=5", L"https://youtu.be/abc?si=q&t=5"},
+             {L"https://www.youtube.com/shorts/abc?list=PL1", L"https://www.youtube.com/shorts/abc"}})
+        CHECK(withoutPlaylist(in) == out);
+    for (auto same : {L"https://www.youtube.com/playlist?list=PL1", L"https://www.youtube.com/watch?list=PL1", L"https://www.youtube.com/watch?v=&list=PL1",
+                      L"https://www.youtube.com/embed/videoseries?list=PL1", L"https://www.youtube.com/watch?v=abc&index=3", L"https://youtu.be/?list=PL1",
+                      L"https://youtu.be/abc", L"https://www.youtube.com?list=PL1", L"https://www.youtube.com/@name/videos#list=1", L"https://vimeo.com/1?v=a&list=b", L"text"})
+        CHECK(withoutPlaylist(same) == same);
 }
 
 // Each section's CPU only switch is its own, and 1.0.14's app-wide one stays with Convert.
@@ -1268,7 +1281,7 @@ static void testSettings() {
     json::Value v = json::Value::object();
     Settings s;
     s.fromJson(v);
-    CHECK(!s.dlCpu && !s.convertCpu && s.gpu == Accel::Auto && s.autoClear);
+    CHECK(!s.dlCpu && !s.convertCpu && s.gpu == Accel::Auto && s.autoClear && !s.autoPaste);
     v.set("encoder", (int)Accel::Software);
     s.fromJson(v);
     CHECK(s.convertCpu && !s.dlCpu && s.convertEncoder() == Accel::Software && s.dlEncoder() == Accel::Auto);
@@ -1277,10 +1290,11 @@ static void testSettings() {
     CHECK(!s.convertCpu && s.convertEncoder() == Accel::QSV && s.dlEncoder() == Accel::QSV);
     s.dlCpu = true;
     s.autoClear = false;
+    s.autoPaste = true;
     s.explorerMenu = false;
     Settings t;
     t.fromJson(s.toJson());
-    CHECK(t.dlEncoder() == Accel::Software && t.convertEncoder() == Accel::QSV && !t.autoClear && !t.explorerMenu);
+    CHECK(t.dlEncoder() == Accel::Software && t.convertEncoder() == Accel::QSV && !t.autoClear && t.autoPaste && !t.explorerMenu);
 }
 
 // Explorer's menu, under a key of the tests' own.

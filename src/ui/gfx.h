@@ -69,8 +69,8 @@ public:
     int measure(const std::wstring& s, HFONT font = nullptr);
     std::wstring fit(const std::wstring& s, int maxPx, HFONT font = nullptr);
     void bitmap(HBITMAP b, const RECT& r);
-    // Draws icon k centred in r; size is the glyph box in pixels.
-    void icon(int k, const RECT& r, COLORREF c, int size);
+    // Draws icon k centred in r; size is the glyph box in pixels, stroke the line width (0: by the size).
+    void icon(int k, const RECT& r, COLORREF c, int size, float stroke = 0);
 
 private:
     HDC dc_;

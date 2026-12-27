@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.19 - 2026-12-27
+Checkboxes you can read at a glance, links without their playlist, and a round of bug fixes.
+- Checkboxes: on is a solid box with a tick, off is an empty outline with a gray label, and they are a little larger. Skipped playlist entries have a gray title too.
+- Auto-clear playlists now starts at the link: a YouTube video link that carries a playlist or a mix (`watch?v=...&list=...`) loses it before it shows in the link box, so only the video is added. Before, such a link brought its whole playlist. A link to a playlist itself still lists it, and with the switch off nothing is taken out.
+- Auto-paste is a switch in Settings > Downloads, off by default: only when it is on does a YouTube link copied in another app show up in the link box. Enter adds it as soon as you come back to the window.
+- Fixed: the items not started yet were saved only on a normal close, so after a crash, a power cut or a forced close, links and files that had been cleared, removed or already downloaded came back to the list. The list is saved a second after every change.
+- Fixed: coming back to the window took the focus out of the text box you were in, so Enter did nothing. Ctrl+V with Settings, the log or History open pasted into a hidden box and left the keyboard stuck. A second pasted link was glued to the first one. A click could be lost when the list changed while the button was down. Auto-paste could make the other app's copy fail. Thumbnails were drawn small and stretched, so they looked soft.
+
 ## 1.0.18 - 2026-12-24
 The same app with about 850 fewer lines of code. Nothing looks or works differently.
 - One place for things that were written out several times: stored settings, tasks, presets and tool records name each field once for saving and loading; containers, encoders, DNxHR profiles, tools and yt-dlp errors are tables; Convert, Remux and cuts share the code that writes sound, subtitles, chapters and the end of a plan.
